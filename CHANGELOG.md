@@ -1,12 +1,45 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 - 2026-11-30
 
-- Added static paged publishing for named pages, page-margin boxes, running
-  content, cross-references, footnote continuation, and page and column floats.
-- Expanded generated content and list markers with custom counter styles,
-  nested and reversed counters, images, and accessible alternatives.
-- Added CSS-driven page rotation, print marks, bleed boxes, and PDF bookmarks.
+### HTML and stylesheets
+
+- CSS parsing skips invalid selector lists and malformed declarations. Other valid rules still apply. [CSS support](docs/html-to-pdf-compatibility.md#css-support)
+- HTML parsing preserves Unicode near attribute delimiters and handles null characters in text. End-tag recovery remains opt-in. [HTML support](docs/html-to-pdf-compatibility.md#html-support)
+- Selectors now support `:has()`, `:is()`, `:where()`, sibling matching and `@supports selector(...)`.
+- Stylesheets support nesting, cascade layers, `@scope`, typed custom properties, CSS functions and mixins.
+- Container queries can style a component based on its width or custom properties. [Container queries](docs/html-to-pdf-compatibility.md#containment-and-container-queries)
+
+### Flex, grid and page layout
+
+- Flexbox improves percentage sizing, minimum widths, reverse wrapping and alignment along text baselines. [Flex and grid examples](docs/html-to-pdf-examples.md#flex-and-grid)
+- Grid supports named lines and areas, automatic track counts, dense placement and `subgrid` for aligning nested grids.
+- Text can wrap around shaped floats and flow through columns across pages. Fixed headers can repeat on every page.
+- Named pages support running titles, page counters, footnotes and cross-references for tables of contents. [Paged publishing](docs/html-to-pdf-compatibility.md#paged-publishing)
+- CSS can rotate a finished page and add crop marks and bleed. Existing templates using these properties may produce a different sheet size.
+- Lists support custom markers and reversed counters. CSS can set PDF bookmark levels, labels and expansion.
+
+### Text, fonts and graphics
+
+- Added mixed-direction text with `dir`, `bdi` and `bdo`, vertical writing, balanced line wrapping and dictionary-based hyphenation. [Fonts and text](docs/html-to-pdf-compatibility.md#fonts-and-text)
+- Added WOFF/WOFF2 and OpenType CFF/CFF2 fonts, variable font weights and widths, script shaping and color glyphs.
+- Backgrounds support multiple layers, gradients and `image-set()`. Colors support `color-mix()`, Display P3 and Oklab. [Images and backgrounds](docs/html-to-pdf-compatibility.md#images-and-backgrounds)
+- Added blend modes, filters, masks, path clipping and 3D transforms. Links follow transformed artwork. [Effects and transforms](docs/html-to-pdf-compatibility.md#compositing-effects-and-static-transforms)
+- Text fields and selects can fit their content with `field-sizing: content`. [Form control styling](docs/html-to-pdf-compatibility.md#static-controls-and-viewport-panels)
+
+### Resource limits
+
+- Reduced 173 configurable settings to 21. HTML, CSS, fonts, images and PDFs share limits for each operation.
+- The new defaults apply automatically. Retired keys produce a startup warning. Set a current key to override its default.
+- Replace `max_pdf_input_bytes` with `max_input_bytes` for source data, or `max_rendered_pages` with `max_pages` for page counts. [All defaults and migration guidance](docs/resource-limits.md)
+
+### PDF editing and output
+
+- Merging and selecting pages preserve layer visibility, layer-switch bookmarks and links with multiple actions. [Page transforms](docs/pdf-page-transforms.md#rebuild-behavior)
+- Flattened fields keep their layer visibility and position on rotated pages. [Form flattening](docs/pdf-forms.md#flatten-selected-fields)
+- Heading bookmarks omit hidden text and keep visible headings styled with `display: contents`. [HTML bookmarks](docs/pdf-outlines.md#html-headings)
+- Text extraction keeps connected text in reading order on rotated pages.
+- A failed `HtmlToPdf.render_file/3` leaves the existing output file intact.
 
 ## 1.1.0 - 2026-11-05
 

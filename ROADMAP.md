@@ -13,22 +13,6 @@ Version 1.x will preserve the documented public API and supported workflows.
 Minor releases add compatible features, patch releases fix bugs, and intentional
 breaking changes require a new major version.
 
-## 1.2.0: Near-complete CSS compatibility
-
-Support nearly all CSS features relevant to printed documents. This includes
-selectors, the cascade, units and calculations, flex and grid layouts, tables,
-floats, positioning, backgrounds, borders, and transforms. Improve print styling
-with page rules, headers and footers, counters, and predictable page breaks.
-
-Typography should work across languages, including right-to-left text, scripts
-that require shaping, Unicode line breaking, hyphenation, and emoji sequences.
-Implement the HTML elements `bdi` and `bdo` and the `dir` attribute as part of
-this work, including direction isolation, overrides, inheritance, and automatic
-direction selection. These HTML features are deferred from 1.1.0 to 1.2.0.
-The goal is to reuse ordinary stylesheets and produce consistent PDFs for
-complex documents. Document coverage and compare supported rendering against
-Chromium as these capabilities grow.
-
 ## 1.3.0: PDF specification compatibility and conformance
 
 Aim for near-complete support for the document features in the PDF specification
