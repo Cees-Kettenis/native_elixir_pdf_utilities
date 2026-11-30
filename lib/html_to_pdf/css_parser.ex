@@ -1,16 +1,16 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
   @moduledoc """
-  Strict CSS parser for the native HTML-to-PDF renderer.
+  CSS parsing for the native HTML-to-PDF renderer.
 
-  The parser accepts the document-oriented selector subset used by the style
-  cascade: element, class, id, attribute operators and case flags, descendant, child,
-  supported positional, initial `:enabled`/`:disabled`/`:checked`/`:popover-open` and negation pseudo-classes, `::before`, `::after`, and
-  comma groups. Bare `@page { ... }` and simple `@font-face` rules are accepted
-  outside the style cascade, and `@media print` rules are included in the
-  active print cascade. Page selectors, named-page preludes, and misspelled
-  `@page` at-rules are rejected. Declarations are kept as normalized
-  property/value pairs so the style layer can validate values against the
-  renderer's supported property set.
+  Balanced component values preserve authored byte spans while invalid selector
+  rules and malformed declarations recover at CSS syntax boundaries. Unknown
+  at-rules and imports are ignored. Supported declarations still pass the shared
+  value and resource validators.
+
+  Selectors include namespaces, attributes, tree and sibling relationships,
+  logical and relational functions, filtered positions and initial document
+  states. Static pseudo-element ownership can be parsed before its layout and
+  painting implementation is available; rendering reports that gate explicitly.
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
@@ -22,46 +22,39 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
   alias NativeElixirPdfUtilities.Validators.CssReferenceValidator
   alias NativeElixirPdfUtilities.Validators.CssPageValidator
   alias NativeElixirPdfUtilities.Validators.CssFontFaceValidator
+  alias NativeElixirPdfUtilities.Validators.CssColorProfileValidator
+  alias NativeElixirPdfUtilities.Validators.CssSyntaxValidator
+  alias NativeElixirPdfUtilities.Validators.CssStylesheetValidator
+  alias NativeElixirPdfUtilities.Validators.CssPropertyRegistrationValidator
 
   @type declaration :: {String.t(), String.t()} | {String.t(), String.t(), :important}
   @type selector_part :: %{
           required(:tag) => String.t() | nil,
           required(:id) => String.t() | nil,
           required(:classes) => [String.t()],
-          required(:attributes) => [
-            {:present, String.t()}
-            | {attribute_operator(), String.t(), String.t()}
-            | {attribute_operator(), String.t(), String.t(), :sensitive | :insensitive}
-          ],
-          required(:pseudo_classes) => [
-            :first_child
-            | :last_child
-            | :first_of_type
-            | :last_of_type
-            | :only_child
-            | :only_of_type
-            | :root
-            | :enabled
-            | :disabled
-            | :checked
-            | :required
-            | :optional
-            | :read_only
-            | :read_write
-            | :popover_open
-            | {:lang, [[String.t()]]}
-            | {:nth_child | :nth_last_child | :nth_of_type | :nth_last_of_type,
-               integer() | :odd | :even | {integer(), integer()}}
-          ],
+          required(:attributes) => [tuple()],
+          required(:pseudo_classes) => [atom() | tuple()],
           required(:negations) => [selector_part()],
-          required(:pseudo_element) => nil | :before | :after | :picker_icon,
-          required(:combinator) => nil | :descendant | :child,
+          required(:pseudo_element) => atom() | tuple() | nil,
+          required(:combinator) => nil | :descendant | :child | :adjacent | :sibling,
+          optional(:namespace) => String.t() | nil,
+          optional(:extra_ids) => [String.t()],
+          optional(:source_tag) => String.t(),
+          optional(:host_eligible) => true,
+          optional(:explicit_type) => true,
+          optional(:shadow_selector) => tuple(),
           optional(:language_dependent) => true
         }
   @type selector :: %{
           required(:parts) => [selector_part()],
           required(:specificity) => {non_neg_integer(), non_neg_integer(), non_neg_integer()},
-          optional(:language_dependent) => true
+          optional(:language_dependent) => true,
+          optional(:tree_dependent) => true,
+          optional(:location) => %{
+            offset: non_neg_integer(),
+            line: pos_integer(),
+            column: pos_integer()
+          }
         }
   @type attribute_operator :: :equals | :includes | :dash_match | :prefix | :suffix | :substring
   @type rule :: %{
@@ -71,10 +64,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
         }
   @type stylesheet :: [rule()]
   @type font_face :: %{
-          family: String.t(),
-          sources: [String.t()],
-          weight: 100..900,
-          style: :normal | :italic
+          required(:family) => String.t(),
+          required(:sources) => [String.t()],
+          required(:weight) => number(),
+          required(:style) => :normal | :italic,
+          optional(:weight_range) => {number(), number()},
+          optional(:width) => number(),
+          optional(:width_range) => {number(), number()},
+          optional(:oblique) => {number(), number()},
+          optional(:unicode_range) => [{non_neg_integer(), non_neg_integer()}]
         }
   @type page_option ::
           {:page_size, PageGeometry.page_size_input()}
@@ -82,7 +80,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
 
   @css_opaque_pattern HtmlValidator.css_opaque_pattern()
   @page_rule_regex Regex.compile!(
-                     "#{@css_opaque_pattern}(*SKIP)(*F)|@page\\s*\\{(?<declarations>(?:#{@css_opaque_pattern}|[^{}])*)\\}",
+                     "#{@css_opaque_pattern}(*SKIP)(*F)|@page[^{};]*\\{(?<declarations>(?:#{@css_opaque_pattern}|[^{}]|\\{(?&declarations)\\})*+)\\}",
                      "ui"
                    )
   @page_rule_candidate_regex Regex.compile!(
@@ -90,16 +88,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
                                "ui"
                              )
   @font_face_rule_regex Regex.compile!(
-                          "#{@css_opaque_pattern}(*SKIP)(*F)|@font-face\\s*\\{(?<declarations>(?:#{@css_opaque_pattern}|[^{}])*)\\}",
+                          "#{@css_opaque_pattern}(*SKIP)(*F)|@font-face\\s*\\{(?<declarations>(?:#{@css_opaque_pattern}|[^{}])*+)\\}",
                           "ui"
                         )
   @css_block_regex Regex.compile!(
-                     "#{@css_opaque_pattern}(*SKIP)(*F)|\\{(?:#{@css_opaque_pattern}|[^{}])*\\}",
+                     "#{@css_opaque_pattern}(*SKIP)(*F)|\\{(?:#{@css_opaque_pattern}|[^{}])*+\\}",
                      "u"
                    )
 
   @doc """
-  Parses a CSS stylesheet into strict renderer rules.
+  Parses a stylesheet into renderer rules. Invalid selector rules and malformed
+  declarations are skipped at CSS syntax boundaries. Other valid rules survive.
   """
   @spec parse(String.t()) ::
           {:ok, stylesheet()}
@@ -118,7 +117,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
           {:ok, stylesheet()}
           | {:error, {:invalid_css | :not_implemented | :resource_limit_exceeded, map()}}
   def parse_detailed(css) do
-    with {:ok, prepared} <- prepare_stylesheet(css), do: {:ok, prepared.rules}
+    with {:ok, prepared} <- prepare_stylesheet(css, nil, :html_attributes),
+         do: {:ok, prepared.rules}
   end
 
   @typedoc false
@@ -135,45 +135,79 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
         ) ::
           {:ok, prepared_stylesheet()}
           | {:error, {:invalid_css | :not_implemented | :resource_limit_exceeded, map()}}
-  def prepare_stylesheet(css, media_context \\ nil) do
+  def prepare_stylesheet(css, media_context \\ nil),
+    do: prepare_stylesheet(css, media_context, :authored_attributes)
+
+  defp prepare_stylesheet(css, media_context, attribute_mode) do
     HtmlValidator.with_render_budget(fn ->
       case HtmlValidator.validate_css_source(css) do
         {:ok, css} ->
           HtmlValidator.reserve_render_resource(
-            :max_aggregate_css_source_bytes,
+            :max_input_bytes,
             byte_size(css),
             :css
           )
 
           RenderCache.fetch_stylesheet(
-            {:parsed, css, PrintMediaValidator.cache_context(css, media_context)},
+            {:parsed, css, PrintMediaValidator.cache_context(css, media_context), attribute_mode},
             fn ->
-              with {:ok, active_css} <-
-                     css |> strip_comments() |> PrintMediaValidator.select_rules(media_context),
+              projection = source_projection(css)
+
+              with {:ok, active_css, media_cuts} <-
+                     PrintMediaValidator.select_rule_spans(
+                       projection.text,
+                       media_context,
+                       projection.namespaces
+                     ),
                    {:ok, font_faces} <- parse_font_faces(active_css, css),
-                   {:ok, page_options} <- parse_page_rules(active_css, css) do
-                parsed_css = active_css |> strip_font_face_rules() |> strip_page_rules()
+                   {:ok, page_options} <- parse_page_rules(active_css, css),
+                   {:ok, publishing_pages} <- CssPageValidator.rules(active_css),
+                   {:ok, counter_styles} <-
+                     NativeElixirPdfUtilities.Validators.CssCounterStyleValidator.prepare(
+                       active_css
+                     ) do
+                {font_free, font_cuts} = strip_rule_spans(active_css, @font_face_rule_regex)
+                {parsed_css, page_cuts} = strip_rule_spans(font_free, @page_rule_regex)
 
-                case parse_rules(parsed_css) do
-                  {:ok, rules} ->
-                    {:ok, %{rules: rules, font_faces: font_faces, page_options: page_options}}
+                {:ok, rules, cascade} =
+                  parse_rules(parsed_css, projection, media_context, attribute_mode, [
+                    page_cuts,
+                    font_cuts,
+                    media_cuts
+                  ])
 
-                  {:error, :invalid_css} ->
-                    {:error, {:invalid_css, css_error_detail(css, parsed_css)}}
+                with {:ok, registrations} <-
+                       CssPropertyRegistrationValidator.prepare(
+                         Enum.filter(cascade.registrations, &Map.get(&1, :condition_active, true))
+                       ) do
+                  {:ok,
+                   %{
+                     rules: rules,
+                     font_faces: font_faces,
+                     page_options: page_options,
+                     page_rules: publishing_pages,
+                     counter_styles: counter_styles,
+                     color_profiles: CssColorProfileValidator.rules(active_css),
+                     cascade: %{
+                       layers: Enum.filter(cascade.layers, &Map.get(&1, :condition_active, true)),
+                       registrations: registrations,
+                       functions: Enum.filter(cascade.functions, & &1.condition_active),
+                       position_tries:
+                         position_tries(cascade.position_tries, & &1.condition_active),
+                       font_definitions:
+                         NativeElixirPdfUtilities.Validators.CssFontRuleValidator.prepare(
+                           Enum.filter(cascade.font_rules, &Map.get(&1, :condition_active, true))
+                         )
+                     }
+                   }}
                 end
-              else
-                {:error, {:invalid_css, detail}} ->
-                  {:error, {:invalid_css, detail}}
-
-                {:error, :invalid_css} ->
-                  {:error, {:invalid_css, css_error_detail(css, css)}}
               end
             end,
             fn result ->
               case result do
                 {:ok, prepared} ->
                   HtmlValidator.reserve_render_resource(
-                    :max_css_rules,
+                    :max_entries,
                     length(prepared.rules),
                     :css
                   )
@@ -184,8 +218,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
             end
           )
 
-        {:error, {:invalid_css, diagnostic}} ->
-          {:error, {:invalid_css, diagnostic}}
+        {:error, {_reason, _diagnostic}} = error ->
+          error
       end
     end)
   end
@@ -206,21 +240,43 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
                else: HtmlCssSourceValidator.validate_descriptor(css, descriptor)
              ) do
         HtmlValidator.reserve_render_resource(
-          :max_aggregate_css_source_bytes,
+          :max_input_bytes,
           byte_size(css),
           :css
         )
 
-        HtmlValidator.reserve_render_resource(:max_css_work, byte_size(css), :css)
+        HtmlValidator.reserve_render_resource(:max_work, byte_size(css), :css)
         projection = source_projection(css) |> Map.put(:descriptor, descriptor)
 
         with {:ok, projected, media} <- source_media_projection(projection, media_context),
+             {:ok, selected_css} <-
+               PrintMediaValidator.select_rules(
+                 projection.text,
+                 media_context,
+                 nil,
+                 projection.namespaces
+               ),
+             {:ok, counter_styles} <-
+               NativeElixirPdfUtilities.Validators.CssCounterStyleValidator.prepare(selected_css),
              {:ok, fonts} <- source_font_records(projected, projection, media),
              {:ok, pages} <- source_page_records(projected, projection, media),
+             {:ok, publishing_pages} <- CssPageValidator.rules(selected_css),
              rules_css = mask_source_blocks(projected, @font_face_rule_regex),
              rules_css = mask_source_blocks(rules_css, @page_rule_regex),
-             {:ok, sources} <- rule_sources(rules_css),
-             {:ok, rules} <- source_rules(sources, rules_css, projection, media) do
+             {:ok, cascade} <-
+               CssStylesheetValidator.prepare(
+                 rules_css,
+                 projection.namespaces,
+                 stylesheet_settings(rules_css, media_context, media)
+               ),
+             {:ok, rules} <- source_rules(cascade.rules, rules_css, projection, media),
+             {:ok, registrations} <-
+               CssPropertyRegistrationValidator.prepare(
+                 Enum.filter(
+                   cascade.registrations,
+                   &(source_active?(&1.offset, media) and Map.get(&1, :condition_active, true))
+                 )
+               ) do
           active_rules =
             rules
             |> Enum.filter(& &1.active)
@@ -230,13 +286,40 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
           {:ok,
            %{
              rules: active_rules,
+             page_rules: publishing_pages,
+             counter_styles: counter_styles,
+             color_profiles: CssColorProfileValidator.rules(selected_css),
              font_faces: fonts |> Enum.filter(& &1.active) |> Enum.map(& &1.face),
              page_options:
                Enum.reduce(pages, [], fn page, options ->
-                 if page.active,
+                 if page.active and page.default,
                    do: PageGeometry.merge_page_options(options, page.options),
                    else: options
                end),
+             cascade: %{
+               layers:
+                 Enum.filter(
+                   cascade.layers,
+                   &(source_active?(&1.offset, media) and Map.get(&1, :condition_active, true))
+                 ),
+               registrations: registrations,
+               functions:
+                 Enum.filter(
+                   cascade.functions,
+                   &(&1.condition_active and source_active?(&1.offset, media))
+                 ),
+               position_tries:
+                 position_tries(cascade.position_tries, fn rule ->
+                   rule.condition_active and source_active?(rule.offset, media)
+                 end),
+               font_definitions:
+                 NativeElixirPdfUtilities.Validators.CssFontRuleValidator.prepare(
+                   Enum.filter(
+                     cascade.font_rules,
+                     &(source_active?(&1.offset, media) and Map.get(&1, :condition_active, true))
+                   )
+                 )
+             },
              authored_rules: rules,
              authored_fonts: fonts,
              authored_pages: pages,
@@ -244,18 +327,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
              media_provider: PrintMediaValidator,
              media_policy: :unresolved_provider_context
            }}
-        else
-          {:error, {reason, detail}} ->
-            {:error, {reason, detail}}
-
-          {:error, _} ->
-            source_parse_failure(
-              projection,
-              projection.text,
-              0,
-              :invalid_css,
-              css_error_detail(css, projection.text)
-            )
         end
       end
     end)
@@ -263,12 +334,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
 
   defp source_projection(css) do
     {text, gaps} = HtmlValidator.css_comment_projection(css)
-    %{original: css, text: text, gaps: gaps}
+    {text, namespaces} = CssSyntaxValidator.stylesheet_projection(text)
+    %{original: css, text: text, gaps: gaps, namespaces: namespaces}
   end
 
   defp source_record(projection, offset, length) do
     HtmlValidator.reserve_render_resource(
-      :max_css_work,
+      :max_work,
       length(projection.gaps) + offset + length,
       :css
     )
@@ -287,10 +359,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
           if at < finish, do: total + bytes, else: total
         end)
 
+    original_finish = max(original_offset, original_finish)
+
     case Map.get(projection, :descriptor) do
       nil ->
         prefix = binary_part(projection.original, 0, original_offset)
-        lines = String.split(prefix, "\n", trim: false)
+        lines = String.split(prefix, ~r/\r\n|\r|\n/, trim: false)
 
         %{
           text:
@@ -312,29 +386,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     end
   end
 
+  defp position_tries(records, active?) do
+    for record <- records,
+        active?.(record),
+        declarations = source_block_declarations(record.declarations),
+        into: %{} do
+      {record.name,
+       NativeElixirPdfUtilities.Validators.CssAnchorValidator.try_declarations(declarations)}
+    end
+  end
+
   @doc false
   @spec style_declaration_records(String.t()) :: {:ok, [map()]} | {:error, {atom(), map()}}
   @spec style_declaration_records(String.t(), PrintMediaValidator.context() | nil | :unpositioned) ::
           {:ok, [map()]} | {:error, {atom(), map()}}
   def style_declaration_records(css, media_context \\ nil) do
     HtmlValidator.with_render_budget(fn ->
-      with {:ok, css} <- HtmlValidator.validate_css_source(css),
+      with {:ok, css} <- HtmlValidator.validate_css_source(css, :stylesheet, :admitted),
            projection = source_projection(css),
            {:ok, projected, media} <- source_media_projection(projection, media_context),
            rules_css = mask_source_blocks(projected, @font_face_rule_regex),
            rules_css = mask_source_blocks(rules_css, @page_rule_regex),
-           {:ok, sources} <- rule_sources(rules_css) do
+           {:ok, cascade} <-
+             CssStylesheetValidator.prepare(
+               rules_css,
+               projection.namespaces,
+               stylesheet_settings(rules_css, media_context, media)
+             ) do
         {records, _cursor} =
-          Enum.map_reduce(sources, 0, fn rule, cursor ->
-            {offset, length} =
-              :binary.match(rules_css, rule.source,
-                scope: {cursor, byte_size(rules_css) - cursor}
-              )
-
-            base = offset + byte_size(rule.selectors) + 1
+          Enum.map_reduce(cascade.rules, 0, fn rule, _cursor ->
+            offset = rule.offset
+            length = byte_size(rule.source)
+            base = Map.get(rule, :body_offset, offset + byte_size(rule.selectors) + 1)
 
             records =
-              if source_active?(base, media) do
+              if source_active?(base, media) and Map.get(rule, :condition_active, true) do
                 Enum.map(declaration_spans(rule.declarations), fn span ->
                   %{source: source_record(projection, base + span.offset, span.length)}
                 end)
@@ -346,12 +432,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
           end)
 
         {:ok, List.flatten(records)}
-      else
-        {:error, {_reason, _diagnostic}} = error ->
-          error
-
-        {:error, _source} ->
-          {:error, {:invalid_css, css_error_detail(css, css)}}
       end
     end)
   end
@@ -364,12 +444,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
       projection = %{original: css, text: css, gaps: [], descriptor: descriptor}
 
       with :ok <- HtmlCssSourceValidator.validate_descriptor(css, descriptor) do
-        case parse_declarations_input(css, true) do
+        case parse_declarations_input(css) do
           {:ok, declarations} ->
             {:ok, source_declarations(css, declarations, 0, projection)}
-
-          {:error, {reason, detail, offset}} ->
-            source_parse_failure(projection, css, 0, reason, detail, offset)
 
           {:error, _} = error ->
             error
@@ -380,7 +457,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
 
   defp source_media_projection(projection, media_context) do
     with {:ok, projected, media} <-
-           PrintMediaValidator.project_source_rules(projection.text, media_context) do
+           PrintMediaValidator.project_source_rules(
+             projection.text,
+             media_context,
+             nil,
+             projection.namespaces
+           ) do
       records =
         Enum.map(media, fn record ->
           record
@@ -388,7 +470,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
           |> Map.delete(:offset)
           |> Map.delete(:length)
           |> Map.put(:policy, :unresolved_provider_context)
-          |> Map.put(:provider, PrintMediaValidator)
+          |> Map.put(
+            :provider,
+            if(Map.get(record, :kind) == :supports,
+              do: NativeElixirPdfUtilities.Validators.CssSupportsValidator,
+              else: PrintMediaValidator
+            )
+          )
         end)
 
       {:ok, projected, records}
@@ -440,82 +528,35 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     end
   end
 
-  defp source_rules(sources, rules_css, projection, media) do
-    sources
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, [], 0}, fn {source, order}, {:ok, rules, cursor} ->
-      {offset, length} =
-        :binary.match(rules_css, source.source,
-          scope: {cursor, byte_size(projection.text) - cursor}
+  defp source_rules(sources, _rules_css, projection, media) do
+    rules =
+      sources
+      |> Enum.with_index(fn source, order ->
+        {:ok, rule} = parse_rule(source, order, &source_record(projection, &1, 0))
+        base = source.body_offset
+        records = source_declarations(source.declarations, rule.declarations, base, projection)
+
+        rule
+        |> Map.put(:source_declarations, records)
+        |> Map.put(
+          :source,
+          source_record(projection, source.selector_offset, source.selector_length)
         )
+        |> Map.put(
+          :active,
+          source_active?(base, media) and Map.get(source, :condition_active, true) and
+            Enum.all?(Map.get(source, :application_offsets, []), &source_active?(&1, media))
+        )
+      end)
 
-      case parse_rule(source, order, true) do
-        {:ok, rule} ->
-          base = offset + byte_size(source.selectors) + 1
-          records = source_declarations(source.declarations, rule.declarations, base, projection)
-          selector = HtmlValidator.trim_css_whitespace(source.selectors)
-
-          selector_offset =
-            offset + byte_size(source.selectors) -
-              byte_size(String.trim_leading(source.selectors))
-
-          rule =
-            rule
-            |> Map.put(:source_declarations, records)
-            |> Map.put(:source, source_record(projection, selector_offset, byte_size(selector)))
-            |> Map.put(:active, source_active?(base, media))
-
-          {:cont, {:ok, [rule | rules], offset + length}}
-
-        {:error, {reason, detail, declaration_offset}} ->
-          {:halt,
-           source_parse_failure(
-             projection,
-             source.declarations,
-             offset + byte_size(source.selectors) + 1,
-             reason,
-             detail,
-             declaration_offset
-           )}
-
-        {:error, _} ->
-          {:halt,
-           source_parse_failure(
-             projection,
-             source.source,
-             offset,
-             :invalid_css,
-             css_error_detail(source.source, source.source)
-           )}
-      end
-    end)
-    |> case do
-      {:ok, rules, _cursor} -> {:ok, Enum.reverse(rules)}
-      error -> error
-    end
+    {:ok, rules}
   end
 
-  defp source_parse_failure(projection, block, base, reason, detail, exact_offset \\ nil) do
-    {offset, length} =
-      if is_nil(exact_offset),
-        do: :binary.match(block, detail.source),
-        else: {exact_offset, byte_size(detail.source)}
-
-    source = source_record(projection, base + offset, length)
-
-    HtmlValidator.reserve_render_resource(:max_css_work, byte_size(detail.message), :css)
-
-    message =
-      detail.message
-      |> String.replace(~r/\Aline [0-9]+:/, "line #{source.line}:")
-      |> String.replace(~s("#{detail.source}"), ~s("#{source.text}"))
-
-    NativeElixirPdfUtilities.Diagnostics.error(:css, reason, message,
-      module: __MODULE__,
-      source: source.text,
-      line: source.line,
-      column: source.column
-    )
+  defp source_block_declarations(block) do
+    case parse_declarations_input(block) do
+      {:ok, declarations} -> declarations
+      {:error, _} = error -> throw({:render_resource_limit, error})
+    end
   end
 
   defp source_font_records(projected, projection, media) do
@@ -524,46 +565,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     |> Enum.reduce_while({:ok, []}, fn [{offset, length}, {base, bytes}], {:ok, fonts} ->
       block = binary_part(projected, base, bytes)
 
-      case parse_declarations_input(block, true) do
-        {:ok, declarations} ->
-          records = source_declarations(block, declarations, base, projection, false)
+      declarations = source_block_declarations(block)
+      records = source_declarations(block, declarations, base, projection, false)
 
-          case CssFontFaceValidator.validate_authored(declarations) do
-            {:ok, face} ->
-              font = %{
-                source: source_record(projection, offset, length),
-                declarations: records,
-                candidates: source_font_candidates(records, block, base, projection),
-                face: face,
-                active: source_active?(offset, media),
-                policy: :authored_descriptor_values_and_selection,
-                runtime: [:authorization, :font_bytes, :font_metrics]
-              }
+      case CssFontFaceValidator.validate_authored(declarations) do
+        {:ok, face} ->
+          font = %{
+            source: source_record(projection, offset, length),
+            declarations: records,
+            candidates: source_font_candidates(records, block, base, projection),
+            face: face,
+            active: source_active?(offset, media),
+            policy: :authored_descriptor_values_and_selection,
+            runtime: [:authorization, :font_bytes, :font_metrics]
+          }
 
-              {:cont, {:ok, [font | fonts]}}
+          {:cont, {:ok, [font | fonts]}}
 
-            {:error, %{property: property, index: index}} ->
-              record = if is_nil(index), do: nil, else: Enum.at(records, index)
+        {:error, %{property: property, index: index}} ->
+          record = if is_nil(index), do: nil, else: Enum.at(records, index)
 
-              source =
-                if record, do: record.source, else: source_record(projection, offset, length)
+          source =
+            if record, do: record.source, else: source_record(projection, offset, length)
 
-              message =
-                if record,
-                  do: "@font-face declaration is invalid or unsupported",
-                  else: "@font-face is missing required #{inspect(property)} descriptor"
+          message =
+            if record,
+              do: "@font-face declaration is invalid or unsupported",
+              else: "@font-face is missing required #{inspect(property)} descriptor"
 
-              {:halt,
-               NativeElixirPdfUtilities.Diagnostics.error(:css, :invalid_css, message,
-                 module: __MODULE__,
-                 source: source.text,
-                 line: source.line,
-                 column: source.column
-               )}
-          end
-
-        {:error, {reason, detail, offset}} ->
-          {:halt, source_parse_failure(projection, block, base, reason, detail, offset)}
+          {:halt,
+           NativeElixirPdfUtilities.Diagnostics.error(:css, :invalid_css, message,
+             module: __MODULE__,
+             source: source.text,
+             line: source.line,
+             column: source.column
+           )}
       end
     end)
     |> case do
@@ -665,57 +701,54 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     |> Enum.reduce_while({:ok, []}, fn [{offset, length}, {base, bytes}], {:ok, pages} ->
       block = binary_part(projected, base, bytes)
 
-      with {:ok, declarations} <- parse_declarations_input(block, true) do
-        records = source_declarations(block, declarations, base, projection)
+      declarations = source_block_declarations(block)
+      records = source_declarations(block, declarations, base, projection)
 
-        result =
-          Enum.reduce_while(records, {:ok, [], []}, fn record, {:ok, options, checked} ->
-            HtmlValidator.reserve_render_resource(:max_css_work, 1, :css)
+      result =
+        Enum.reduce_while(records, {:ok, [], []}, fn record, {:ok, options, checked} ->
+          HtmlValidator.reserve_render_resource(:max_work, 1, :css)
 
-            case CssPageValidator.validate_declaration(record.declaration) do
-              {:ok, validated} ->
-                record =
-                  record
-                  |> Map.put(:value_policy, validated.policy)
-                  |> Map.put(:context_policy, :page_context)
+          case CssPageValidator.validate_declaration(record.declaration) do
+            {:ok, validated} ->
+              record =
+                record
+                |> Map.put(:value_policy, validated.policy)
+                |> Map.put(:context_policy, :page_context)
 
-                {:cont, {:ok, merge_page_option(options, validated.option), [record | checked]}}
+              {:cont, {:ok, merge_page_option(options, validated.option), [record | checked]}}
 
-              :error ->
-                source = record.source
+            :error ->
+              source = record.source
 
-                {:halt,
-                 NativeElixirPdfUtilities.Diagnostics.error(
-                   :css,
-                   :invalid_css,
-                   "@page declaration is invalid or unsupported",
-                   module: CssPageValidator,
-                   source: source.text,
-                   line: source.line,
-                   column: source.column
-                 )}
-            end
-          end)
+              {:halt,
+               NativeElixirPdfUtilities.Diagnostics.error(
+                 :css,
+                 :invalid_css,
+                 "@page declaration is invalid or unsupported",
+                 module: CssPageValidator,
+                 source: source.text,
+                 line: source.line,
+                 column: source.column
+               )}
+          end
+        end)
 
-        case result do
-          {:ok, options, checked} ->
-            page = %{
-              source: source_record(projection, offset, length),
-              declarations: Enum.reverse(checked),
-              options: options,
-              active: source_active?(offset, media),
-              policy: :validator_owned_page_declarations,
-              runtime: [:page_context, :resources]
-            }
+      case result do
+        {:ok, options, checked} ->
+          page = %{
+            source: source_record(projection, offset, length),
+            default: Regex.match?(~r/^@page\s*\{/iu, binary_part(projected, offset, length)),
+            declarations: Enum.reverse(checked),
+            options: options,
+            active: source_active?(offset, media),
+            policy: :validator_owned_page_declarations,
+            runtime: [:page_context, :resources]
+          }
 
-            {:cont, {:ok, [page | pages]}}
+          {:cont, {:ok, [page | pages]}}
 
-          error ->
-            {:halt, error}
-        end
-      else
-        {:error, {reason, detail, failed_offset}} ->
-          {:halt, source_parse_failure(projection, block, base, reason, detail, failed_offset)}
+        error ->
+          {:halt, error}
       end
     end)
     |> case do
@@ -727,42 +760,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
   @doc """
   Extracts active local font declarations from `@font-face` rules.
 
-  Sources must use `url(...)` with a TrueType or OpenType source. Remote URLs,
-  data URIs, WOFF/WOFF2 sources, and unsupported descriptors are rejected.
-  Relative paths are returned unchanged for the style layer to resolve against
-  the stylesheet location or renderer `:base_url`. Supported sources retain
-  their declared order so loading can fall back when an earlier file is
-  unavailable or invalid.
+  Returns supported `url(...)` sources in declaration order, including TrueType,
+  OpenType, WOFF and WOFF2. Relative paths and remote references are passed to
+  resource resolution. Remote references require caller-approved assets or a
+  resolver. The renderer can try the next supported source when a font is missing
+  or invalid.
   """
   @spec font_faces(String.t()) ::
           {:ok, [font_face()]}
           | {:error, :invalid_css}
           | {:error, {:resource_limit_exceeded, map()}}
   def font_faces(css) do
-    HtmlValidator.with_render_budget(fn ->
-      case HtmlValidator.validate_css_source(css) do
-        {:ok, css} ->
-          HtmlValidator.reserve_render_resource(
-            :max_aggregate_css_source_bytes,
-            byte_size(css),
-            :css
-          )
-
-          case css |> strip_comments() |> PrintMediaValidator.select_rules(nil) do
-            {:ok, active_css} ->
-              case parse_font_faces(active_css, active_css) do
-                {:ok, font_faces} -> {:ok, font_faces}
-                {:error, {reason, _detail}} -> {:error, reason}
-              end
-
-            {:error, :invalid_css} ->
-              {:error, :invalid_css}
-          end
-
-        {:error, {:invalid_css, _diagnostic}} ->
-          {:error, :invalid_css}
-      end
-    end)
+    read_descriptors(css, &parse_font_faces(&1, &1))
   end
 
   @doc """
@@ -771,35 +780,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
   Valid page-context properties are accepted even when the renderer does not
   apply them yet. Rendering consumes accepted named and explicit two-length
   `size` values, portrait and landscape orientations, one-to-four-value
-  `margin` shorthands, and the four margin longhands. Malformed declarations,
-  unknown properties, invalid paged-media descriptor values, page selectors,
-  named-page preludes, and misspelled `@page` at-rules return
-  `{:error, :invalid_css}`.
+  `margin` shorthands, and the four margin longhands. A malformed declaration
+  such as `bad` in `@page { bad; margin: 10pt }` is skipped. Unknown page
+  properties, invalid descriptor values such as `margin: bogus`, and invalid page selectors
+  return `{:error, :invalid_css}`. Unknown at-rules are ignored with their contents.
   """
   @spec page_options(String.t()) ::
           {:ok, [page_option()]}
           | {:error, :invalid_css}
           | {:error, {:resource_limit_exceeded, map()}}
   def page_options(css) do
+    read_descriptors(css, fn active_css ->
+      with {:ok, options} <- parse_page_rules(active_css, css),
+           {:ok, _rules} <- CssPageValidator.rules(active_css),
+           do: {:ok, options}
+    end)
+  end
+
+  defp active_stylesheet(css, media_context) do
+    {projected, namespaces} =
+      css |> strip_comments() |> CssSyntaxValidator.stylesheet_projection()
+
+    with {:ok, active} <-
+           PrintMediaValidator.select_rules(projected, media_context, nil, namespaces),
+         do: {:ok, active, namespaces}
+  end
+
+  defp read_descriptors(css, read) do
     HtmlValidator.with_render_budget(fn ->
-      case HtmlValidator.validate_css_source(css) do
-        {:ok, css} ->
-          HtmlValidator.reserve_render_resource(
-            :max_aggregate_css_source_bytes,
-            byte_size(css),
-            :css
-          )
-
-          with {:ok, active_css} <-
-                 css |> strip_comments() |> PrintMediaValidator.select_rules(nil) do
-            case parse_page_rules(active_css, css) do
-              {:ok, page_options} -> {:ok, page_options}
-              {:error, {reason, _detail}} -> {:error, reason}
-            end
-          end
-
-        {:error, {:invalid_css, _diagnostic}} ->
-          {:error, :invalid_css}
+      with {:ok, css} <- HtmlValidator.validate_css_source(css),
+           :ok <- HtmlValidator.reserve_render_resource(:max_input_bytes, byte_size(css), :css),
+           {:ok, active_css, _namespaces} <- active_stylesheet(css, nil),
+           {:ok, descriptors} <- read.(active_css) do
+        {:ok, descriptors}
+      else
+        {:error, {:resource_limit_exceeded, _diagnostic}} = error -> error
+        {:error, {reason, _diagnostic}} -> {:error, reason}
       end
     end)
   end
@@ -825,51 +841,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
   @spec parse_declarations_detailed(String.t()) ::
           {:ok, [declaration()]}
           | {:error, {:invalid_css | :not_implemented | :resource_limit_exceeded, map()}}
-  def parse_declarations_detailed(css) do
-    case parse_declarations_input(css, false) do
-      {:error, {reason, detail, _offset}} -> {:error, {reason, detail}}
-      result -> result
-    end
-  end
+  def parse_declarations_detailed(css), do: parse_declarations_input(css)
 
-  defp parse_declarations_input(css, source?) do
+  defp parse_declarations_input(css) do
     HtmlValidator.with_render_budget(fn ->
       case HtmlValidator.validate_css_source(css, :declarations) do
         {:ok, css} ->
           HtmlValidator.reserve_render_resource(
-            :max_aggregate_css_source_bytes,
+            :max_input_bytes,
             byte_size(css),
             :css
           )
 
-          sources = if source?, do: declaration_spans(css), else: declaration_sources(css)
+          {:ok, Enum.map(CssSyntaxValidator.declarations(css), & &1.declaration)}
 
-          Enum.reduce_while(sources, {:ok, []}, fn source, {:ok, acc} ->
-            {declaration, offset} =
-              case source do
-                %{text: text, offset: offset} -> {text, offset}
-                text -> {text, nil}
-              end
-
-            case HtmlValidator.validate_css_declaration(declaration) do
-              {:ok, parsed} ->
-                {:cont, {:ok, [parsed | acc]}}
-
-              {:error, :invalid_css} ->
-                {:halt,
-                 {:error,
-                  {:invalid_css, declaration_error_detail(css, declaration, offset), offset}}}
-            end
-          end)
-          |> then(fn result ->
-            case result do
-              {:ok, items} -> {:ok, Enum.reverse(items)}
-              error -> error
-            end
-          end)
-
-        {:error, {:invalid_css, diagnostic}} ->
-          {:error, {:invalid_css, diagnostic}}
+        {:error, {_reason, _diagnostic}} = error ->
+          error
       end
     end)
   end
@@ -924,8 +911,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     Regex.replace(@page_rule_regex, css, "")
   end
 
-  defp strip_font_face_rules(css) do
-    Regex.replace(@font_face_rule_regex, css, "")
+  defp strip_rule_spans(css, regex) do
+    cuts = for [span] <- Regex.scan(regex, css, return: :index, capture: :first), do: span
+
+    {parts, cursor} =
+      Enum.map_reduce(cuts, 0, fn {at, length}, cursor ->
+        {binary_part(css, cursor, at - cursor), at + length}
+      end)
+
+    {IO.iodata_to_binary([parts, binary_part(css, cursor, byte_size(css) - cursor)]), cuts}
   end
 
   defp parse_font_faces(css, diagnostic_css) do
@@ -933,13 +927,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     |> Regex.scan(css, capture: ["declarations"])
     |> List.flatten()
     |> Enum.reduce_while({:ok, []}, fn block, {:ok, acc} ->
-      case parse_font_face(block) do
-        {:ok, font_face} ->
-          {:cont, {:ok, [font_face | acc]}}
+      with {:ok, declarations} <- parse_declarations_detailed(block),
+           {:ok, face} <- CssFontFaceValidator.validate(declarations) do
+        {:cont, {:ok, [face | acc]}}
+      else
+        {:error, %{property: property, index: index}} ->
+          {message, source} = font_face_descriptor_error(block, property, index)
 
-        {:error, {message, source}} ->
           {:halt,
            {:error, {:invalid_css, font_face_error_detail(diagnostic_css, message, source)}}}
+
+        {:error, {_reason, _diagnostic}} = error ->
+          {:halt, error}
       end
     end)
     |> then(fn result ->
@@ -948,24 +947,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
         error -> error
       end
     end)
-  end
-
-  defp parse_font_face(block) do
-    case parse_declarations_detailed(block) do
-      {:ok, declarations} ->
-        case CssFontFaceValidator.validate(declarations) do
-          {:ok, face} ->
-            {:ok, face}
-
-          {:error, %{property: property, index: index}} ->
-            {:error, font_face_descriptor_error(block, property, index)}
-        end
-
-      {:error, {:invalid_css, detail}} ->
-        source = Map.get(detail, :source, "@font-face")
-
-        {:error, {~s(@font-face declaration "#{source}" is invalid or unsupported), source}}
-    end
   end
 
   defp font_face_descriptor_error(block, property, index) do
@@ -992,8 +973,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
 
   defp page_rule_blocks(css) do
     @page_rule_regex
-    |> Regex.scan(css, capture: ["declarations"])
-    |> List.flatten()
+    |> Regex.scan(css)
+    |> Enum.filter(fn [source, _] -> Regex.match?(~r/^@page\s*\{/iu, source) end)
+    |> Enum.map(&List.last/1)
   end
 
   defp parse_page_rules(css, diagnostic_css) do
@@ -1029,18 +1011,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
 
   defp page_options_from(block) do
     block
-    |> declaration_sources()
-    |> Enum.reduce_while({:ok, []}, fn source, {:ok, acc} ->
-      case HtmlValidator.validate_css_declaration(source) do
-        {:ok, {property, value}} ->
-          put_page_option(acc, property, value, source)
-
-        {:ok, {property, value, :important}} ->
-          put_page_option(acc, property, value, source)
-
-        {:error, :invalid_css} ->
-          {:halt, {:error, source}}
-      end
+    |> CssSyntaxValidator.declarations()
+    |> Enum.reduce_while({:ok, []}, fn record, {:ok, acc} ->
+      put_page_option(acc, elem(record.declaration, 0), elem(record.declaration, 1), record.text)
     end)
   end
 
@@ -1069,727 +1042,146 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     end
   end
 
-  defp parse_rules(css) do
-    case rule_sources(css) do
-      {:ok, rule_sources} -> sources_to_rules(rule_sources)
-      {:error, _source} -> {:error, :invalid_css}
+  defp stylesheet_settings(css, media, records) do
+    alias NativeElixirPdfUtilities.Validators.CssMixinValidator
+
+    if CssMixinValidator.candidate?(css, "mixin") or CssMixinValidator.candidate?(css, "private") do
+      inactive =
+        for record <- records,
+            not record.active,
+            do: {record.body_offset, record.body_offset + record.body_length}
+
+      %{media: media, inactive: inactive}
     end
   end
 
-  defp quoted_character_state(character, quote, _escaped?) do
-    cond do
-      byte_size(character) > 1 and String.starts_with?(character, ["\"", "'", "/*"]) ->
-        {:quoted, quote, false}
+  defp parse_rules(css, projection, media, attribute_mode, cuts) do
+    settings = stylesheet_settings(css, media, [])
 
-      match?(<<"\\", _, _::binary>>, character) ->
-        {:quoted, quote, false}
+    settings =
+      if attribute_mode == :html_attributes,
+        do: Map.put(settings || %{}, :html_attributes, true),
+        else: settings
 
-      character == quote ->
-        {:quoted, nil, false}
+    {:ok, cascade} =
+      CssStylesheetValidator.prepare(css, projection.namespaces, settings)
 
-      not is_nil(quote) ->
-        {:quoted, quote, false}
+    sources = Enum.filter(cascade.rules, &Map.get(&1, :condition_active, true))
 
-      character in ["\"", "'"] ->
-        {:quoted, character, false}
+    offsets =
+      for source <- sources, %{selector_offset: offset} <- source.parsed_selectors, do: offset
 
-      true ->
-        :syntax
-    end
-  end
+    locations = selector_locations(offsets, projection, cuts)
 
-  defp rule_sources(css) do
-    HtmlValidator.reserve_render_resource(:max_css_work, byte_size(css), :css)
-
-    initial = %{
-      rules: [],
-      selector: nil,
-      current: [],
-      mode: :selector,
-      quote: nil,
-      escaped?: false
-    }
-
-    result =
-      css
-      |> HtmlValidator.css_syntax_units()
-      |> Enum.reduce_while({:ok, initial}, fn character, {:ok, state} ->
-        case quoted_character_state(character, state.quote, state.escaped?) do
-          {:quoted, quote, escaped?} ->
-            {:cont,
-             {:ok,
-              %{
-                state
-                | current: [character | state.current],
-                  quote: quote,
-                  escaped?: escaped?
-              }}}
-
-          :syntax ->
-            cond do
-              state.mode == :selector and character == "{" ->
-                selector = state.current |> Enum.reverse() |> Enum.join()
-
-                case HtmlValidator.trim_css_whitespace(selector) do
-                  "" ->
-                    {:halt, {:error, css}}
-
-                  _selector ->
-                    {:cont,
-                     {:ok, %{state | selector: selector, current: [], mode: :declarations}}}
-                end
-
-              state.mode == :declarations and character == "}" ->
-                declarations = state.current |> Enum.reverse() |> Enum.join()
-
-                HtmlValidator.reserve_render_resource(:max_css_rules, 1, :css)
-
-                rule = %{
-                  source: state.selector <> "{" <> declarations <> "}",
-                  selectors: state.selector,
-                  declarations: declarations
-                }
-
-                next = %{
-                  state
-                  | rules: [rule | state.rules],
-                    selector: nil,
-                    current: [],
-                    mode: :selector
-                }
-
-                {:cont, {:ok, next}}
-
-              character in ["{", "}"] ->
-                {:halt, {:error, css}}
-
-              true ->
-                {:cont, {:ok, %{state | current: [character | state.current]}}}
-            end
-        end
+    rules =
+      sources
+      |> Enum.with_index(fn source, order ->
+        {:ok, rule} = parse_rule(source, order, &Map.fetch!(locations, &1))
+        rule
       end)
 
-    case result do
-      {:ok, %{mode: :selector, quote: nil, escaped?: false} = state} ->
-        case state.current
-             |> Enum.reverse()
-             |> Enum.join()
-             |> HtmlValidator.trim_css_whitespace() do
-          "" -> {:ok, Enum.reverse(state.rules)}
-          _unparsed -> {:error, css}
-        end
-
-      {:ok, _state} ->
-        {:error, css}
-
-      {:error, source} ->
-        {:error, source}
-    end
+    {:ok, rules, cascade}
   end
 
-  defp sources_to_rules(rule_sources) do
-    rule_sources
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, []}, fn {source, order}, {:ok, acc} ->
-      case parse_rule(source, order) do
-        {:ok, rule} -> {:cont, {:ok, [rule | acc]}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> then(fn result ->
-      case result do
-        {:ok, items} -> {:ok, Enum.reverse(items)}
-        error -> error
-      end
-    end)
+  # Resolve distinct positions in order so repeated selectors never rescan a CSS prefix.
+  defp selector_locations(offsets, projection, cut_lists) do
+    if offsets == [] do
+      %{}
+    else
+      offsets = offsets |> Enum.uniq() |> Enum.sort()
+
+      gaps =
+        Enum.map(cut_lists, fn cuts ->
+          {gaps, _removed} =
+            Enum.map_reduce(cuts, 0, fn {at, size}, removed ->
+              {{at - removed, size}, removed + size}
+            end)
+
+          gaps
+        end)
+
+      original =
+        Enum.reduce(gaps ++ [projection.gaps], offsets, fn gaps, offsets ->
+          {mapped, _} =
+            Enum.map_reduce(offsets, {gaps, 0}, fn offset, {remaining, removed} ->
+              {before, after_offset} = Enum.split_while(remaining, fn {at, _} -> at <= offset end)
+              removed = Enum.reduce(before, removed, fn {_, size}, count -> count + size end)
+              {offset + removed, {after_offset, removed}}
+            end)
+
+          mapped
+        end)
+
+      HtmlValidator.reserve_render_resource(
+        :max_work,
+        List.last(original) + length(offsets),
+        :css
+      )
+
+      {positions, _} =
+        Enum.map_reduce(original, {0, 1, 1}, fn offset, {start, line, column} ->
+          segment = binary_part(projection.original, start, offset - start)
+          lines = String.split(segment, ~r/\r\n|\r|\n/)
+          line = line + length(lines) - 1
+          column = if(length(lines) == 1, do: column, else: 1) + String.length(List.last(lines))
+          {%{offset: offset, line: line, column: column}, {offset, line, column}}
+        end)
+
+      Map.new(Enum.zip(offsets, positions))
+    end
   end
 
   defp parse_rule(
-         %{selectors: selector_source, declarations: declaration_source},
+         %{declarations: declaration_source, parsed_selectors: selectors} = source,
          order,
-         source? \\ false
+         locate
        ) do
-    with {:ok, selectors} <- parse_selectors(selector_source),
-         true <- selectors != [],
-         {:ok, declarations} <-
-           if(source?,
-             do: parse_declarations_input(declaration_source, true),
-             else: parse_declarations(declaration_source)
-           ),
-         true <- declarations != [] do
-      {:ok, %{selectors: selectors, declarations: declarations, order: order}}
-    else
-      {:error, {_, _, _}} = error -> error
-      _ -> {:error, :invalid_css}
-    end
-  end
+    HtmlValidator.reserve_render_resource(
+      :max_input_bytes,
+      byte_size(declaration_source),
+      :css
+    )
 
-  defp parse_selectors(selector_source) do
-    selector_source
-    |> split_selector_list()
-    |> Enum.reduce_while({:ok, []}, fn selector, {:ok, acc} ->
-      case parse_selector(HtmlValidator.trim_css_whitespace(selector)) do
-        {:ok, parsed} -> {:cont, {:ok, [parsed | acc]}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> then(fn result ->
-      case result do
-        {:ok, items} -> {:ok, Enum.reverse(items)}
-        error -> error
-      end
-    end)
-  end
+    declarations = Enum.map(CssSyntaxValidator.declarations(declaration_source), & &1.declaration)
 
-  defp split_selector_list(selector_source) do
-    result =
-      selector_source
-      |> HtmlValidator.css_syntax_units()
-      |> Enum.reduce({[], [], nil, false, 0}, fn character,
-                                                 {parts, current, quote, escaped?, depth} ->
-        case quoted_character_state(character, quote, escaped?) do
-          {:quoted, quote, escaped?} ->
-            {parts, [character | current], quote, escaped?, depth}
+    metadata =
+      source
+      |> Map.take([
+        :layer,
+        :scopes,
+        :container_queries,
+        :css_locals,
+        :css_media_aliases,
+        :css_namespaces
+      ])
+      |> Map.reject(fn {_key, value} -> value == [] end)
 
-          :syntax ->
-            case character do
-              "," when depth == 0 ->
-                part = current |> Enum.reverse() |> Enum.join()
-                {[part | parts], [], nil, false, depth}
+    selectors =
+      Enum.map(selectors, fn
+        %{selector_offset: offset} = selector ->
+          source = locate.(offset)
 
-              "(" ->
-                {parts, [character | current], nil, false, depth + 1}
+          selector
+          |> Map.delete(:selector_offset)
+          |> Map.put(:location, Map.take(source, [:offset, :line, :column]))
 
-              ")" ->
-                {parts, [character | current], nil, false, depth - 1}
-
-              _ ->
-                {parts, [character | current], nil, false, depth}
-            end
-        end
+        selector ->
+          selector
       end)
 
-    {parts, current, _quote, _escaped?, _depth} = result
-    final = current |> Enum.reverse() |> Enum.join()
-    Enum.reverse([final | parts])
-  end
-
-  defp parse_selector(selector) do
-    HtmlValidator.reserve_render_resource(:max_css_work, byte_size(selector), :css)
-
-    case selector_tokens(selector) do
-      {:ok, []} -> {:error, :invalid_css}
-      {:ok, tokens} -> selector_tokens_to_parts(tokens)
-      {:error, :invalid_css} -> {:error, :invalid_css}
-    end
-  end
-
-  defp selector_tokens(selector) do
-    result =
-      selector
-      |> HtmlValidator.css_syntax_units()
-      |> Enum.reduce_while(
-        {:ok, [], [], nil, false, 0, 0},
-        fn character, {:ok, tokens, current, quote, escaped?, bracket_depth, parenthesis_depth} ->
-          case quoted_character_state(character, quote, escaped?) do
-            {:quoted, quote, escaped?} ->
-              {:cont,
-               {:ok, tokens, [character | current], quote, escaped?, bracket_depth,
-                parenthesis_depth}}
-
-            :syntax ->
-              cond do
-                character == "[" ->
-                  {:cont,
-                   {:ok, tokens, [character | current], nil, false, bracket_depth + 1,
-                    parenthesis_depth}}
-
-                character == "]" and bracket_depth > 0 ->
-                  {:cont,
-                   {:ok, tokens, [character | current], nil, false, bracket_depth - 1,
-                    parenthesis_depth}}
-
-                character == "(" ->
-                  {:cont,
-                   {:ok, tokens, [character | current], nil, false, bracket_depth,
-                    parenthesis_depth + 1}}
-
-                character == ")" and parenthesis_depth > 0 ->
-                  {:cont,
-                   {:ok, tokens, [character | current], nil, false, bracket_depth,
-                    parenthesis_depth - 1}}
-
-                character in ["]", ")"] ->
-                  {:halt, {:error, :invalid_css}}
-
-                bracket_depth == 0 and parenthesis_depth == 0 and character == ">" ->
-                  tokens = push_selector_token(tokens, current)
-                  {:cont, {:ok, [">" | tokens], [], nil, false, 0, 0}}
-
-                bracket_depth == 0 and parenthesis_depth == 0 and
-                    character in [" ", "\t", "\n", "\r", "\f"] ->
-                  tokens = push_selector_token(tokens, current)
-                  {:cont, {:ok, tokens, [], nil, false, 0, 0}}
-
-                true ->
-                  {:cont,
-                   {:ok, tokens, [character | current], nil, false, bracket_depth,
-                    parenthesis_depth}}
-              end
-          end
-        end
-      )
-
-    case result do
-      {:ok, tokens, current, nil, false, 0, 0} ->
-        {:ok, tokens |> push_selector_token(current) |> Enum.reverse()}
-
-      {:ok, _tokens, _current, _quote, _escaped?, _bracket_depth, _parenthesis_depth} ->
-        {:error, :invalid_css}
-
-      {:error, :invalid_css} ->
-        {:error, :invalid_css}
-    end
-  end
-
-  defp push_selector_token(tokens, current) do
-    case current |> Enum.reverse() |> Enum.join() |> HtmlValidator.trim_css_whitespace() do
-      "" -> tokens
-      token -> [token | tokens]
-    end
-  end
-
-  defp selector_tokens_to_parts(tokens) do
-    parsed =
-      Enum.reduce_while(tokens, {:ok, [], nil, false}, fn token,
-                                                          {:ok, parts, pending_combinator,
-                                                           language?} ->
-        cond do
-          token == ">" and (parts == [] or not is_nil(pending_combinator)) ->
-            {:halt, {:error, :invalid_css}}
-
-          token == ">" ->
-            {:cont, {:ok, parts, :child, language?}}
-
-          true ->
-            case parse_simple_selector(token) do
-              {:ok, part} ->
-                combinator =
-                  case parts do
-                    [] -> nil
-                    _ -> pending_combinator || :descendant
-                  end
-
-                {:cont,
-                 {:ok, [Map.put(part, :combinator, combinator) | parts], nil,
-                  language? or Map.get(part, :language_dependent, false)}}
-
-              {:error, reason} ->
-                {:halt, {:error, reason}}
-            end
-        end
-      end)
-
-    case parsed do
-      {:ok, _parts, pending_combinator, _language?} when not is_nil(pending_combinator) ->
-        {:error, :invalid_css}
-
-      {:ok, parts, nil, language?} ->
-        parts = Enum.reverse(parts)
-
-        case Enum.drop(parts, -1) |> Enum.any?(&(not is_nil(&1.pseudo_element))) do
-          true ->
-            {:error, :invalid_css}
-
-          false ->
-            selector = %{parts: parts, specificity: specificity(parts)}
-            {:ok, if(language?, do: Map.put(selector, :language_dependent, true), else: selector)}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp parse_simple_selector(selector) do
-    parsed =
-      case selector do
-        <<"*", rest::binary>> -> {:ok, nil, rest}
-        <<prefix, _::binary>> when prefix in [?#, ?., ?[, ?:] -> {:ok, nil, selector}
-        _ -> HtmlValidator.parse_css_identifier(selector)
-      end
-
-    case parsed do
-      {:ok, tag, modifiers} ->
-        part = %{
-          tag: if(is_nil(tag), do: nil, else: String.downcase(tag, :ascii)),
-          id: nil,
-          classes: [],
-          attributes: [],
-          pseudo_classes: [],
-          negations: [],
-          pseudo_element: nil,
-          combinator: nil
-        }
-
-        part =
-          if is_binary(tag) and tag != part.tag, do: Map.put(part, :source_tag, tag), else: part
-
-        case parse_selector_modifiers(modifiers, part) do
-          {:ok, part} ->
-            {:ok,
-             %{
-               part
-               | classes: Enum.reverse(part.classes),
-                 attributes: Enum.reverse(part.attributes),
-                 pseudo_classes: Enum.reverse(part.pseudo_classes),
-                 negations: Enum.reverse(part.negations)
-             }}
-
-          error ->
-            error
-        end
-
-      :error ->
-        {:error, :invalid_css}
-    end
-  end
-
-  defp parse_selector_modifiers(modifiers, part) do
-    HtmlValidator.reserve_render_resource(:max_css_work, byte_size(modifiers), :css)
-
-    case modifiers do
-      "" ->
-        {:ok, part}
-
-      _ ->
-        cond do
-          String.starts_with?(modifiers, ["#", "."]) ->
-            <<prefix, name::binary>> = modifiers
-
-            case HtmlValidator.parse_css_identifier(name) do
-              {:ok, name, rest} ->
-                case {prefix, part.id} do
-                  {?#, nil} ->
-                    parse_selector_modifiers(rest, %{part | id: name})
-
-                  {?#, _id} ->
-                    {:error, :invalid_css}
-
-                  {?., _id} ->
-                    parse_selector_modifiers(rest, %{part | classes: [name | part.classes]})
-                end
-
-              :error ->
-                {:error, :invalid_css}
-            end
-
-          parsed = HtmlValidator.parse_css_shadow_selector(modifiers) ->
-            case parsed do
-              {:ok, kind, compound, rest} ->
-                parsed_compound =
-                  if is_nil(compound),
-                    do: {:ok, nil},
-                    else: parse_simple_selector(HtmlValidator.trim_css_whitespace(compound))
-
-                case parsed_compound do
-                  {:ok, compound} ->
-                    if is_nil(compound) or
-                         (is_nil(compound.pseudo_element) and
-                            not Map.has_key?(compound, :shadow_selector)) do
-                      part =
-                        if is_map(compound) and Map.get(compound, :language_dependent, false),
-                          do: Map.put(part, :language_dependent, true),
-                          else: part
-
-                      parse_selector_modifiers(
-                        rest,
-                        Map.put(part, :shadow_selector, {kind, compound})
-                      )
-                    else
-                      {:error, :invalid_css}
-                    end
-
-                  _ ->
-                    {:error, :invalid_css}
-                end
-
-              _ ->
-                {:error, :invalid_css}
-            end
-
-          String.starts_with?(modifiers, "::") ->
-            case HtmlValidator.parse_css_pseudo_element(modifiers) do
-              {:ok, kind} -> {:ok, %{part | pseudo_element: kind}}
-              :error -> {:error, :invalid_css}
-            end
-
-          String.starts_with?(modifiers, "[") ->
-            case HtmlValidator.parse_css_attribute_selector(modifiers) do
-              {:ok, attribute, rest} ->
-                parse_selector_modifiers(rest, %{
-                  part
-                  | attributes: [attribute | part.attributes]
-                })
-
-              :error ->
-                {:error, :invalid_css}
-            end
-
-          parsed = HtmlValidator.parse_css_simple_pseudo_class(modifiers) ->
-            {:ok, pseudo_class, rest} = parsed
-
-            parse_selector_modifiers(rest, %{
-              part
-              | pseudo_classes: [pseudo_class | part.pseudo_classes]
-            })
-
-          parsed = HtmlValidator.parse_css_nth_pseudo_class(modifiers) ->
-            case parsed do
-              {:ok, pseudo_class, rest} ->
-                parse_selector_modifiers(rest, %{
-                  part
-                  | pseudo_classes: [pseudo_class | part.pseudo_classes]
-                })
-
-              :error ->
-                {:error, :invalid_css}
-            end
-
-          parsed = HtmlValidator.parse_css_language_selector(modifiers) ->
-            case parsed do
-              {:ok, pseudo_class, rest} ->
-                part = Map.put(part, :language_dependent, true)
-
-                parse_selector_modifiers(rest, %{
-                  part
-                  | pseudo_classes: [pseudo_class | part.pseudo_classes]
-                })
-
-              :error ->
-                {:error, :invalid_css}
-            end
-
-          parsed = HtmlValidator.parse_css_negated_selector(modifiers) ->
-            case parsed do
-              {:ok, selector, rest} ->
-                case parse_simple_selector(HtmlValidator.trim_css_whitespace(selector)) do
-                  {:ok, %{pseudo_element: nil} = negated} ->
-                    part =
-                      if Map.get(negated, :language_dependent, false),
-                        do: Map.put(part, :language_dependent, true),
-                        else: part
-
-                    parse_selector_modifiers(rest, %{
-                      part
-                      | negations: [negated | part.negations]
-                    })
-
-                  _ ->
-                    {:error, :invalid_css}
-                end
-
-              :error ->
-                {:error, :invalid_css}
-            end
-
-          true ->
-            {:error, :invalid_css}
-        end
-    end
-  end
-
-  defp specificity(parts) do
-    Enum.reduce(parts, {0, 0, 0}, fn part, {ids, classes, elements} ->
-      id_count = if is_nil(part.id), do: 0, else: 1
-      element_count = if is_nil(part.tag), do: 0, else: 1
-      pseudo_element_count = if is_nil(part.pseudo_element), do: 0, else: 1
-      class_count = length(part.classes) + length(part.attributes) + length(part.pseudo_classes)
-
-      {shadow_ids, shadow_classes, shadow_elements} =
-        case Map.get(part, :shadow_selector) do
-          {:host, nil} ->
-            {0, 1, 0}
-
-          {:host, compound} ->
-            {ids, classes, elements} = specificity([compound])
-            {ids, classes + 1, elements}
-
-          {:slotted, compound} ->
-            {ids, classes, elements} = specificity([compound])
-            {ids, classes, elements + 1}
-
-          nil ->
-            {0, 0, 0}
-        end
-
-      {negation_ids, negation_classes, negation_elements} = specificity(part.negations)
-
-      {
-        ids + id_count + negation_ids + shadow_ids,
-        classes + class_count + negation_classes + shadow_classes,
-        elements + element_count + pseudo_element_count + negation_elements + shadow_elements
-      }
-    end)
-  end
-
-  defp css_error_detail(original_css, parsed_css) do
-    {kind, snippet} = first_css_issue(parsed_css)
-    projection = source_projection(original_css)
-
-    case if(snippet == "", do: :nomatch, else: :binary.match(projection.text, snippet)) do
-      {offset, length} ->
-        source = source_record(projection, offset, length)
-        detail = css_issue_to_detail({kind, source.text}, original_css)
-
-        %{
-          detail
-          | line: source.line,
-            column: source.column,
-            message: css_issue_message(kind, source.line, source.text)
-        }
-
-      :nomatch ->
-        css_issue_to_detail({kind, snippet}, original_css)
-    end
-  end
-
-  defp first_css_issue(css) do
-    case rule_sources(css) do
-      {:ok, rule_sources} ->
-        Enum.find_value(rule_sources, {:stylesheet, String.trim(css)}, &rule_issue/1)
-
-      {:error, source} ->
-        {:stylesheet, String.trim(source)}
-    end
-  end
-
-  defp rule_issue(%{selectors: selectors, declarations: declarations}) do
-    cond do
-      invalid_selector(selectors) ->
-        {:selector, invalid_selector(selectors)}
-
-      invalid_declaration(declarations) ->
-        {:declaration, invalid_declaration(declarations)}
-
-      true ->
-        nil
-    end
-  end
-
-  defp invalid_selector(selectors) do
-    selectors
-    |> split_selector_list()
-    |> Enum.map(&HtmlValidator.trim_css_whitespace/1)
-    |> Enum.find(fn selector ->
-      selector == "" or match?({:error, :invalid_css}, parse_selector(selector))
-    end)
-  end
-
-  defp invalid_declaration(declarations) do
-    declarations
-    |> declaration_sources()
-    |> Enum.find(fn declaration ->
-      match?({:error, :invalid_css}, HtmlValidator.validate_css_declaration(declaration))
-    end)
-    |> case do
-      nil ->
-        case String.trim(declarations) do
-          "" -> declarations
-          _ -> nil
-        end
-
-      declaration ->
-        declaration
-    end
+    {:ok, Map.merge(%{selectors: selectors, declarations: declarations, order: order}, metadata)}
   end
 
   @doc false
   @spec declaration_sources(String.t()) :: [String.t()]
-  def declaration_sources(source) do
-    source
-    |> declaration_parts()
-    |> Enum.map(&HtmlValidator.trim_css_whitespace/1)
-    |> Enum.reject(&(&1 == ""))
-  end
+  def declaration_sources(source),
+    do: Enum.map(CssSyntaxValidator.declarations(source), & &1.text)
 
-  defp declaration_spans(source) do
-    {spans, _cursor} =
-      source
-      |> declaration_parts()
-      |> Enum.reduce({[], 0}, fn part, {spans, cursor} ->
-        text = HtmlValidator.trim_css_whitespace(part)
+  defp declaration_spans(source), do: CssSyntaxValidator.declarations(source)
 
-        spans =
-          if text == "",
-            do: spans,
-            else:
-              then(:binary.match(part, text), fn {at, bytes} ->
-                [%{text: text, offset: cursor + at, length: bytes} | spans]
-              end)
-
-        {spans, cursor + byte_size(part) + 1}
-      end)
-
-    Enum.reverse(spans)
-  end
-
-  defp declaration_parts(source) do
-    {parts, current, _quote, _depth, _escaped?} =
-      source
-      |> HtmlValidator.css_syntax_units()
-      |> Enum.reduce({[], [], nil, 0, false}, fn character,
-                                                 {parts, current, quote, depth, escaped?} ->
-        case quoted_character_state(character, quote, escaped?) do
-          {:quoted, quote, escaped?} ->
-            {parts, [character | current], quote, depth, escaped?}
-
-          :syntax ->
-            cond do
-              character == "(" ->
-                {parts, [character | current], nil, depth + 1, false}
-
-              character == ")" ->
-                {parts, [character | current], nil, max(depth - 1, 0), false}
-
-              depth == 0 and character == ";" ->
-                part = current |> Enum.reverse() |> Enum.join()
-                {[part | parts], [], nil, depth, false}
-
-              true ->
-                {parts, [character | current], nil, depth, false}
-            end
-        end
-      end)
-
-    final = current |> Enum.reverse() |> Enum.join()
-
-    [final | parts]
-    |> Enum.reverse()
-  end
-
-  defp css_issue_to_detail({kind, source}, css) do
-    source = HtmlValidator.trim_css_whitespace(source)
-    {line, column} = source_location(css, source)
-
-    Diagnostics.diagnostic(:css, :invalid_css, css_issue_message(kind, line, source),
-      line: line,
-      column: column,
-      source: source
-    )
-  end
-
-  defp css_issue_message(kind, line, source) do
-    case kind do
-      :selector -> ~s(line #{line}: selector "#{source}" is invalid or unsupported)
-      :declaration -> ~s(line #{line}: declaration "#{source}" is invalid or unsupported)
-      :stylesheet -> ~s(line #{line}: CSS source "#{source}" is invalid)
-    end
-  end
-
-  defp declaration_error_detail(css, declaration, offset \\ nil) do
+  defp declaration_error_detail(css, declaration) do
     source = HtmlValidator.trim_css_whitespace(declaration)
-    {line, column} = source_location(css, source, offset)
+    {line, column} = source_location(css, source)
 
     Diagnostics.diagnostic(
       :css,
@@ -1815,26 +1207,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParser do
     )
   end
 
-  defp source_location(source, snippet, offset \\ nil) do
-    case snippet == "" do
-      true ->
-        {1, 1}
+  defp source_location(css, snippet) do
+    case :binary.match(css, snippet) do
+      {offset, _length} ->
+        lines = css |> binary_part(0, offset) |> String.split("\n", trim: false)
+        {length(lines), String.length(List.last(lines) || "") + 1}
 
-      false ->
-        case if(is_nil(offset),
-               do: :binary.match(source, snippet),
-               else: {offset, byte_size(snippet)}
-             ) do
-          {index, _length} ->
-            prefix = binary_part(source, 0, index)
-            lines = String.split(prefix, "\n", trim: false)
-            line = length(lines)
-            column = String.length(List.last(lines) || "") + 1
-            {line, column}
-
-          :nomatch ->
-            {1, 1}
-        end
+      :nomatch ->
+        projection = source_projection(css)
+        {offset, length} = :binary.match(projection.text, snippet)
+        source = source_record(projection, offset, length)
+        {source.line, source.column}
     end
   end
 end

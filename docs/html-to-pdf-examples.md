@@ -301,7 +301,9 @@ alias NativeElixirPdfUtilities.HtmlToPdf
 
 The Printing group stays together. The Delivery group is too tall for a page and splits between rows, with column headings repeated on each continuation page. Collapsed borders retain the bottom edge at page breaks.
 
-Individual table rows do not split across pages. Keep each row small enough to fit on a fresh page with its heading. See [table page breaks](html-to-pdf-compatibility.md#table-page-breaks) for the exact behavior.
+A fitting row stays together. An ordinary row taller than a fresh page can continue
+at whole lines or between indivisible items, with the table heading repeated.
+See [table page breaks](html-to-pdf-compatibility.md#table-page-breaks).
 
 ## Flex and grid
 
@@ -786,7 +788,13 @@ Include an inspection report and separate the shipment by production lot.</td></
 </html>
 ```
 
-Render it:
+Measure the header from its layout boxes. If you read a styled width directly
+in v1.1.0, pass the styled tree through font fallback and layout as shown below.
+A calculated width can carry font metrics until the containing width is known.
+To resolve one width separately, use
+`Layout.resolve_content_size(node.style, :width, containing_width_pt, nil)`.
+For example, `calc(2em + 20%)` declared at 20 pt resolves to 60 pt inside a
+100 pt containing block.
 
 ```elixir
 alias NativeElixirPdfUtilities.HtmlToPdf
@@ -898,6 +906,33 @@ alias NativeElixirPdfUtilities.HtmlToPdf
 </details>
 
 `break-inside: avoid` is best effort when the whole block is taller than a page. Use it for a bounded approval or totals block, and let long content paginate.
+
+### Number pages within each chapter
+
+A named element with a forced page break starts a page group. Add the following
+rules to a print stylesheet to place a continuation label on the second page
+of each chapter.
+
+```css
+@page {
+  margin: 24pt;
+}
+
+@page :nth(2 of chapter) {
+  @top-right {
+    content: "Chapter continued";
+  }
+}
+
+.chapter {
+  page: chapter;
+  break-before: page;
+}
+```
+
+Use `<section class="chapter">` around each chapter. A chapter with a single
+page has no continuation label. For the second sheet of the entire document,
+use `@page :nth(2)`.
 
 ## Labels
 
@@ -1127,7 +1162,7 @@ The renderer does not fetch remote assets. Your application controls fetching an
 
 ### Register a font
 
-Register a static TrueType font under your own family name. This example uses the bundled font so it runs immediately. Replace its path with your application font when needed:
+Register a static TrueType or WOFF 1 font under your own family name. For a TrueType collection, set `collection_index: 0` for its first face, or a later zero-based index. This example uses the bundled font so it runs immediately. Replace its path with your application font when needed:
 
 Save as `registered-font.html`.
 
@@ -1222,7 +1257,94 @@ font_bytes = File.read!(font_path)
 
 See [Fonts and text](html-to-pdf-compatibility.md#fonts-and-text) for fallback and embedding requirements. Font subsetting and PDF stream compression are enabled by default.
 
+## Automatic hyphenation and tabs
+
+Supply a language dictionary when enabling automatic hyphenation. A small
+exception list can cover document-specific words without a dictionary file:
+
+```elixir
+html = """
+<p lang="en" style="width:40pt;hyphens:auto;hyphenate-limit-lines:2">
+  hyphenation
+</p>
+<pre style="tab-size:4">Code\tQuantity\tPrice</pre>
+"""
+
+{:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render(html,
+  hyphenation_dictionaries: %{
+    "en" => %{
+      exceptions: ["hy-phen-ation"],
+      provenance: %{source: "Document-owned word list"}
+    }
+  }
+)
+```
+
+Dictionary keys use language tags. Matching falls back through parent tags;
+without a matching dictionary, automatic hyphenation adds no breaks. Dictionaries
+may also supply Liang `patterns`. Keep their source information in `provenance`.
+
+Tabs are preserved by `pre`, `pre-wrap` and `break-spaces`. Use `tab-size:20pt`
+for fixed length stops or `tab-size:2.5` for fractional space-based stops. The
+containing block supplies the space width even when a nested span changes fonts.
+
+
 ## Document features
+
+### Variable fonts and controls
+
+Set `REPORT_FONT_PATH` to a licensed variable font with weight and width axes.
+The PDF embeds the selected instance and its Unicode mapping.
+
+```elixir
+font_bytes = File.read!(System.fetch_env!("REPORT_FONT_PATH"))
+
+{:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render("""
+<p style='font-family:Report;font-weight:650;
+          font-variation-settings:"wdth" 110;font-kerning:none'>Hx0</p>
+""", fonts: [%{family: "Report", data: font_bytes}],
+     system_font_discovery: false)
+```
+
+A configuration can set `variation_settings: %{"wght" => 650}` or
+`named_instance: "Book"`. Numeric named-instance indexes start at zero. Unknown
+localized instance names behave as automatic selection; out-of-range numeric
+indexes return a diagnostic. Explicit axis settings override the named instance,
+and coordinates are clamped to the font's declared axis ranges.
+
+Font metric options use percentages, including numeric values:
+
+```elixir
+font = %{family: "Report", data: File.read!(System.fetch_env!("REPORT_FONT_PATH")),
+         size_adjust: 110, ascent_override: "85%",
+         descent_override: 20, line_gap_override: 0}
+
+{:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render(
+  "<p style='font-family:Report'>Hx0</p>", fonts: [font], system_font_discovery: false)
+```
+
+The equivalent `@font-face` descriptors use CSS percentages. These affect used
+font size and line metrics while the computed CSS `font-size` stays unchanged.
+Use `font-size-adjust: cap-height from-font` to keep the first selected face's
+cap-height aspect when falling back to another font.
+
+For a COLR/CPAL font, a named palette can override individual entries:
+
+```html
+<style>
+@font-palette-values --ReportColors {
+  font-family: Report;
+  base-palette: dark;
+  override-colors: 0 #148a35, 1 rgba(20,70,240,.5);
+}
+.report-mark { font-family: Report; font-palette: --ReportColors; }
+</style>
+```
+
+Feature controls preserve their precedence and font-face defaults. For example,
+turning common ligatures on can shape `ffi` in “office” as a single glyph when
+the selected font provides it. Unsupported glyph sequences follow the configured
+missing-glyph policy. See [font support and limitations](html-to-pdf-compatibility.md#fonts-and-text).
 
 ### Set PDF metadata
 
@@ -1708,6 +1830,11 @@ Data scripts and unused templates can accompany real choices without becoming op
 </select>
 ```
 
+Use the `label` attribute for an `optgroup` heading. A child `legend` in an
+`optgroup` and a `noscript` directly inside a `select` are unsupported. Place
+fallback text outside the control and supply its printable choices as `option`
+elements.
+
 The field retains both real choices and its approved initial value. The unused
 image is not resolved. The same script/template sibling rules apply to supported
 lists, description lists, table rows/groups and buttons. Ordinary scripts still
@@ -1848,8 +1975,9 @@ end)
 {:ok, pdf} = HtmlToPdf.render(html, forms: :interactive, system_font_discovery: false)
 ```
 
-Field counts, appearances and document pages have separate
-[resource limits](resource-limits.md#forms-and-attachments).
+Fields and widgets count toward the shared `max_entries` limit. Appearance
+output uses `max_output_bytes`, and `max_pages` bounds the document’s page count.
+See [resource limits](resource-limits.md#shared-processing-budgets).
 
 ### Language selectors
 
@@ -1885,8 +2013,8 @@ An initial popover remains closed when scripts are disabled:
 
 Author CSS can reveal static popover artwork with supported sizing and positioning,
 including the popover's fixed-position defaults. This does not activate the
-popover or simulate browser top-layer behavior. General fixed positioning remains
-unsupported for arbitrary HTML elements. See
+popover or simulate browser top-layer behavior. Fixed artwork on other HTML elements
+also repeats across printed pages; native controls appear on their first page only. See
 [positioning and transforms](html-to-pdf-compatibility.md#positioning-and-transforms).
 
 ### Named colors and horizontal rules
@@ -1947,7 +2075,7 @@ Summary typography, list markers and display follow supported author CSS.
 A `pattern` must match the whole initial value. For example,
 `pattern="[[a-z]&&[^aeiou]]+"` accepts `bcdf` and rejects `bade`. Invalid pattern
 syntax is ignored. Constraint violations still render; `:valid` and `:invalid`
-can style them. Pattern and URL checks have [resource limits](resource-limits.md#initial-html-form-values).
+can style them. Pattern and URL checks have [resource limits](resource-limits.md#shared-processing-budgets).
 
 ## MathML equations
 

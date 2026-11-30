@@ -2,6 +2,7 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
   @moduledoc false
   use GenServer
   import ExUnit.Assertions
+  alias NativeElixirPdfUtilities.TestSupport.BrowserParityTelemetry, as: Telemetry
 
   @doc """
   Prints a fixture in a fresh browser process and context, bounded by test concurrency.
@@ -11,18 +12,21 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
   """
   @spec print_pdf!(String.t(), String.t(), String.t(), map() | nil, keyword()) :: :ok
   def print_pdf!(binary, fixture, output, reference \\ nil, opts \\ []) do
-    slot = :erlang.phash2(self(), ExUnit.configuration()[:max_cases])
-    name = {:global, {__MODULE__, binary, self(), make_ref()}}
-    {:ok, pid} = GenServer.start(__MODULE__, {binary, slot, self(), opts}, name: name)
+    Telemetry.measure(:browser_capture, %{browser_input: fixture, output: output}, fn ->
+      slot = :erlang.phash2(self(), ExUnit.configuration()[:max_cases])
+      name = {:global, {__MODULE__, binary, self(), make_ref()}}
+      opts = Keyword.put(opts, :telemetry_context, Telemetry.context())
+      {:ok, pid} = GenServer.start(__MODULE__, {binary, slot, self(), opts}, name: name)
 
-    try do
-      case GenServer.call(pid, {:pdf, fixture, output, reference}, :infinity) do
-        :ok -> :ok
-        {:error, message} -> flunk(message)
+      try do
+        case GenServer.call(pid, {:pdf, fixture, output, reference}, :infinity) do
+          :ok -> :ok
+          {:error, message} -> flunk(message)
+        end
+      after
+        stop_browser(pid)
       end
-    after
-      stop_browser(pid)
-    end
+    end)
   end
 
   @doc "Closes the suite's browser processes and removes their temporary profiles."
@@ -54,9 +58,16 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
 
   @impl true
   def init({binary, slot, owner, opts}) do
+    Telemetry.attach(Keyword.fetch!(opts, :telemetry_context))
     owner_monitor = Process.monitor(owner)
     unique = "#{System.pid()}-#{System.unique_integer([:positive])}"
-    profile = Path.join(System.tmp_dir!(), "native-pdf-chrome-#{unique}")
+
+    profile =
+      Path.join(
+        System.get_env("CHROMIUM_PROFILE_ROOT", System.tmp_dir!()),
+        "native-pdf-chrome-#{unique}"
+      )
+
     log = Path.expand("tmp/browser_parity/.chrome/worker-#{slot}-#{unique}.log")
     File.mkdir_p!(Path.join(profile, "Default"))
     File.mkdir_p!(Path.dirname(log))
@@ -71,30 +82,38 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
       "--no-sandbox",
       "--disable-gpu",
       "--disable-dev-shm-usage",
+      # Keep fresh profiles from starting updater and background network work.
+      # Document requests still participate in the normal readiness checks.
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--no-first-run",
       "--allow-file-access-from-files",
-      "--run-all-compositor-stages-before-draw",
       "--remote-debugging-pipe",
       "--user-data-dir=#{profile}"
     ]
 
-    # Chrome's pipe uses descriptors 3 and 4. The shell only connects those
-    # descriptors to the Erlang port; every executable argument stays quoted.
+    # Only Chrome's control descriptors 3 and 4 use the Erlang pipe. Redirect
+    # ordinary stdio so helpers cannot retain that pipe after the browser exits.
+    # Every executable argument stays quoted.
     port =
-      Port.open({:spawn_executable, System.find_executable("sh")}, [
-        :binary,
-        :exit_status,
-        args: [
-          "-c",
-          "browser_log=$1; shift; exec \"$@\" 3<&0 4>&1 2>\"$browser_log\"",
-          "browser-pipe",
-          log,
-          binary | args ++ Keyword.get(opts, :browser_args, [])
-        ]
-      ])
+      Telemetry.measure(:browser_launch, %{browser: binary, profile: profile}, fn ->
+        Port.open({:spawn_executable, System.find_executable("sh")}, [
+          :binary,
+          :exit_status,
+          args: [
+            "-c",
+            "browser_log=$1; shift; exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null 2>\"$browser_log\"",
+            "browser-pipe",
+            log,
+            binary | args ++ Keyword.get(opts, :browser_args, [])
+          ]
+        ])
+      end)
 
     {:ok,
      %{
        port: port,
+       exit_status: nil,
        owner_monitor: owner_monitor,
        clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end),
        timeout: Keyword.get(opts, :timeout, ExUnit.configuration()[:timeout]),
@@ -137,7 +156,13 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
         else: "file://" <> URI.encode(Path.expand(fixture))
 
     try do
-      {context, state} = command(state, "Target.createBrowserContext")
+      if state.exit_status != nil,
+        do: raise("Chrome pipe exited with status #{state.exit_status}")
+
+      {context, state} =
+        Telemetry.measure(:browser_context, %{}, fn ->
+          command(state, "Target.createBrowserContext")
+        end)
 
       {target, state} =
         command(state, "Target.createTarget", %{
@@ -211,14 +236,27 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
           event["loaderId"] == navigation["loaderId"] and event["name"] == "load"
         end)
 
-      state = await_documents(state, session)
+      state =
+        if reference do
+          {_, state} = command(state, "Page.bringToFront", %{}, session)
+          state
+        else
+          state
+        end
+
+      state =
+        Telemetry.measure(:browser_readiness, %{}, fn -> await_documents(state, session) end)
+
       File.write!(output <> ".readiness.json", :json.encode(state.readiness))
 
-      {pdf, state} = print_page(state, session)
+      {pdf, state} = Telemetry.measure(:browser_print, %{}, fn -> print_page(state, session) end)
 
       {pdf, state} =
         if reference,
-          do: raster_svg_reference(state, session, output, pdf),
+          do:
+            Telemetry.measure(:svg_reference, %{}, fn ->
+              raster_svg_reference(state, session, output, pdf, reference)
+            end),
           else: {pdf, state}
 
       File.write!(output, Base.decode64!(pdf["data"]))
@@ -252,28 +290,34 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
       {port, {:data, data}} when port == state.port ->
         {:noreply, %{state | buffer: state.buffer <> data}}
 
-      {port, {:exit_status, _status}} when port == state.port ->
-        {:stop, :normal, state}
+      {port, {:exit_status, status}} when port == state.port ->
+        # The executable may exit before its owner's print call reaches this
+        # mailbox. Keep the worker alive to return the same failure diagnostic
+        # as an exit observed while a request is executing.
+        {:noreply, %{state | exit_status: status}}
     end
   end
 
   @impl true
   def terminate(_reason, state) do
-    if Port.info(state.port) do
-      # Closing the pipe lets Chrome flush its profile asynchronously. Ask it
-      # to exit and wait before removing files it may still be writing.
-      Port.command(state.port, [:json.encode(%{id: state.next_id, method: "Browser.close"}), 0])
-      port = state.port
+    Telemetry.measure(:browser_cleanup, %{profile: state.profile}, fn ->
+      if Port.info(state.port) do
+        # Closing the pipe lets Chrome flush its profile asynchronously. Ask it
+        # to exit and wait before removing files it may still be writing.
+        Port.command(state.port, [:json.encode(%{id: state.next_id, method: "Browser.close"}), 0])
+        port = state.port
 
-      receive do
-        {^port, {:exit_status, _status}} -> :ok
-      after
-        ExUnit.configuration()[:timeout] -> raise("Chrome did not exit; log: #{state.log}")
+        receive do
+          {^port, {:exit_status, status}} ->
+            Telemetry.annotate(%{browser_exit_status: status})
+        after
+          ExUnit.configuration()[:timeout] -> raise("Chrome did not exit; log: #{state.log}")
+        end
       end
-    end
 
-    File.rm_rf!(state.profile)
-    :ok
+      File.rm_rf!(state.profile)
+      :ok
+    end)
   end
 
   # The parent load event does not establish that every embedded document has
@@ -388,11 +432,20 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
     %{state | events: [message | state.events]}
   end
 
-  defp raster_svg_reference(state, session, output, pdf) do
+  defp raster_svg_reference(state, session, output, pdf, reference) do
+    # Inactive tabs can wait indefinitely for a screenshot compositor frame.
+    # Keep activation explicit at the screenshot boundary.
+    {_, state} = command(state, "Page.bringToFront", %{}, session)
     File.write!(Path.rootname(output) <> "-vector.pdf", Base.decode64!(pdf["data"]))
 
-    {targets, state} =
-      evaluate(state, session, File.read!(Path.join(__DIR__, "chromium_svg_reference.js")))
+    script = File.read!(Path.join(__DIR__, "chromium_svg_reference.js"))
+
+    script =
+      if reference[:mode] == :compositor,
+        do: "globalThis.__nativePdfCompositorReference = true;" <> script,
+        else: script
+
+    {targets, state} = evaluate(state, session, script)
 
     if targets == [], do: raise("Chrome SVG PNG reference found no painted SVG viewports")
     File.write!(Path.join(Path.dirname(output), "svg-viewports.json"), :json.encode(targets))
@@ -488,6 +541,7 @@ defmodule NativeElixirPdfUtilities.TestSupport.ChromiumPool do
   end
 
   defp command(state, method, params \\ %{}, session \\ nil) do
+    Telemetry.annotate(%{cdp_method: method})
     message = %{id: state.next_id, method: method, params: params}
     message = if session, do: Map.put(message, :sessionId, session), else: message
     Port.command(state.port, [:json.encode(message), 0])

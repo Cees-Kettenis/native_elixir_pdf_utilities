@@ -27,11 +27,11 @@ jobs:
         run: |
           matrix="$(./scripts/quality-matrix --matrix-json)"
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
-          jobs="$(printf '%s' "${matrix}" | jq -c '{include: [.include[] as $runtime | $runtime + {suite: "checks", partition: 0}, (range(1; 4) as $partition | $runtime + {suite: "parity", partition: $partition})]}')"
+          jobs="$(printf '%s' "${matrix}" | jq -c '{include: [.include[] as $runtime | $runtime + {suite: "checks"}, $runtime + {suite: "parity"}]}')"
           echo "jobs=${jobs}" >> "${GITHUB_OUTPUT}"
 
   runtime-checks:
-    name: Elixir ${{ matrix.elixir }} ${{ matrix.suite }} ${{ matrix.partition }}
+    name: Elixir ${{ matrix.elixir }} ${{ matrix.suite }}
     needs: runtime-matrix
     runs-on: ubuntu-latest
     strategy:
@@ -39,9 +39,11 @@ jobs:
       matrix: ${{ fromJSON(needs.runtime-matrix.outputs.jobs) }}
     container:
       image: ${{ matrix.image }}
+      options: --tmpfs /browser-profiles:rw,noexec,nosuid,size=128m,mode=1777
     env:
       MIX_ENV: test
       CHROMIUM_BIN: /usr/bin/chromium
+      CHROMIUM_PROFILE_ROOT: /browser-profiles
     steps:
       - uses: actions/checkout@v6
 
@@ -59,6 +61,37 @@ jobs:
             command -v "$tool"
           done
 
+      - name: Identify browser toolchain
+        id: browser-toolchain
+        if: matrix.suite == 'parity'
+        shell: bash
+        env:
+          JOB_CONTAINER_ID: ${{ job.container.id }}
+          SVG_INPUTS: ${{ hashFiles('lib/**/*svg*.ex', 'test/support/**', 'test/fixtures/html_to_pdf/svg/**', 'test/html_to_pdf/browser_parity/svg_converter_discrepancy_browser_parity_test.exs', 'test/test_helper.exs', 'mix.exs', 'mix.lock', 'ci/runtime-matrix.json', 'scripts/quality-matrix', '.github/workflows/ci.yml') }}
+          BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          image_id="$(curl --fail --silent --show-error --unix-socket /var/run/docker.sock "http://localhost/containers/${JOB_CONTAINER_ID}/json" |
+            elixir -e 'image = IO.read(:stdio, :eof) |> :json.decode() |> Map.fetch!("Image"); true = Regex.match?(~r/^sha256:[a-f0-9]{64}$/, image); IO.write(image)')"
+          echo "BROWSER_PARITY_TOOLCHAIN=${image_id}" >> "${GITHUB_ENV}"
+          echo "BROWSER_PARITY_CACHE=${GITHUB_WORKSPACE}/.quality/browser-reference-cache/elixir-${{ matrix.elixir }}" >> "${GITHUB_ENV}"
+          image_key="browser-references-v2-${{ matrix.elixir }}-${image_id#sha256:}-"
+          echo "image-key=${image_key}" >> "${GITHUB_OUTPUT}"
+          echo "base-key=${image_key}${SVG_INPUTS}-${BASE_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "head-key=${image_key}${SVG_INPUTS}-${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+      # Entries verify source bytes, resources, fonts and rendering options again
+      # after restoration. The test cache evicts entries above 64 MiB per runtime.
+      - name: Restore browser references
+        id: browser-references
+        if: matrix.suite == 'parity'
+        uses: actions/cache/restore@v5
+        with:
+          path: .quality/browser-reference-cache/elixir-${{ matrix.elixir }}
+          key: ${{ steps.browser-toolchain.outputs.head-key }}
+          restore-keys: |
+            ${{ steps.browser-toolchain.outputs.base-key }}
+            ${{ steps.browser-toolchain.outputs.image-key }}
+
       - name: Restore Mix and Dialyzer caches
         uses: actions/cache@v5
         with:
@@ -66,8 +99,10 @@ jobs:
             deps
             _build
             priv/plts
-          key: mix-elixir-${{ steps.runtime.outputs.cache-key }}-${{ hashFiles('mix.lock') }}
+          # Parity must not claim the checks archive before Dialyzer saves its PLT.
+          key: mix-v2-${{ matrix.suite }}-elixir-${{ steps.runtime.outputs.cache-key }}-${{ hashFiles('mix.lock') }}
           restore-keys: |
+            mix-v2-${{ matrix.suite }}-elixir-${{ steps.runtime.outputs.cache-key }}-
             mix-elixir-${{ steps.runtime.outputs.cache-key }}-
 
       - name: Install dependencies
@@ -95,7 +130,7 @@ jobs:
       - name: Compile project with warnings as errors
         run: mix compile --warnings-as-errors
 
-      # Ordinary checks and each parity partition have independent runners.
+      # Ordinary checks and complete parity suites have independent runners.
       # The newest supported minor owns coverage, Dialyzer and performance.
       - name: Check formatting and dependencies
         if: matrix.suite == 'checks' && matrix.canonical
@@ -111,6 +146,13 @@ jobs:
         if: matrix.suite == 'checks' && matrix.canonical
         run: mix test --cover --warnings-as-errors
 
+      - name: Run development app route tests
+        if: matrix.suite == 'checks' && matrix.canonical
+        working-directory: dev/manual_web
+        run: |
+          mix deps.get
+          mix test --warnings-as-errors
+
       - name: Run Dialyzer
         if: matrix.suite == 'checks' && matrix.canonical
         run: mix dialyzer --no-compile
@@ -119,8 +161,15 @@ jobs:
         id: browser-parity
         if: matrix.suite == 'parity'
         env:
-          MIX_TEST_PARTITION: ${{ matrix.partition }}
-        run: mix test.browser_parity --partitions 3 --warnings-as-errors
+          SVG_DISCREPANCY_REPEATS: ${{ steps.browser-references.outputs.cache-matched-key == steps.browser-toolchain.outputs.base-key && 'representative' || 'all' }}
+        run: env -u MIX_TEST_PARTITION mix test.browser_parity --warnings-as-errors
+
+      - name: Save browser references
+        if: matrix.suite == 'parity' && steps.browser-references.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .quality/browser-reference-cache/elixir-${{ matrix.elixir }}
+          key: ${{ steps.browser-toolchain.outputs.head-key }}
 
       - name: Check performance against recorded baselines
         if: matrix.suite == 'checks' && matrix.canonical
@@ -149,12 +198,29 @@ jobs:
         if: failure() && steps.browser-parity.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
-          name: browser-parity-artifacts-elixir-${{ matrix.elixir }}-partition-${{ matrix.partition }}
-          path: tmp/browser_parity
+          name: browser-parity-artifacts-elixir-${{ matrix.elixir }}
+          path: |
+            tmp/browser_parity
+            tmp/test_artifacts
+          retention-days: 7
+
+      - name: Summarize browser parity work
+        if: always() && (steps.browser-parity.outcome == 'success' || steps.browser-parity.outcome == 'failure')
+        run: |
+          mkdir -p .quality/browser-parity
+          mix run --no-start --no-compile scripts/browser-parity-report.exs .quality/browser-parity > .quality/browser-parity/report.json
+          elixir -e 'report = File.read!(".quality/browser-parity/report.json") |> :json.decode(); IO.puts("Browser reference cache: #{inspect(report["reference_cache"])}")' | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload browser parity telemetry
+        if: always() && matrix.suite == 'parity'
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-parity-telemetry-elixir-${{ matrix.elixir }}
+          path: .quality/browser-parity
           retention-days: 7
 
   # Keep the existing required check names, and never report success if a
-  # partition failed, was cancelled or did not run.
+  # suite failed, was cancelled or did not run.
   supported-elixir:
     name: Elixir ${{ matrix.elixir }}
     needs: [runtime-matrix, runtime-checks]
@@ -163,7 +229,7 @@ jobs:
     strategy:
       matrix: ${{ fromJSON(needs.runtime-matrix.outputs.matrix) }}
     steps:
-      - name: Require all runtime checks and browser partitions
+      - name: Require all runtime checks and complete browser suites
         env:
           RESULT: ${{ needs.runtime-checks.result }}
         run: test "${RESULT}" = success

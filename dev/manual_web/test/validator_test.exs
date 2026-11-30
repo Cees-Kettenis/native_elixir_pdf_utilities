@@ -36,7 +36,7 @@ defmodule ManualWeb.ValidatorTest do
 
     oversized =
       upload(
-        :binary.copy("x", NativeElixirPdfUtilities.Limits.get(:max_svg_bytes) + 1),
+        :binary.copy("x", NativeElixirPdfUtilities.Limits.get(:max_input_bytes) + 1),
         "large.svg",
         "image/svg+xml"
       )
@@ -62,7 +62,8 @@ defmodule ManualWeb.ValidatorTest do
             [
               margin: "20mm",
               page_size: {:letter, :landscape},
-              unsupported_glyphs: :error
+              unsupported_glyphs: :error,
+              outlines: false
             ]} =
              Validator.html_options(%{
                "page_size" => "letter",

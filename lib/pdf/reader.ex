@@ -10,6 +10,8 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Tokenizer
+  alias NativeElixirPdfUtilities.Validators.FlateValidator
+  alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   import Bitwise
 
@@ -138,10 +140,22 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   @spec read_validated(binary()) ::
           {:ok, PdfValidator.context()}
           | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def read_validated(pdf) do
+  def read_validated(pdf), do: read_validated(pdf, :new, false)
+
+  @doc false
+  @spec read_admitted(binary()) ::
+          {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def read_admitted(pdf), do: read_validated(pdf, :admitted, false)
+
+  @doc false
+  @spec read_for_import(binary(), :new | :admitted) ::
+          {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def read_for_import(pdf, admission \\ :new), do: read_validated(pdf, admission, true)
+
+  defp read_validated(pdf, admission, import?) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :read, fn ->
       PdfValidator.with_reader_budget(fn ->
-        with {:ok, probe} <- probe(pdf),
+        with {:ok, probe} <- probe(pdf, admission),
              :ok <-
                PdfValidator.validate_unencrypted(probe.trailer,
                  operation: :read,
@@ -150,6 +164,11 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
              xref = probe.xref,
              trailer = probe.trailer,
              {:ok, objects} <- load_objects(pdf, xref),
+             objects =
+               if(import?,
+                 do: OptionalContentValidator.import_objects(objects, xref, trailer),
+                 else: objects
+               ),
              {:ok, context} <-
                PdfValidator.validate(
                  %{
@@ -174,10 +193,13 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   @doc false
   @spec probe(term()) ::
           {:ok, probe_context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def probe(pdf) do
+  def probe(pdf), do: probe(pdf, :new)
+
+  defp probe(pdf, admission) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :read, fn ->
       PdfValidator.with_reader_budget(fn ->
-        with :ok <- PdfValidator.validate_input(pdf, operation: :read, module: __MODULE__),
+        with :ok <-
+               PdfValidator.validate_input(pdf, [operation: :read, module: __MODULE__], admission),
              {:ok, xref_offset} <- final_xref_offset(pdf),
              {:ok, xref, trailer, revisions} <- parse_xref_chain(pdf, xref_offset, %{}, 0),
              :ok <-
@@ -273,7 +295,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp final_xref_offset(pdf) do
-    PdfValidator.charge_reader_budget(:max_pdf_reader_work, byte_size(pdf))
+    PdfValidator.charge_reader_budget(:max_work, byte_size(pdf))
 
     case Regex.scan(~r/startxref\s*(\d+)\s*%%EOF\s*\z/s, pdf) do
       [[_, offset_text]] ->
@@ -571,7 +593,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp xref_length_candidates(pdf, {object, generation}) do
-    PdfValidator.charge_reader_budget(:max_pdf_reader_work, byte_size(pdf))
+    PdfValidator.charge_reader_budget(:max_work, byte_size(pdf))
     whitespace = "[\\x00\\t\\n\\f\\r ]"
 
     {:ok, pattern} =
@@ -609,7 +631,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   defp xref_candidate_offsets(pdf, pattern, position, offsets, count) do
     case Regex.run(pattern, pdf, offset: position, return: :index, capture: :all_but_first) do
       [{offset, length}] ->
-        with :ok <- PdfValidator.validate_reader_size(count + 1, :max_pdf_xref_length_candidates) do
+        with :ok <- PdfValidator.validate_reader_size(count + 1, :max_entries) do
           xref_candidate_offsets(pdf, pattern, offset + length, [offset | offsets], count + 1)
         end
 
@@ -619,7 +641,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp candidate_object_limit(pdf, offset) do
-    PdfValidator.charge_reader_budget(:max_pdf_reader_work, byte_size(pdf) - offset)
+    PdfValidator.charge_reader_budget(:max_work, byte_size(pdf) - offset)
     tail = binary_part(pdf, offset, byte_size(pdf) - offset)
 
     case Regex.run(~r/\bendobj\b/, tail, return: :index) do
@@ -668,7 +690,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
              [type_width, field_width, generation_width],
              &(is_integer(&1) and &1 >= 0)
            ),
-         :ok <- PdfValidator.validate_reader_size(Enum.max(widths), :max_pdf_numeric_token_bytes),
+         :ok <- PdfValidator.validate_reader_size(Enum.max(widths), :max_numeric_token_bytes),
          row_width when row_width > 0 <- type_width + field_width + generation_width,
          {:ok, object_numbers} <- xref_index_objects(index, size),
          true <- byte_size(data) == length(object_numbers) * row_width do
@@ -704,7 +726,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
                        operation: :read,
                        module: __MODULE__
                      ) do
-                PdfValidator.charge_reader_budget(:max_pdf_reader_values, count)
+                PdfValidator.charge_reader_budget(:max_entries, count)
                 range = if count == 0, do: [], else: Enum.to_list(first..(first + count - 1))
 
                 if Enum.any?(range, &MapSet.member?(seen, &1)) do
@@ -771,7 +793,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp parse_value(tokens, depth) do
-    PdfValidator.charge_reader_budget(:max_pdf_reader_values, 1)
+    PdfValidator.charge_reader_budget(:max_entries, 1)
 
     case tokens do
       [{:int, first}, {:int, second}, :R | rest] ->
@@ -1145,7 +1167,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
              operation: :read,
              module: __MODULE__
            ),
-         :ok <- PdfValidator.charge_reader_budget(:max_pdf_reader_work, first),
+         :ok <- PdfValidator.charge_reader_budget(:max_work, first),
          header <- binary_part(data, 0, first),
          tokens when is_list(tokens) <- Tokenizer.new(header) |> Tokenizer.tokenize_all(),
          true <- length(tokens) == count * 2,
@@ -1234,7 +1256,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
 
   defp decode_stream(stream, filters, ref) do
     if filters == [] do
-      PdfValidator.charge_reader_budget(:max_pdf_reader_decoded_bytes, byte_size(stream))
+      PdfValidator.charge_reader_budget(:max_decoded_bytes, byte_size(stream))
     end
 
     with {:ok, decoded} <-
@@ -1248,7 +1270,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp decode_filter(%{name: filter, parameters: parameters}, {:ok, data}, ref) do
-    PdfValidator.charge_reader_budget(:max_pdf_reader_work, byte_size(data))
+    PdfValidator.charge_reader_budget(:max_work, byte_size(data))
 
     result =
       case filter do
@@ -1269,8 +1291,12 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
       end
 
     with {:ok, data} <- result,
-         :ok <- PdfValidator.charge_reader_budget(:max_pdf_reader_decoded_bytes, byte_size(data)),
-         :ok <- PdfValidator.charge_reader_budget(:max_pdf_reader_work, byte_size(data)),
+         :ok <- PdfValidator.charge_reader_budget(:max_decoded_bytes, byte_size(data)),
+         :ok <-
+           if(filter == "FlateDecode",
+             do: :ok,
+             else: PdfValidator.charge_reader_budget(:max_work, byte_size(data))
+           ),
          {:ok, data} <- apply_predictor(data, parameters, ref) do
       {:cont, {:ok, data}}
     else
@@ -1279,33 +1305,17 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   end
 
   defp inflate(data, ref) do
-    zlib = :zlib.open()
+    limit = PdfValidator.reader_decode_limit(byte_size(data))
 
-    try do
-      :ok = :zlib.inflateInit(zlib)
+    case FlateValidator.inflate(data, 15, fn _status, size, bytes ->
+           with :ok <- PdfValidator.validate_decoding_progress(size, limit, ref),
+                do: PdfValidator.charge_stream_work(bytes, ref)
+         end) do
+      :invalid_data ->
+        error(:filter, :invalid_pdf_input, "FlateDecode data is invalid", object: ref)
 
-      limit = PdfValidator.reader_decode_limit(byte_size(data))
-
-      inflate_chunks(zlib, data, limit, 0, [], ref)
-    rescue
-      _ -> error(:filter, :invalid_pdf_input, "FlateDecode data is invalid", object: ref)
-    after
-      :zlib.close(zlib)
-    end
-  end
-
-  defp inflate_chunks(zlib, data, limit, decoded_size, decoded, ref) do
-    # safeInflate returns at most one bounded zlib output buffer per call.
-    {status, output} = :zlib.safeInflate(zlib, data)
-    decoded_size = decoded_size + IO.iodata_length(output)
-
-    with :ok <- PdfValidator.validate_decoding_progress(decoded_size, limit, ref) do
-      if status == :finished do
-        :ok = :zlib.inflateEnd(zlib)
-        {:ok, IO.iodata_to_binary(Enum.reverse([output | decoded]))}
-      else
-        inflate_chunks(zlib, <<>>, limit, decoded_size, [output | decoded], ref)
-      end
+      result ->
+        result
     end
   end
 

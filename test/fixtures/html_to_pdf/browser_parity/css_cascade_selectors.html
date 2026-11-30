@@ -39,6 +39,107 @@
       #important { color: #1d4ed8 !important; }
       .hidden { display: none; }
     </style>
+    <!-- Selectors 4, 22 January 2026, sections 4, 5, 12, 13 and 15;
+         CSS Shadow Parts 1, 16 December 2025, section 3. Authored by hand.
+         These rows reuse this fixture's existing A4 canvas and capture. -->
+    <style>
+      @namespace h "http://www.w3.org/1999/xhtml";
+      @namespace s "http://www.w3.org/2000/svg";
+      @namespace m "http://www.w3.org/1998/Math/MathML";
+      @namespace x "urn:selector-attribute";
+      .selector-matrix { margin-top:12pt; }
+      .selector-matrix p { margin:0; line-height:12pt; color:#111827; }
+      .selector-matrix .probe { display:none; }
+      .selector-matrix h3 { font-size:10pt; line-height:12pt; margin:0; }
+      .selector-matrix p + p { border-left:2pt solid #0f766e; }
+      .selector-matrix h3 ~ p { padding-left:3pt; }
+      .selector-matrix :where(#selector-specificity) { color:red; }
+      .selector-matrix :is(.specificity, #absent-selector) { color:#064f80; }
+      .selector-matrix p:not(.specificity, div > .exclude) { background-color:#e8f2fa; }
+      .selector-matrix p:has(> .probe:checked) { color:#972727; }
+      .selector-matrix p:has(+ .next-row) { font-weight:bold; }
+      .selector-matrix p:nth-child(2n \6f f .filtered) { color:#0f766e; }
+      .selector-matrix p:nth-last-child(1 of .filtered) { font-style:italic; }
+      .selector-matrix p:has(> a:any-link), .selector-matrix p:has(> input:placeholder-shown), .selector-matrix p:has(> input:out-of-range) { color:#064f80; }
+      h|p.namespace-row { color:#972727; }
+      |p.namespace-row { color:red; }
+      .selector-matrix .direction-row:dir(ltr) { color:#064f80; }
+      .selector-matrix .direction-row:dir(rtl) { color:red; }
+      s|rect#selector-ns-svg { fill:#972727; }
+      s|rect#selector-ns-svg[|data-mark=yes] { fill:#0f766e; }
+      s|rect#selector-ns-svg[x|data-mark] { fill:red; }
+      m|mspace#selector-ns-math { background-color:#064f80; }
+      .selector-matrix .foreign-row { height:12pt; line-height:12pt; }
+      .selector-matrix .foreign-row svg { display:block; }
+      .selector-matrix .foreign-row math { vertical-align:top; }
+      #selector-shadow::part(\6c abel):lang(fr) { color:#064f80; }
+      #selector-shadow::part(label):lang(en) { color:red; }
+      @future ignored { .selector-matrix p { color:red; } }
+      .selector-matrix .recovery { broken; color:#0f766e; padding:; }
+    </style>
+    <!-- Cascade 5, 13 January 2022, sections 6 and 7; Cascade 6, 6 September
+         2024, section 2; Variables 1, 16 June 2022, sections 2 and 3;
+         Properties and Values API 1, 26 March 2024, sections 2, 3 and 5;
+         Nesting 1, 22 January 2026, sections 2 and 3. Independently authored.
+         Each row uses previously blank space in this independent document. -->
+    <style>
+      .cascade-matrix { position:relative;margin-top:12pt; font-size:9pt; color:#064f80; }
+      .cascade-row { height:12pt; width:300pt; line-height:12pt; margin:0; }
+      @layer cascade-base,cascade-theme;
+      @layer cascade-base {
+        .cascade-normal { color:red; }
+        .cascade-important { color:#0f766e!important; }
+        .cascade-rollback { color:#064f80; }
+        .cascade-custom { --cascade-tone:#0f766e; }
+      }
+      @layer cascade-theme {
+        .cascade-normal { color:#0f766e; }
+        .cascade-important { color:red!important; }
+        .cascade-rollback { color:red; color:revert-layer; }
+      }
+      .cascade-inline { color:#064f80; }
+      .cascade-matrix .cascade-nested,#cascade-absent {
+        & > span { color:#0f766e; }
+        color:red;
+        color:#064f80;
+      }
+      .cascade-matrix .cascade-nested > span { color:red; }
+      .cascade-custom { --cascade-tone:var(--missing,revert-layer);color:var(--cascade-tone); }
+      .cascade-invalid { color:red;color:var(--missing); }
+      .cascade-token span { display:inline-block;--cascade-number:2;width:var(--cascade-number)pt;color:#0f766e; }
+      .cascade-shorthand { font-weight:bold;font-style:italic;font:9pt/12pt "DejaVu Sans";color:#0f766e; }
+      @property --cascade-size { syntax:'<length>';inherits:false;initial-value:120pt; }
+      @property --cascade-color { syntax:'<color>';inherits:true;initial-value:#0f766e; }
+      @property --cascade-relative { syntax:'<length>';inherits:true;initial-value:1pt; }
+      .cascade-typed { --cascade-size:bad;width:var(--cascade-size);background-color:#e8f2fa;color:var(--cascade-color); }
+      .cascade-relative { font-size:9pt;--cascade-relative:12em; }
+      .cascade-relative span { display:block;font-size:9pt;width:var(--cascade-relative);background-color:#e8f2fa; }
+      @scope (.cascade-scope) {
+        .cascade-near { color:#0f766e; }
+        #cascade-specific { color:#064f80; }
+        & .cascade-zero { color:red; }
+      }
+      @scope (.cascade-matrix) {
+        .cascade-near { color:red; }
+        .cascade-specific { color:red; }
+      }
+      .cascade-matrix .cascade-zero { color:#0f766e; }
+      @scope (.cascade-scope) to (.cascade-stop) { .cascade-limited { color:red; } }
+      .cascade-scope > .cascade-limited { color:#0f766e; }
+      #cascade-part::part(label) { color:#0f766e; }
+      .cascade-lineheight { --cascade-height:12pt;line-height:var(--cascade-height);--cascade-relative:0.75lh;font-size:var(--cascade-relative); }
+      .cascade-font-height { --cascade-relative:0.75lh;font:var(--cascade-relative)/12pt "DejaVu Sans"; }
+      .cascade-inherited-lineheight { position:absolute;left:330pt;top:228pt;width:200pt;height:12pt;line-height:var(--missing); }
+      @layer cascade-base { .cascade-literal { --tone:#064f80; } }
+      .cascade-literal { position:absolute;left:330pt;top:0;width:200pt; --tone:revert-layer; --fill:initial; color:var(--tone); background:var(--fill,#e8f2fa); }
+      /* Selectors 4, 22 January 2026, attribute selectors and grammar. */
+      .compact-flags { position:absolute; left:351pt; top:549pt; width:200pt; font-size:9pt; }
+      .compact-flags, [data-unused='ok'i] { font-weight:bold; }
+      [data-status="ok"i]::before { content:"Compact "; }
+      @supports selector([data-status='ok'I]) {
+        .compact-flags::after { content:" supported"; }
+      }
+    </style>
   </head>
   <body>
     <main class="sheet">
@@ -56,6 +157,50 @@
       <section style="--Accent: #15803d; --accent: #fef3c7; color: var(--Accent); background-color: var(--accent); margin-top: 6pt; padding: 5pt">
         case-sensitive inline variables
       </section>
+      <section class="selector-matrix">
+        <h3>Static selector relationships</h3>
+        <p class="specificity filtered" id="selector-specificity">Logical specificity and zero specificity</p>
+        <p class="filtered">Filtered forward position</p>
+        <p class="filtered">Filtered reverse position</p>
+        <p><input class="probe" type="checkbox" checked>Checked child relationship</p>
+        <p class="next-row">Adjacent relationship and preceding anchor</p>
+        <p><a class="probe" href="#selector-specificity">Link</a>Initial link selection</p>
+        <p><input class="probe" placeholder="Hint">Initial placeholder selection</p>
+        <p><input class="probe" type="number" min="1" max="4" value="8">Initial range selection</p>
+        <p class="namespace-row">Qualified HTML namespace</p>
+        <p dir="ltr" class="direction-row">Initial direction selection</p>
+        <p class="recovery">Declaration and unknown rule recovery</p>
+        <div id="selector-shadow"><span slot="label">Scoped assigned text</span><template shadowrootmode="open"><style>:host{display:block}:host-context(.selector-matrix) ::slotted(span){color:#0f766e}span{display:block}</style><slot name="label"></slot><span part="label" lang="fr">Explicit shadow part</span></template></div>
+        <div class="foreign-row"><svg width="120pt" height="12pt"><rect id="selector-ns-svg" data-mark="yes" width="120pt" height="12pt" /></svg></div>
+        <div class="foreign-row"><math><mspace id="selector-ns-math" width="120pt" height="8pt" depth="0pt" /></math></div>
+      </section>
+      <section class="cascade-matrix">
+        <p class="cascade-row cascade-normal">Normal layer order</p>
+        <p class="cascade-row cascade-important">Important layer reversal</p>
+        <p class="cascade-row cascade-rollback">Layer rollback</p>
+        <p class="cascade-row cascade-inline" style="color:revert-layer!important">Inline important rollback</p>
+        <p class="cascade-row cascade-nested"><span>Nesting specificity</span></p>
+        <p class="cascade-row cascade-custom">Computed custom rollback</p>
+        <p class="cascade-row cascade-invalid">Invalid variable defaults</p>
+        <p class="cascade-row cascade-token"><span>Token boundary stays separate</span></p>
+        <p class="cascade-row cascade-shorthand">Font shorthand reset</p>
+        <p class="cascade-row cascade-typed">Typed default</p>
+        <p class="cascade-row cascade-relative"><span>Typed em inheritance</span></p>
+        <div class="cascade-scope">
+          <p class="cascade-row cascade-near">Nearby scope</p>
+          <p class="cascade-row cascade-specific" id="cascade-specific">Scope specificity</p>
+          <p class="cascade-row cascade-zero">Zero nesting specificity</p>
+          <p class="cascade-row cascade-limited">Inside scope</p>
+          <div class="cascade-stop"><p class="cascade-row cascade-limited">Beyond scope limit</p></div>
+        </div>
+        <div class="cascade-row" id="cascade-part"><template shadowrootmode="open"><style>:host{display:block}@scope(:host){span{color:red}}</style><span part="label">Scoped shadow part</span></template></div>
+        <div class="cascade-row"><style>@scope { .cascade-implicit {color:#0f766e} }</style><span class="cascade-implicit">Implicit scope</span></div>
+        <p class="cascade-row cascade-lineheight">Independent variable line height</p>
+        <p class="cascade-row cascade-font-height">Independent shorthand line height</p>
+        <div class="cascade-inherited-lineheight">Inherited line height</div>
+        <p class="cascade-row cascade-literal">Literal custom property defaults</p>
+      </section>
+      <p class="cascade-row compact-flags" data-status="OK">selector</p>
     </main>
   </body>
 </html>

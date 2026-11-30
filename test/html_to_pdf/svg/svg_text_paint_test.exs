@@ -5,18 +5,18 @@ Code.require_file(Paths.support("svg_public_workflow.ex"))
 Code.require_file(Paths.support("png_fixture.ex"))
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPaintTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Pdf.Reader
 
+  alias NativeElixirPdfUtilities.{Limits}
+
   setup do
     limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
+
     data = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
     %{limits: limits, data: data}
   end
-
-  alias NativeElixirPdfUtilities.{Limits}
 
   test "HTML enclosing link retains the same text plan when fill is a server" do
     html =
@@ -48,6 +48,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPaintTest do
     assert {:error, {:no_extractable_text, _}} =
              NativeElixirPdfUtilities.Text.extract(pdf, layout: false)
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPaintGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Pdf.Reader
+
+  alias NativeElixirPdfUtilities.{Limits}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    data = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
+    %{limits: limits, data: data}
+  end
 
   test("overlapping opaque bands keep source painter order and charge their emitted paths", %{
     limits: _limits
@@ -65,7 +80,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPaintTest do
     refute pdf =~ "/Subtype /Link"
     assert :ok = NativeElixirPdfUtilities.TestSupport.SvgPublicWorkflow.assert_image(pdf, false)
     assert {:ok, _document} = Reader.read(pdf)
-    Limits.install(Map.put(Limits.effective(), :max_svg_raster_pixels, 0))
+    Limits.install(Map.put(Limits.effective(), :max_raster_pixels, 0))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              NativeElixirPdfUtilities.TestSupport.SvgPublicWorkflow.pdf(

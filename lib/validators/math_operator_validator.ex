@@ -65,6 +65,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
     :root_line_height,
     :viewport_width,
     :viewport_height,
+    :container_units,
     :text_only
   ]
 
@@ -220,13 +221,25 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
 
   # Centralize API shape and context checks so preparation can rely on them.
   defp validate_arguments(text, attributes, context) do
-    limit = Limits.get(:max_css_numeric_magnitude)
+    limit = Limits.get(:max_numeric_magnitude)
 
     valid? =
       is_binary(text) and String.valid?(text) and is_map(attributes) and
         Enum.all?(Map.to_list(attributes), fn {key, value} ->
           is_binary(key) and String.valid?(key) and is_binary(value) and String.valid?(value)
         end) and is_map(context) and Enum.all?(Map.keys(context), &(&1 in @context_keys))
+
+    valid? =
+      valid? and
+        case Map.get(context, :container_units, %{}) do
+          units when is_map(units) ->
+            Enum.all?(units, fn {unit, value} ->
+              unit in ~w(cqw cqh cqi cqb) and is_number(value) and value >= 0 and value <= limit
+            end)
+
+          _ ->
+            false
+        end
 
     if valid? do
       index = Map.get(context, :index, 0)
@@ -244,8 +257,8 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
       parent = Map.get(context, :parent)
 
       cond do
-        byte_size(text) > Limits.get(:max_rendered_text_bytes) ->
-          failure(:resource_limit_exceeded, "operator text exceeds max_rendered_text_bytes", nil)
+        byte_size(text) > Limits.get(:max_output_bytes) ->
+          failure(:resource_limit_exceeded, "operator text exceeds max_output_bytes", nil)
 
         not (is_integer(index) and index >= 0 and is_integer(count) and count >= 0 and
                (index < count or (index == 0 and count == 0)) and
@@ -259,10 +272,10 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
                  end)) ->
           failure(:invalid_document, "invalid operator position or core font context", text)
 
-        count > Limits.get(:max_html_nodes) or child_index > Limits.get(:max_html_nodes) ->
+        count > Limits.get(:max_entries) or child_index > Limits.get(:max_entries) ->
           failure(
             :resource_limit_exceeded,
-            "operator sibling context exceeds max_html_nodes",
+            "operator sibling context exceeds max_entries",
             text
           )
 
@@ -310,11 +323,11 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
       spacing? = key in [:lspace, :rspace]
       fallback = if spacing?, do: default * size, else: default
 
-      if is_binary(value) and byte_size(value) > Limits.get(:max_html_numeric_token_bytes) do
+      if is_binary(value) and byte_size(value) > Limits.get(:max_numeric_token_bytes) do
         {:halt,
          failure(
            :resource_limit_exceeded,
-           "operator #{key} exceeds max_html_numeric_token_bytes",
+           "operator #{key} exceeds max_numeric_token_bytes",
            value
          )}
       else
@@ -370,7 +383,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
                 {:ok, {:rem, number}} ->
                   resolved = number * context.root_font_size
 
-                  if abs(resolved) <= Limits.get(:max_css_numeric_magnitude),
+                  if abs(resolved) <= Limits.get(:max_numeric_magnitude),
                     do: {:ok, resolved},
                     else: :numeric_limit
 
@@ -394,7 +407,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
             {:halt,
              failure(
                :resource_limit_exceeded,
-               "operator #{key} exceeds max_css_numeric_magnitude",
+               "operator #{key} exceeds max_numeric_magnitude",
                value
              )}
 
@@ -407,13 +420,13 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
              )}
 
           {:ok, number} when is_number(number) ->
-            if abs(number) <= Limits.get(:max_css_numeric_magnitude) do
+            if abs(number) <= Limits.get(:max_numeric_magnitude) do
               {:cont, {:ok, Map.put(properties, key, number)}}
             else
               {:halt,
                failure(
                  :resource_limit_exceeded,
-                 "operator #{key} exceeds max_css_numeric_magnitude",
+                 "operator #{key} exceeds max_numeric_magnitude",
                  value
                )}
             end
@@ -462,8 +475,23 @@ defmodule NativeElixirPdfUtilities.Validators.MathOperatorValidator do
             "cqmax" => max(width, height) / 100
           })
 
-        # The supported CSS model has no eligible size-query container. CSS
-        # container units therefore use the small viewport, which is fixed in print.
+        scales =
+          case Map.get(context, :container_units, %{}) do
+            units when map_size(units) > 0 ->
+              scales =
+                Enum.reduce(units, scales, fn {unit, scale}, scales ->
+                  Map.put(scales, unit, scale * 0.75)
+                end)
+
+              Map.merge(scales, %{
+                "cqmin" => min(scales["cqi"], scales["cqb"]),
+                "cqmax" => max(scales["cqi"], scales["cqb"])
+              })
+
+            _ ->
+              scales
+          end
+
         Enum.reduce(["", "s", "l", "d"], scales, fn prefix, scales ->
           Map.merge(scales, %{
             (prefix <> "vw") => width / 100,

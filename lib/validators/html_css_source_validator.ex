@@ -1,4 +1,5 @@
 defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
+  alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Diagnostics
@@ -88,7 +89,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
           placements =
             Enum.reduce_while(nodes, {:ok, %{}}, fn node, {:ok, bindings} ->
               HtmlValidator.reserve_render_resource(
-                :max_html_tree_work,
+                :max_work,
                 1 + byte_size(node.source.text),
                 :html
               )
@@ -148,14 +149,14 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
   @spec validate_source_prefix(term(), term()) ::
           {:ok, String.t()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def validate_source_prefix(source, finish) do
-    with {:ok, source} <- HtmlValidator.validate_html_source(source) do
+    with {:ok, source} <- HtmlValidator.validate_html_source(source, :admitted) do
       case finish do
         nil ->
           {:ok, source}
 
         finish when is_integer(finish) and finish >= 0 and finish <= byte_size(source) ->
           prefix = binary_part(source, 0, finish)
-          HtmlValidator.reserve_render_resource(:max_html_tree_work, byte_size(prefix), :html)
+          HtmlValidator.reserve_render_resource(:max_work, byte_size(prefix), :html)
 
           if String.valid?(prefix),
             do: {:ok, prefix},
@@ -176,7 +177,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
   # reads the original stream once and does not build another tree or count nodes.
   defp bind_tokens(dom, finish) do
     original = dom.source.text
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 4 * byte_size(original), :html)
+    HtmlValidator.reserve_render_resource(:max_work, 4 * byte_size(original), :html)
 
     with {:ok, token_source} <- validate_source_prefix(original, finish) do
       lines = [
@@ -222,7 +223,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
 
             true ->
               HtmlValidator.reserve_render_resource(
-                :max_html_tree_work,
+                :max_work,
                 byte_size(original),
                 :html
               )
@@ -236,7 +237,10 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
 
                   if source.column <= String.length(line) + 1 do
                     prefix =
-                      line |> String.graphemes() |> Enum.take(source.column - 1) |> Enum.join()
+                      line
+                      |> UnicodeGrapheme.graphemes()
+                      |> Enum.take(source.column - 1)
+                      |> Enum.join()
 
                     line_start + byte_size(prefix)
                   end
@@ -277,7 +281,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
 
   defp source_nodes(nodes) do
     Enum.flat_map(nodes, fn node ->
-      HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :html)
       nested = source_nodes(Map.get(node, :children, []))
 
       detached =
@@ -303,7 +307,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
             )
 
       input ->
-        HtmlValidator.reserve_render_resource(:max_html_tree_work, 1 + length(crlf), :html)
+        HtmlValidator.reserve_render_resource(:max_work, 1 + length(crlf), :html)
 
         context =
           case stack do
@@ -395,19 +399,9 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
             _ -> nil
           end
 
-        decoded =
-          cond do
-            HtmlValidator.html_text_mode(context) in [:raw_text, :plaintext] ->
-              token
-
-            String.starts_with?(token, "<![CDATA[") and is_tuple(context) ->
-              binary_part(token, 9, byte_size(token) - 12)
-
-            true ->
-              HtmlEntities.decode(token, :text)
-          end
-
-        if is_nil(style_owner) or (style_owner == node.parent_id and decoded == node.text) do
+        if is_nil(style_owner) or
+             (style_owner == node.parent_id and
+                HtmlParser.character_data(token, context) == node.text) do
           {:ok, stack,
            Map.put(bound, node.node_id, %{
              offset: offset,
@@ -423,12 +417,13 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
         end
 
       {:text, nil, true} ->
-        if HtmlValidator.html_text_mode(context) == :data and String.trim(token) == "",
-          do: {:ok, stack, bound},
-          else:
-            binding_error("original text token has no matching canonical source owner", %{
-              text: raw
-            })
+        if HtmlValidator.html_text_mode(context) == :data and
+             String.trim(HtmlParser.character_data(token, context)) == "",
+           do: {:ok, stack, bound},
+           else:
+             binding_error("original text token has no matching canonical source owner", %{
+               text: raw
+             })
 
       {:other, nil, true} ->
         {:ok, stack, bound}
@@ -445,7 +440,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
   end
 
   defp original_parent(id, ownership) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :html)
 
     cond do
       is_nil(id) -> nil
@@ -456,7 +451,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
 
   defp descriptors(nodes, bound, canonical?, dom, inline, embedded, contexts, insertion) do
     Enum.reduce(nodes, {inline, embedded, contexts}, fn node, {inline, embedded, contexts} ->
-      HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :html)
 
       case node do
         %{type: :element, attributes: attributes, children: children} ->
@@ -577,7 +572,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
   end
 
   defp inline_descriptor(node, span, dom) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 4 * byte_size(span.raw), :html)
+    HtmlValidator.reserve_render_resource(:max_work, 4 * byte_size(span.raw), :html)
     captures = HtmlValidator.html_attribute_captures(span.raw, return: :index)
 
     capture =
@@ -603,7 +598,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
   end
 
   defp decoded_segments(raw, base, context) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 4 * byte_size(raw), :html)
+    HtmlValidator.reserve_render_resource(:max_work, 4 * byte_size(raw), :html)
 
     {raw, base, context} =
       if context == :cdata,
@@ -622,15 +617,74 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
         do: HtmlEntities.decode_with_spans(normalized, context),
         else: {normalized, for(at <- 0..(byte_size(normalized) - 1)//1, do: {at, 1, at, 1})}
 
+    # In embedded HTML and SVG styles one literal null becomes a three-byte
+    # replacement character. CSS offsets still refer back to the single source byte.
+    {decoded, segments} =
+      if context != :attribute and :binary.match(decoded, <<0>>) != :nomatch do
+        {expanded, _} =
+          Enum.map_reduce(segments, 0, fn {at, size, input_at, input_size}, offset ->
+            size = if :binary.at(decoded, at) == 0, do: byte_size("�"), else: size
+            {{offset, size, input_at, input_size}, offset + size}
+          end)
+
+        {:binary.replace(decoded, <<0>>, "�", [:global]), expanded}
+      else
+        {decoded, segments}
+      end
+
     segments =
       Enum.map(segments, fn {at, size, input_at, input_size} ->
-        HtmlValidator.reserve_render_resource(:max_html_tree_work, length(crlf) + 1, :html)
+        HtmlValidator.reserve_render_resource(:max_work, length(crlf) + 1, :html)
         first = input_at + Enum.count(crlf, &(&1 < input_at))
         last = input_at + input_size + Enum.count(crlf, &(&1 < input_at + input_size))
         {at, size, base + first, last - first}
       end)
 
     {decoded, segments}
+  end
+
+  @doc "Maps a position in concatenated SVG style text through character references and CDATA."
+  @spec svg_style_location([map()], map()) :: map()
+  def svg_style_location(children, location) do
+    {point, _} =
+      Enum.reduce_while(children, {location, location.offset}, fn child, {point, offset} ->
+        size = byte_size(child.text)
+
+        case child do
+          _ when offset >= size ->
+            {:cont, {point, offset - size}}
+
+          %{source: %{text: raw, line: line, column: column}} ->
+            context =
+              if String.starts_with?(raw, "<![CDATA[") and String.ends_with?(raw, "]]>"),
+                do: :cdata,
+                else: :text
+
+            {decoded, segments} = decoded_segments(raw, 0, context)
+
+            if decoded == child.text do
+              mapping = descriptor(decoded, raw, child, segments, 0)
+              position = map_validated_span(mapping, offset, 0)
+
+              {:halt,
+               {%{
+                  line: line + position.line - 1,
+                  column:
+                    if(position.line == 1,
+                      do: column + position.column - 1,
+                      else: position.column
+                    )
+                }, offset}}
+            else
+              {:halt, {point, offset}}
+            end
+
+          _ ->
+            {:halt, {point, offset}}
+        end
+      end)
+
+    point
   end
 
   defp descriptor(css, original, node, segments, origin) do
@@ -663,7 +717,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
     Map.put(mapping, :mapper, fn
       :validate, supplied ->
         HtmlValidator.reserve_render_resource(
-          :max_html_tree_work,
+          :max_work,
           byte_size(mapping.original) +
             if(mapping.segments, do: tuple_size(mapping.segments), else: 0),
           :html
@@ -713,7 +767,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlCssSourceValidator do
 
   defp map_validated_span(descriptor, offset, length) do
     HtmlValidator.reserve_render_resource(
-      :max_html_tree_work,
+      :max_work,
       byte_size(descriptor.original) +
         if(descriptor.segments, do: tuple_size(descriptor.segments), else: 0),
       :html

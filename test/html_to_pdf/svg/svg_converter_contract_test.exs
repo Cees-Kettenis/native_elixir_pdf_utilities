@@ -1,15 +1,14 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
   alias NativeElixirPdfUtilities.HtmlToPdf.{PngDecoder, SvgRasterizer}
-  alias NativeElixirPdfUtilities.Validators.HtmlValidator
 
   @source "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'><rect width='2' height='2' fill='#112233'/><rect x='2' width='2' height='2' fill='#aabbcc'/></svg>"
 
   setup do
     limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
+
     %{limits: limits}
   end
 
@@ -145,14 +144,30 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractTest do
 
     assert reason == diagnostic.reason and is_binary(diagnostic.message)
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{Limits}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer}
+  alias NativeElixirPdfUtilities.Validators.HtmlValidator
+
+  @source "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'><rect width='2' height='2' fill='#112233'/><rect x='2' width='2' height='2' fill='#aabbcc'/></svg>"
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    %{limits: limits}
+  end
 
   test "source, raster allocation and output charge their unchanged shared resource limits", %{
     limits: limits
   } do
     for {key, value} <- [
-          {:max_svg_bytes, 1},
-          {:max_svg_raster_pixels, 1},
-          {:max_svg_output_bytes, 1}
+          {:max_input_bytes, 1},
+          {:max_raster_pixels, 1},
+          {:max_input_bytes, 1}
         ] do
       Limits.install(Map.put(limits, key, value))
 

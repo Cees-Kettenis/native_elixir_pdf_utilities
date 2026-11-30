@@ -1,6 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageCssPrintCanvasTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.Limits
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.HtmlToPdf.{DrawingGeometry, PdfWriter, PngDecoder}
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, WriterValidator}
 
@@ -39,11 +38,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageCssPrintCanvasTest do
     assert canvas.clip == %{x: 25.0, y: 25.0, width: 100.0, height: 50.0}
     assert canvas.height == 155
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageCssPrintCanvasGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.HtmlToPdf.{PdfWriter, PngDecoder}
+  alias NativeElixirPdfUtilities.Validators.{HtmlValidator}
+
+  @png Base.decode64!(
+         "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAGElEQVR4nGM4oSGHFYkELMCKGEY10EIDAJ7zhIFJAvtOAAAAAElFTkSuQmCC"
+       )
 
   test "a CSS source transform exceeding the configured PDF magnitude returns diagnostics" do
     limits = Limits.effective()
     on_exit(fn -> Limits.install(limits) end)
-    Limits.install(Map.put(limits, :max_pdf_numeric_magnitude, 20))
+    Limits.install(Map.put(limits, :max_numeric_magnitude, 20))
     assert {:ok, image} = PngDecoder.decode(@png, HtmlValidator.new_image_budget(), false)
 
     box = %{
@@ -61,6 +71,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageCssPrintCanvasTest do
 
     assert diagnostic.stage == :writer and diagnostic.operation == :write_pdf
     assert diagnostic.source == "CSS image source print coordinates"
-    assert diagnostic.message =~ "max_pdf_numeric_magnitude"
+    assert diagnostic.message =~ "max_numeric_magnitude"
   end
 end

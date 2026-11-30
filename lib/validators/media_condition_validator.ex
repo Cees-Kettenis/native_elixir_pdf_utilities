@@ -6,14 +6,21 @@ defmodule NativeElixirPdfUtilities.Validators.MediaConditionValidator do
   @doc "Evaluates a media query with parse-invalid propagation and bounded nesting."
   @spec evaluate(String.t(), map(), (String.t(), map() -> boolean() | :unknown)) :: boolean()
   def evaluate(query, context, feature) do
-    case parse(query, 0, true) do
-      {:ok, expression} -> resolve(expression, context, feature) == true
-      :invalid -> false
+    truth(query, context, feature, true) == true
+  end
+
+  @doc "Returns an unknown result for invalid conditions or unrecognized features."
+  @spec truth(String.t(), map(), (String.t(), map() -> boolean() | :unknown), boolean()) ::
+          boolean() | :unknown
+  def truth(query, context, feature, media_types?) do
+    case parse(query, 0, media_types?) do
+      {:ok, expression} -> resolve(expression, context, feature)
+      :invalid -> :unknown
     end
   end
 
   defp parse(query, depth, query?) do
-    HtmlValidator.check_render_resource(:max_media_query_depth, depth, :style)
+    HtmlValidator.check_render_resource(:max_depth, depth, :style)
     source = HtmlValidator.trim_css_whitespace(query)
 
     tokens = NativeElixirPdfUtilities.Validators.CssMathValidator.component_tokens(source, false)

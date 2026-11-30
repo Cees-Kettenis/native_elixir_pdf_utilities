@@ -1,29 +1,7 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer, SvgScene, PngDecoder}
   alias NativeElixirPdfUtilities.Validators.{SvgConverterValidator, HtmlValidator}
-  alias NativeElixirPdfUtilities.Limits
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
-
-  test "the existing converter produces PNG pixels from complete SVG" do
-    source =
-      "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4' fill='red'/></svg>"
-
-    before = Path.wildcard(Path.join(System.tmp_dir!(), "nepu-svg-#{System.pid()}-*"))
-    assert {:ok, png} = SvgRasterizer.rasterize(source, [], nil)
-    assert <<137, 80, 78, 71, 13, 10, 26, 10, _::binary>> = png
-
-    assert {:ok, %{format: :png, width_px: 8, height_px: 4, data: rgb}} =
-             PngDecoder.decode(png, nil, false)
-
-    assert rgb == :binary.copy(<<255, 0, 0>>, 32)
-    assert Path.wildcard(Path.join(System.tmp_dir!(), "nepu-svg-#{System.pid()}-*")) == before
-  end
 
   test "approved text bytes reach the converter without rereading their original path" do
     data = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
@@ -83,18 +61,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterTest do
     assert {:error, {:invalid_options, _}} = SvgRasterizer.rasterize("bad", [], nil, [], :unbound)
   end
 
-  test "converter allocation retains the canonical SVG raster and surface limits" do
-    source =
-      "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4'/></svg>"
-
-    Limits.install(%{Limits.effective() | max_svg_raster_pixels: 8})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             SvgRasterizer.rasterize(source, [], nil)
-
-    assert diagnostic.message =~ "pixel"
-  end
-
   test "inline host CSS is extracted then embedded as a raster image" do
     source =
       "<svg width='8' height='4'><style>rect{fill:blue}</style><rect width='8' height='4'/></svg>"
@@ -145,6 +111,96 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterTest do
       assert diagnostic.message =~ message
     end
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer, PngDecoder}
+  alias NativeElixirPdfUtilities.Validators.{SvgConverterValidator}
+  alias NativeElixirPdfUtilities.Limits
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "the existing converter produces PNG pixels from complete SVG" do
+    source =
+      "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4' fill='red'/></svg>"
+
+    before = Path.wildcard(Path.join(System.tmp_dir!(), "nepu-svg-#{System.pid()}-*"))
+    assert {:ok, png} = SvgRasterizer.rasterize(source, [], nil)
+    assert <<137, 80, 78, 71, 13, 10, 26, 10, _::binary>> = png
+
+    assert {:ok, %{format: :png, width_px: 8, height_px: 4, data: rgb}} =
+             PngDecoder.decode(png, nil, false)
+
+    assert rgb == :binary.copy(<<255, 0, 0>>, 32)
+    assert Path.wildcard(Path.join(System.tmp_dir!(), "nepu-svg-#{System.pid()}-*")) == before
+  end
+
+  test "staging follows each converter worker through cancellation and concurrent reads" do
+    alias NativeElixirPdfUtilities.HtmlToPdf.SvgStaging
+    parent = self()
+
+    jobs =
+      for content <- ["font", "bounds"] do
+        {pid, monitor} =
+          spawn_monitor(fn ->
+            SvgStaging.with_directory(fn directory ->
+              path = Path.join(directory, "input")
+              File.write!(path, content, [:exclusive])
+              send(parent, {:staged, self(), directory})
+
+              receive do
+                :finish -> send(parent, {:read, File.read!(path)})
+              end
+            end)
+          end)
+
+        assert_receive {:staged, ^pid, directory}, 5_000
+        {:monitored_by, monitors} = Process.info(pid, :monitored_by)
+
+        [guard] =
+          Enum.filter(monitors, &(:proc_lib.translate_initial_call(&1) == {SvgStaging, :init, 1}))
+
+        {pid, monitor, directory, Process.monitor(guard)}
+      end
+
+    [{first, worker1, dir1, guard1}, {second, worker2, dir2, guard2}] = jobs
+    refute dir1 == dir2
+    Process.exit(first, :kill)
+    assert_receive {:DOWN, ^worker1, :process, ^first, :killed}
+    assert_receive {:DOWN, ^guard1, :process, _, :normal}
+    refute File.exists?(dir1)
+    assert File.read!(Path.join(dir2, "input")) == "bounds"
+    send(second, :finish)
+    assert_receive {:read, "bounds"}
+    assert_receive {:DOWN, ^worker2, :process, ^second, :normal}
+    assert_receive {:DOWN, ^guard2, :process, _, :normal}
+    refute File.exists?(dir2)
+  end
+
+  @tag :tmp_dir
+  test "staging never removes a directory it could not create", %{tmp_dir: dir} do
+    assert {:error, :eexist} =
+             GenServer.start(NativeElixirPdfUtilities.HtmlToPdf.SvgStaging, {self(), dir})
+
+    assert File.dir?(dir)
+  end
+
+  test "converter allocation retains the canonical SVG raster and surface limits" do
+    source =
+      "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4'/></svg>"
+
+    Limits.install(%{Limits.effective() | max_raster_pixels: 8})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgRasterizer.rasterize(source, [], nil)
+
+    assert diagnostic.message =~ "pixel"
+  end
 
   test "font staging failures surface recoverable diagnostics when snapshots cannot be written" do
     # Grow a scratch directory until the converter's font snapshot file name
@@ -191,6 +247,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterTest do
       assert diagnostic.operation == :convert
       assert diagnostic.message =~ "could not stage approved SVG font bytes"
       assert diagnostic.message =~ "enametoolong"
+
+      assert {:error, {:invalid_document, bounds_diagnostic}} =
+               SvgRasterizer.measure_bounds(
+                 String.replace(source, "<rect", "<rect id='ink'"),
+                 "ink"
+               )
+
+      assert bounds_diagnostic.message =~ "enametoolong"
     after
       if previous, do: System.put_env("TMPDIR", previous), else: System.delete_env("TMPDIR")
       File.rm_rf!(base)

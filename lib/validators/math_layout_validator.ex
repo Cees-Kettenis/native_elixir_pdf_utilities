@@ -519,15 +519,9 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
             end
 
           "mathsize" when value not in ["inherit", "math"] ->
-            case HtmlValidator.parse_css_number(value) do
-              {number, "ex"} when number >= 0 ->
-                [{"font-size", value}]
-
-              _ ->
-                case parse_font_size(value, %{font_size: 1, _root_font_size: 1}) do
-                  {:ok, _} -> [{"font-size", value}]
-                  _ -> []
-                end
+            case NativeElixirPdfUtilities.Validators.CssLengthValidator.prepare(value, :padding) do
+              {:ok, _} -> [{"font-size", value}]
+              _ -> []
             end
 
           "displaystyle" ->
@@ -579,16 +573,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
                 else: {:ok, %{width: size, _math_width_set: true}}
 
             _ ->
-              valid? =
-                match?({:ok, _}, HtmlValidator.parse_css_length(value, :nonnegative, 1)) or
-                  case HtmlValidator.parse_css_number(value) do
-                    {number, "ex"} -> number >= 0
-                    _ -> false
-                  end
-
-              if valid?,
-                do: {:ok, %{width: {:math_padded_length, value}, _math_width_set: true}},
-                else: :error
+              :error
           end
         else
           :error
@@ -636,7 +621,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
               end
           end
 
-        if is_integer(parsed) and abs(parsed) <= Limits.get(:max_css_numeric_magnitude),
+        if is_integer(parsed) and abs(parsed) <= Limits.get(:max_numeric_magnitude),
           do: {:ok, %{math_depth: parsed}},
           else: :error
 
@@ -689,17 +674,6 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         size = Map.get(style, :_math_context, %{size: style.font_size}).size
 
         case HtmlValidator.parse_css_number(value) do
-          {_number, "ex"} ->
-            parent =
-              Map.get(style, :_math_context, %{font: Map.get(style, :font_face), size: size})
-
-            with {:ok, value} <- math_length(value, %{font_face: parent.font, font_size: size}),
-                 true <- value >= 0 do
-              {:ok, value}
-            else
-              _ -> :error
-            end
-
           {number, "%"} when number >= 0 ->
             case HtmlValidator.parse_css_number(value, size / 100) do
               {scaled, "%"} -> {:ok, scaled}
@@ -708,8 +682,40 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
 
           _ ->
             case HtmlValidator.parse_css_length(value, :nonnegative, size) do
-              {:ok, {:rem, ratio}} -> {:ok, ratio * style._root_font_size}
-              result -> result
+              {:ok, {:rem, ratio}} ->
+                {:ok, ratio * style._root_font_size}
+
+              :error ->
+                result =
+                  with {:ok, calculation} <-
+                         NativeElixirPdfUtilities.Validators.CssLengthValidator.prepare(
+                           value,
+                           :padding
+                         ),
+                       do:
+                         NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve(
+                           calculation,
+                           size,
+                           style
+                           |> Map.put(:font_size, size)
+                           |> Map.put(
+                             :font_face,
+                             Map.get(style, :_math_context, %{font: Map.get(style, :font_face)}).font
+                           )
+                           |> then(fn context ->
+                             Map.put_new_lazy(context, :line_height, fn ->
+                               HtmlValidator.normal_line_height(context)
+                             end)
+                           end)
+                         )
+
+                case result do
+                  {:error, {:invalid_layout, _}} -> :error
+                  other -> other
+                end
+
+              result ->
+                result
             end
         end
     end
@@ -726,7 +732,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         depth = Map.get(style, :math_depth, parent.depth)
 
         if style.font_size == :math do
-          FontValidator.reserve(:max_font_math_work, abs(depth - parent.depth))
+          FontValidator.reserve(:max_work, abs(depth - parent.depth))
 
           with {:ok, metrics} <- Font.math_metrics(parent.font) do
             if metrics.constants.script_percent_scale_down <= 0 or
@@ -761,10 +767,10 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
               # IEEE-754 binary64's normal exponent range is a numeric invariant,
               # not a configurable work limit. Validate before exp can overflow.
               if logarithm < :math.log(2.2250738585072014e-308) or
-                   logarithm > :math.log(Limits.get(:max_css_numeric_magnitude)) or
+                   logarithm > :math.log(Limits.get(:max_numeric_magnitude)) or
                    (parent.size > 0 and
                       :math.log(parent.size) + logarithm >
-                        :math.log(Limits.get(:max_css_numeric_magnitude))) do
+                        :math.log(Limits.get(:max_numeric_magnitude))) do
                 failure(
                   "math-depth scales the inherited font size outside supported numeric bounds"
                 )
@@ -851,7 +857,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
 
     width =
       if Map.get(style, :_math_width_set, false) or Map.get(style, :width) != nil do
-        {:ok, Layout.resolve_content_size(style, :width, row.available_inline_size, nil)}
+        {:ok, Layout.resolved_content_size(style, :width, row.available_inline_size, nil)}
       else
         case Map.get(attributes, "width") do
           nil ->
@@ -891,7 +897,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     value = value |> HtmlValidator.trim_css_whitespace() |> String.downcase(:ascii)
     size = Map.get(style, :font_size)
     root_size = Map.get(style, :_root_font_size, size)
-    limit = Limits.get(:max_css_numeric_magnitude)
+    limit = Limits.get(:max_numeric_magnitude)
 
     case HtmlValidator.parse_css_number(value) do
       :error ->
@@ -941,7 +947,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
               voffset: shift
             }
           } ->
-            limit = Limits.get(:max_css_numeric_magnitude)
+            limit = Limits.get(:max_numeric_magnitude)
 
             valid? =
               Enum.all?(
@@ -1006,13 +1012,13 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   end
 
   defp inline_size_dependency(node, depth) do
-    HtmlValidator.reserve_render_resource(:max_css_work, 1, :layout)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
 
-    if depth > Limits.get(:max_html_depth) do
+    if depth > Limits.get(:max_depth) do
       Diagnostics.error(
         :layout,
         :resource_limit_exceeded,
-        "Math block width dependency exceeds max_html_depth",
+        "Math block width dependency exceeds max_depth",
         operation: :measure_math,
         module: __MODULE__,
         source: "math"
@@ -1259,7 +1265,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
                 width = max(width, 0.0)
 
                 width =
-                  Layout.resolve_content_size(
+                  Layout.resolved_content_size(
                     style,
                     :width,
                     Map.get(
@@ -1271,7 +1277,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
                   )
 
                 height =
-                  Layout.resolve_content_size(
+                  Layout.resolved_content_size(
                     style,
                     :height,
                     nil,
@@ -1460,7 +1466,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     names = script_constant_names(side?)
 
     if mode in [:normal, :compact] and shift in [:normal, :compact] and
-         style.font_size <= Limits.get(:max_css_numeric_magnitude) do
+         style.font_size <= Limits.get(:max_numeric_magnitude) do
       with {:ok, metrics} <- Font.math_metrics(style.font_face),
            {:ok, values} <- resolve_constants(metrics, names, style.font_size) do
         stretching =
@@ -1533,7 +1539,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   @spec resolve_constants(map(), [atom()], number()) ::
           {:ok, [number()]} | {:error, Diagnostics.detailed_error()}
   def resolve_constants(metrics, names, size) do
-    FontValidator.reserve(:max_font_math_work, length(names))
+    FontValidator.reserve(:max_work, length(names))
 
     Enum.reduce_while(names, {:ok, []}, fn name, {:ok, values} ->
       case prepare_value(Map.fetch!(metrics.constants, name), size) do
@@ -1854,7 +1860,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     Map.get(style, :math_shift, :normal) in [:normal, :compact] and
       Enum.all?(script_constant_names(side?), fn name ->
         value = Map.get(constants, name)
-        is_number(value) and abs(value) <= Limits.get(:max_css_numeric_magnitude)
+        is_number(value) and abs(value) <= Limits.get(:max_numeric_magnitude)
       end)
   end
 
@@ -1909,7 +1915,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         :ok
 
       [child | rest] when is_map(child) ->
-        FontValidator.reserve(:max_font_math_work, 1)
+        FontValidator.reserve(:max_work, 1)
         validate_script_collection(rest)
 
       _ ->
@@ -2123,14 +2129,14 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   defp validate_script_placement(result) do
     if Enum.all?(
          Map.values(Map.delete(result, :offsets)),
-         &(is_number(&1) and abs(&1) <= Limits.get(:max_css_numeric_magnitude))
+         &(is_number(&1) and abs(&1) <= Limits.get(:max_numeric_magnitude))
        ) and
          result.width >= 0 and result.min_content_width >= 0 and
          result.max_content_width >= result.min_content_width and
          result.ascent + result.descent >= 0 and
          Enum.all?(result.offsets, fn {x, y} ->
-           abs(x) <= Limits.get(:max_css_numeric_magnitude) and
-             abs(y) <= Limits.get(:max_css_numeric_magnitude)
+           abs(x) <= Limits.get(:max_numeric_magnitude) and
+             abs(y) <= Limits.get(:max_numeric_magnitude)
          end),
        do: {:ok, result},
        else: failure("script placement exceeds supported point geometry bounds")
@@ -2248,9 +2254,9 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   defp prepare_corner_kern(glyph, corner, height) do
     table = if glyph, do: Map.get(glyph.corner_kerns, corner)
 
-    if is_number(height) and abs(height) <= Limits.get(:max_css_numeric_magnitude) do
+    if is_number(height) and abs(height) <= Limits.get(:max_numeric_magnitude) do
       if table do
-        FontValidator.reserve(:max_font_math_work, length(table.heights) + 1)
+        FontValidator.reserve(:max_work, length(table.heights) + 1)
 
         heights =
           Enum.reduce_while(table.heights, {:ok, []}, fn record, {:ok, values} ->
@@ -2314,10 +2320,10 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
              ],
              fn field ->
                value = Map.get(child, field)
-               is_number(value) and abs(value) <= Limits.get(:max_css_numeric_magnitude)
+               is_number(value) and abs(value) <= Limits.get(:max_numeric_magnitude)
              end
            ) and
-             Enum.all?(child.glyphs, &(&1.font_size <= Limits.get(:max_css_numeric_magnitude))) and
+             Enum.all?(child.glyphs, &(&1.font_size <= Limits.get(:max_numeric_magnitude))) and
              child.min_content_width >= 0 and child.max_content_width >= child.min_content_width and
              (is_nil(Map.get(child, :top_accent_attachment)) or
                 is_number(child.top_accent_attachment))
@@ -2348,7 +2354,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         tag in ~w(mfrac msqrt mroot mpadded mphantom mmultiscripts mtr mtd) or
         tag in @script_elements
 
-    used_width = if owner?, do: Layout.resolve_content_size(style, :width, available, nil)
+    used_width = if owner?, do: Layout.resolved_content_size(style, :width, available, nil)
 
     child_basis = if used_width == nil, do: available, else: used_width
 
@@ -2434,7 +2440,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
       Map.get(context, :available_content_width, Map.get(context, :available_inline_size))
 
     used_width =
-      if math_formatting?, do: Layout.resolve_content_size(style, :width, available, nil)
+      if math_formatting?, do: Layout.resolved_content_size(style, :width, available, nil)
 
     # Native descendants use their real token owner's content width. The source
     # owner itself retains its original enclosing context for CSS paint placement.
@@ -2823,8 +2829,8 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         %{type: :element, tag: "span", style: owner_style, children: [inner]}
 
       %{type: :text, text: text, style: style} ->
-        FontValidator.check(:max_rendered_text_bytes, byte_size(text))
-        FontValidator.reserve(:max_font_math_work, byte_size(text))
+        FontValidator.check(:max_output_bytes, byte_size(text))
+        FontValidator.reserve(:max_work, byte_size(text))
 
         displayed =
           if Map.get(style, :text_transform) == :math_auto, do: math_auto_text(text), else: text
@@ -2955,9 +2961,17 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     with {:ok, units} <- units do
       units = Enum.filter(units, &(&1 in ~w(ch cap lh ic rex rch rcap ric rlh)))
 
+      context = Map.take(context, [:viewport_width, :viewport_height])
+
+      context =
+        case style do
+          %{_query_units: units} -> Map.put(context, :container_units, units)
+          _ -> context
+        end
+
       Enum.reduce_while(
         units,
-        {:ok, Map.take(context, [:viewport_width, :viewport_height])},
+        {:ok, context},
         fn unit, {:ok, context} ->
           root? = String.starts_with?(unit, "r")
           metric_unit = if root?, do: String.trim_leading(unit, "r"), else: unit
@@ -3074,11 +3088,11 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
         {ascent, descent} ->
           Enum.all?(
             [ascent, descent],
-            &(is_number(&1) and abs(&1) <= Limits.get(:max_css_numeric_magnitude))
+            &(is_number(&1) and abs(&1) <= Limits.get(:max_numeric_magnitude))
           )
 
         width when is_number(width) ->
-          width >= 0 and width <= Limits.get(:max_css_numeric_magnitude)
+          width >= 0 and width <= Limits.get(:max_numeric_magnitude)
 
         _ ->
           false
@@ -3191,7 +3205,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
             do: base.source.metrics.constants.display_operator_min_height * scale,
             else: 0.0
 
-        FontValidator.reserve(:max_font_math_work, length(variants))
+        FontValidator.reserve(:max_work, length(variants))
 
         selected =
           Enum.find(variants, fn variant ->
@@ -3240,7 +3254,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
           _ -> []
         end
 
-    FontValidator.reserve(:max_font_math_work, length(ids))
+    FontValidator.reserve(:max_work, length(ids))
     Enum.max(Enum.map(ids, &(elem(base.source.advances, &1) * scale)))
   end
 
@@ -3364,7 +3378,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
             Enum.all?([:top, :right, :bottom, :left], fn edge ->
               value = Map.get(edges, edge)
 
-              is_number(value) and abs(value) <= Limits.get(:max_css_numeric_magnitude) and
+              is_number(value) and abs(value) <= Limits.get(:max_numeric_magnitude) and
                 (property == :margin or value >= 0)
             end)
 
@@ -3422,19 +3436,19 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   @spec math_length(term(), map()) ::
           {:ok, term()} | :error | {:error, Diagnostics.detailed_error()}
   def math_length(value, style) do
-    case HtmlValidator.parse_css_number(value) do
-      {_number, "ex"} ->
-        with {:ok, x_height} <- FontValidator.prepare_x_height(style.font_face) do
-          scale = x_height * style.font_size
+    case HtmlValidator.parse_css_length(value, :margin, style.font_size) do
+      :error ->
+        with {:ok, calculation} <-
+               NativeElixirPdfUtilities.Validators.CssLengthValidator.prepare(value, :margin),
+             do:
+               NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve(
+                 calculation,
+                 nil,
+                 style
+               )
 
-          case HtmlValidator.parse_css_number(value, scale) do
-            {number, "ex"} -> {:ok, number}
-            _ -> :error
-          end
-        end
-
-      _ ->
-        HtmlValidator.parse_css_length(value, :margin, style.font_size)
+      result ->
+        result
     end
   end
 
@@ -3868,7 +3882,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
 
     valid? =
       is_integer(codepoint) and
-        is_number(size) and size >= 0 and size <= Limits.get(:max_css_numeric_magnitude) and
+        is_number(size) and size >= 0 and size <= Limits.get(:max_numeric_magnitude) and
         Keyword.keyword?(opts) and
         Enum.all?(
           Keyword.keys(opts),
@@ -3881,8 +3895,8 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     case {valid?, font} do
       {true, %{type: :embedded, units_per_em: units, cmap: cmap, widths: widths}}
       when is_integer(units) and units > 0 and is_map(cmap) and is_list(widths) ->
-        FontValidator.reserve(:max_font_math_work, 1)
-        HtmlValidator.reserve_render_resource(:max_layout_boxes, 1, :layout)
+        FontValidator.reserve(:max_work, 1)
+        HtmlValidator.reserve_render_resource(:max_entries, 1, :layout)
 
         displayed =
           if Keyword.get(opts, :text_transform, :none) == :math_auto,
@@ -3962,7 +3976,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     size = base.font_size
 
     if axis in [:horizontal, :vertical] and is_number(target) and target >= 0 and
-         target <= Limits.get(:max_css_numeric_magnitude) do
+         target <= Limits.get(:max_numeric_magnitude) do
       source = base.source
       construction = Map.get(source.metrics.variants[axis], base.glyph_id)
 
@@ -3978,7 +3992,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
           )
 
         construction ->
-          FontValidator.reserve(:max_font_math_work, length(construction.variants))
+          FontValidator.reserve(:max_work, length(construction.variants))
           scale = size / base.units_per_em
           {_xmin, ymin, _xmax, ymax} = base.bounds
 
@@ -4136,7 +4150,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
   defp prepare_assembly(assembly, minimum, scale, target) do
     case assembly do
       %{parts: parts, italics_correction: italic} when scale > 0 ->
-        FontValidator.reserve(:max_font_math_work, length(parts))
+        FontValidator.reserve(:max_work, length(parts))
         {extenders, fixed} = Enum.split_with(parts, & &1.extender?)
         extender_sum = Enum.sum(Enum.map(extenders, & &1.full_advance)) * scale
         fixed_sum = Enum.sum(Enum.map(fixed, & &1.full_advance)) * scale
@@ -4162,12 +4176,12 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
 
         if extenders != [] and growth > 0 and maximum >= minimum do
           needed = max(target - fixed_sum + minimum * (length(fixed) - 1), 0)
-          work_limit = Limits.get(:max_font_math_work)
+          work_limit = Limits.get(:max_work)
 
           # Bound the ratio before dividing; tiny positive sizes can overflow a
           # float even though their target is bounded. Each repeat costs work.
           if needed > growth * work_limit do
-            FontValidator.reserve(:max_font_math_work, work_limit + 1)
+            FontValidator.reserve(:max_work, work_limit + 1)
           end
 
           repetitions =
@@ -4177,8 +4191,8 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
             )
 
           count = length(fixed) + repetitions * length(extenders)
-          FontValidator.reserve(:max_font_math_work, count)
-          HtmlValidator.reserve_render_resource(:max_layout_boxes, count, :layout)
+          FontValidator.reserve(:max_work, count)
+          HtmlValidator.reserve_render_resource(:max_entries, count, :layout)
           total = fixed_sum + repetitions * extender_sum
 
           overlap =
@@ -4251,7 +4265,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
     valid? =
       is_list(children) and
         Enum.all?(children, fn child ->
-          FontValidator.reserve(:max_font_math_work, 1)
+          FontValidator.reserve(:max_work, 1)
 
           case child do
             %{
@@ -4264,7 +4278,7 @@ defmodule NativeElixirPdfUtilities.Validators.MathLayoutValidator do
               Enum.all?([width, ascent, descent, italic], &is_number/1) and
                 is_list(glyphs) and
                 Enum.all?(glyphs, fn glyph ->
-                  FontValidator.reserve(:max_font_math_work, 1)
+                  FontValidator.reserve(:max_work, 1)
 
                   case glyph do
                     %{

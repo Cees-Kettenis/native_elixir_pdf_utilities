@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedFormStateTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlComposition, HtmlParser}
   alias NativeElixirPdfUtilities.Validators.{HtmlFormValidator, HtmlValidator}
 
@@ -136,31 +136,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedFormStateTest do
     refute find(nodes, "light")._initial_form_state.disabled
   end
 
-  test "logical forest traversal consumes the existing cumulative tree budget" do
-    assert {:ok, dom} =
-             HtmlParser.parse_detailed(
-               "<div><template shadowrootmode=open><input></template></div>"
-             )
-
-    assert {:ok, composition} = HtmlComposition.compose(dom)
-    previous = NativeElixirPdfUtilities.Limits.effective()
-    on_exit(fn -> NativeElixirPdfUtilities.Limits.install(previous) end)
-    NativeElixirPdfUtilities.Limits.install(%{previous | max_html_tree_work: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.with_render_budget(fn ->
-               HtmlFormValidator.prepare_composed_initial_nodes(
-                 dom,
-                 composition.roots,
-                 composition.composed.children,
-                 %{}
-               )
-             end)
-
-    assert diagnostic.stage == :html
-    assert diagnostic.message =~ "max_html_tree_work"
-  end
-
   defp prepared(html) do
     assert {:ok, dom} = HtmlParser.parse_detailed(html)
     assert {:ok, composition} = HtmlComposition.compose(dom)
@@ -181,5 +156,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedFormStateTest do
         do: node,
         else: find(Map.get(node, :children, []), id)
     end)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedFormStateGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlComposition, HtmlParser}
+  alias NativeElixirPdfUtilities.Validators.{HtmlFormValidator, HtmlValidator}
+
+  test "logical forest traversal consumes the existing cumulative tree budget" do
+    assert {:ok, dom} =
+             HtmlParser.parse_detailed(
+               "<div><template shadowrootmode=open><input></template></div>"
+             )
+
+    assert {:ok, composition} = HtmlComposition.compose(dom)
+    previous = NativeElixirPdfUtilities.Limits.effective()
+    on_exit(fn -> NativeElixirPdfUtilities.Limits.install(previous) end)
+    NativeElixirPdfUtilities.Limits.install(%{previous | max_work: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.with_render_budget(fn ->
+               HtmlFormValidator.prepare_composed_initial_nodes(
+                 dom,
+                 composition.roots,
+                 composition.composed.children,
+                 %{}
+               )
+             end)
+
+    assert diagnostic.stage == :html
+    assert diagnostic.message =~ "max_work"
   end
 end

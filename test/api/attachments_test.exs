@@ -1,12 +1,10 @@
 defmodule NativeElixirPdfUtilities.AttachmentsTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf, Limits}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf}
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.MimeValidator
 
   setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
     {:ok, pdf} = HtmlToPdf.render("<p>Invoice</p>")
     %{pdf: pdf}
   end
@@ -42,33 +40,6 @@ defmodule NativeElixirPdfUtilities.AttachmentsTest do
              Attachments.embed(result, [%{filename: "data.CSV", bytes: "again"}])
 
     assert message =~ "already exists"
-  end
-
-  test "validates metadata and limits", %{pdf: pdf} do
-    for attachment <- [
-          nil,
-          %{},
-          %{filename: "../a", bytes: "a"},
-          %{filename: "a", bytes: 1},
-          %{filename: "a", bytes: "a", extra: true},
-          %{filename: "a", bytes: "a", description: 1}
-        ] do
-      assert {:error, {:invalid_attachment, %{stage: :attachments, message: _}}} =
-               Attachments.embed(pdf, [attachment])
-    end
-
-    assert {:error, _} = Attachments.embed(pdf, :bad)
-    assert {:error, _} = Attachments.embed(pdf, [], unknown: true)
-
-    assert {:error, _} =
-             Attachments.embed(pdf, [%{filename: "a", bytes: "a"}, %{filename: "a", bytes: "a"}])
-
-    Limits.install(Map.put(Limits.effective(), :max_pdf_attachment_bytes, 1))
-
-    assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
-             Attachments.embed(pdf, [%{filename: "a", bytes: "ab"}])
-
-    assert {:error, {_, %{operation: :list, module: Attachments}}} = Attachments.list("bad")
   end
 
   test "detects signatures and rejects conflicting type evidence" do
@@ -113,5 +84,81 @@ defmodule NativeElixirPdfUtilities.AttachmentsTest do
              MimeValidator.prepare(xlsx, "a.zip", "application/zip")
 
     assert {:error, _} = MimeValidator.prepare("PK\x03\x04", "a.zip", nil)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.AttachmentsGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf, Limits}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    {:ok, pdf} = HtmlToPdf.render("<p>Invoice</p>")
+    %{pdf: pdf}
+  end
+
+  test "embedding admits the PDF and all new bytes before detecting file types", %{pdf: pdf} do
+    # The first file deliberately disagrees with its signature, so its MIME
+    # diagnostic identifies exactly when input admission has succeeded.
+    files = [%{filename: "first.jpg", bytes: "%PDF-1.7"}, %{filename: "second", bytes: "abc"}]
+    total = byte_size(pdf) + 11
+    limits = Limits.effective()
+    Limits.install(%{limits | max_input_bytes: total})
+    assert {:error, {:invalid_mime_type, %{operation: :embed}}} = Attachments.embed(pdf, files)
+
+    Limits.install(%{limits | max_input_bytes: total - 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Attachments.embed(pdf, files)
+    assert diagnostic.stage == :limits and diagnostic.operation == :embed
+    assert diagnostic.message =~ "max_input_bytes"
+
+    assert {:error, {:invalid_pdf_input, %{operation: :embed}}} = Attachments.embed(nil, [])
+  end
+
+  test "listing charges decoded name-tree keys, filenames, descriptions and MIME types together",
+       %{pdf: pdf} do
+    files =
+      for filename <- ["a.txt", "b.txt"], do: %{filename: filename, bytes: "", description: "界"}
+
+    assert {:ok, attached} = Attachments.embed(pdf, files)
+    total = 2 * byte_size("a.txta.txt界text/plain")
+    limits = Limits.effective()
+    Limits.install(%{limits | max_decoded_bytes: total})
+    assert {:ok, [first, second]} = Attachments.list(attached)
+    assert {first.filename, second.filename, second.description} == {"a.txt", "b.txt", "界"}
+
+    Limits.install(%{limits | max_decoded_bytes: total - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Attachments.list(attached)
+    assert diagnostic.stage == :limits and diagnostic.operation == :list
+    assert diagnostic.module == Attachments and diagnostic.message =~ "max_decoded_bytes"
+  end
+
+  test "validates metadata and limits", %{pdf: pdf} do
+    for attachment <- [
+          nil,
+          %{},
+          %{bytes: "a"},
+          %{filename: "../a", bytes: "a"},
+          %{filename: "a", bytes: 1},
+          %{filename: "a", bytes: "a", extra: true},
+          %{filename: "a", bytes: "a", description: 1}
+        ] do
+      assert {:error, {:invalid_attachment, %{stage: :attachments, message: _}}} =
+               Attachments.embed(pdf, [attachment])
+    end
+
+    assert {:error, _} = Attachments.embed(pdf, :bad)
+    assert {:error, _} = Attachments.embed(pdf, [], unknown: true)
+
+    assert {:error, _} =
+             Attachments.embed(pdf, [%{filename: "a", bytes: "a"}, %{filename: "a", bytes: "a"}])
+
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 1))
+
+    assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
+             Attachments.embed(pdf, [%{filename: "a", bytes: "ab"}])
+
+    assert {:error, {_, %{operation: :list, module: Attachments}}} = Attachments.list("bad")
   end
 end

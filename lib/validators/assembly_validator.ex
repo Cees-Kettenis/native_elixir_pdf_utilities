@@ -1,8 +1,10 @@
 defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   @moduledoc false
 
+  alias NativeElixirPdfUtilities.Pdf.ObjectMapping
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Validators.LinkActionValidator
   alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
@@ -11,7 +13,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   @spec validate_output_size(non_neg_integer()) ::
           :ok | {:error, {atom(), Diagnostics.diagnostic()}}
   def validate_output_size(bytes) do
-    limit = min(Limits.get(:max_assembled_pdf_bytes), Limits.get(:max_pdf_input_bytes))
+    limit = min(Limits.get(:max_output_bytes), Limits.get(:max_input_bytes))
 
     if bytes <= limit do
       :ok
@@ -19,7 +21,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
       Diagnostics.error(
         :assembly_write,
         :resource_limit_exceeded,
-        "assembled PDF output requires #{bytes} bytes, exceeding min(max_assembled_pdf_bytes, max_pdf_input_bytes) (#{limit})",
+        "assembled PDF output requires #{bytes} bytes, exceeding min(max_output_bytes, max_input_bytes) (#{limit})",
         operation: :assemble,
         module: __MODULE__
       )
@@ -31,7 +33,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           {:ok, MergeValidator.input_context()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare(context, page_numbers, rotations) do
-    with {:ok, source} <- prepare_source(context) do
+    with {:ok, source} <- prepare_source(context, page_numbers) do
       prepare_selection(source, page_numbers, rotations)
     end
   end
@@ -39,8 +41,10 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   @doc false
   @spec prepare_source(PdfValidator.context()) ::
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_source(context) do
-    with {:ok, input} <- MergeValidator.prepare(context) do
+  @spec prepare_source(PdfValidator.context(), :all | Enumerable.t()) ::
+          {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_source(context, selection \\ :all) do
+    with {:ok, input} <- MergeValidator.prepare(context, selection) do
       object_values =
         Map.new(input.objects, fn object ->
           {{object.obj, object.gen}, Map.get(object, :value_override, object.value)}
@@ -114,21 +118,16 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
        ) do
     selected_refs = Map.new(selected_pages, &{&1.ref, true})
 
+    links = %{selected: selected_refs, pages: all_page_refs, actions: %{}, annotations: %{}}
+
     selected_pages
     |> Enum.with_index(1)
-    |> Enum.reduce_while({:ok, %{}}, fn {page, output_number}, {:ok, overrides} ->
+    |> Enum.reduce_while({:ok, %{}, links}, fn {page, output_number}, {:ok, overrides, links} ->
       inherited = Map.fetch!(inheritances, page.ref)
       dictionary = Map.fetch!(object_values, page.ref)
 
       with {:ok, annotations} <- PdfValidator.optional_entry(document, dictionary, "Annots", nil),
-           {:ok, annotations} <-
-             sanitized_annotations(
-               document,
-               object_values,
-               annotations,
-               selected_refs,
-               all_page_refs
-             ) do
+           {:ok, annotations, links} <- LinkActionValidator.select(document, annotations, links) do
         rotation =
           Integer.mod((inherited.rotate_value || 0) + Map.get(rotations, output_number, 0), 360)
 
@@ -145,11 +144,19 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           )
           |> put_or_delete("Annots", annotations)
 
-        {:cont, {:ok, Map.put(overrides, page.ref, dictionary)}}
+        {:cont, {:ok, Map.put(overrides, page.ref, dictionary), links}}
       else
         {:error, _error} = page_error -> {:halt, page_error}
       end
     end)
+    |> case do
+      {:ok, overrides, links} ->
+        actions = Map.reject(links.actions, fn {_ref, value} -> value == :omit end)
+        {:ok, overrides |> Map.merge(links.annotations) |> Map.merge(actions)}
+
+      error ->
+        error
+    end
   end
 
   defp rotation_value(original, rotation, rotations, output_number) do
@@ -159,136 +166,14 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     end
   end
 
-  defp sanitized_annotations(
-         document,
-         object_values,
-         annotations,
-         selected_refs,
-         all_page_refs
-       ) do
-    case annotations do
-      nil ->
-        {:ok, nil}
-
-      annotations when is_list(annotations) ->
-        annotations
-        |> Enum.reduce_while({:ok, []}, fn annotation, {:ok, kept} ->
-          case keep_annotation?(
-                 document,
-                 object_values,
-                 annotation,
-                 selected_refs,
-                 all_page_refs
-               ) do
-            {:ok, true} -> {:cont, {:ok, [annotation | kept]}}
-            {:ok, false} -> {:cont, {:ok, kept}}
-            {:error, _error} = annotation_error -> {:halt, annotation_error}
-          end
-        end)
-        |> case do
-          {:ok, []} -> {:ok, nil}
-          {:ok, kept} -> {:ok, Enum.reverse(kept)}
-          {:error, _error} = annotation_error -> annotation_error
-        end
-
-      _ ->
-        error(:annotations, :invalid_pdf_input, "page Annots entry must resolve to an array")
-    end
-  end
-
-  defp keep_annotation?(document, object_values, annotation, selected_refs, all_page_refs) do
-    resolved =
-      case annotation do
-        {:ref, ref} ->
-          case Map.fetch(object_values, ref) do
-            {:ok, value} -> {:ok, value}
-            :error -> PdfValidator.resolve(document, annotation)
-          end
-
-        annotation ->
-          PdfValidator.resolve(document, annotation)
-      end
-
-    case resolved do
-      {:ok, dictionary} when is_map(dictionary) ->
-        if PdfValidator.named?(document, Map.get(dictionary, "Subtype"), "Link"),
-          do: link_destination_status(document, dictionary, selected_refs, all_page_refs),
-          else: {:ok, true}
-
-      _ ->
-        error(:annotations, :invalid_pdf_input, "page annotation must resolve to a dictionary")
-    end
-  end
-
-  defp link_destination_status(document, dictionary, selected_refs, all_page_refs) do
-    case Map.get(dictionary, "Dest") do
-      nil ->
-        action_destination_status(
-          document,
-          Map.get(dictionary, "A"),
-          selected_refs,
-          all_page_refs
-        )
-
-      destination ->
-        destination_status(document, destination, selected_refs, all_page_refs)
-    end
-  end
-
-  defp action_destination_status(document, action, selected_refs, all_page_refs) do
-    case action do
-      nil ->
-        {:ok, true}
-
-      action ->
-        case PdfValidator.resolve(document, action) do
-          {:ok, action} when is_map(action) ->
-            if PdfValidator.named?(document, Map.get(action, "S"), "GoTo"),
-              do:
-                destination_status(document, Map.get(action, "D"), selected_refs, all_page_refs),
-              else: {:ok, true}
-
-          _ ->
-            error(:annotations, :invalid_pdf_input, "link action must resolve to a dictionary")
-        end
-    end
-  end
-
-  defp destination_status(document, destination, selected_refs, all_page_refs) do
-    resolved =
-      case destination do
-        {:ref, _ref} -> PdfValidator.resolve(document, destination)
-        destination -> {:ok, destination}
-      end
-
-    case resolved do
-      {:ok, [{:ref, ref} | _rest]} ->
-        cond do
-          Map.has_key?(selected_refs, ref) ->
-            {:ok, true}
-
-          Map.has_key?(all_page_refs, ref) ->
-            {:ok, false}
-
-          true ->
-            error(:annotations, :invalid_pdf_input, "link destination references an unknown page")
-        end
-
-      {:ok, {kind, _value}} when kind in [:name, :string, :hex] ->
-        {:ok, false}
-
-      _ ->
-        error(:annotations, :invalid_pdf_input, "link destination is malformed")
-    end
-  end
-
   defp reachable_objects(source, overrides, selected_pages) do
     selected_refs = Map.new(selected_pages, &{&1.ref, true})
 
-    with {:ok, reachable} <-
+    with {:ok, bookmark_refs} <- bookmark_dependencies(source, selected_refs),
+         {:ok, reachable} <-
            walk_references(
-             Enum.map(selected_pages, & &1.ref),
-             %{},
+             Enum.map(selected_pages, & &1.ref) ++ ObjectMapping.references(source.input.layers),
+             bookmark_refs,
              source.objects,
              overrides,
              selected_refs,
@@ -307,6 +192,28 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
         end)
 
       {:ok, prepared}
+    end
+  end
+
+  # Check the original bookmark graph before applying filtered annotation actions:
+  # they can share an indirect action whose next page has been removed.
+  defp bookmark_dependencies(source, selected_refs) do
+    case ObjectMapping.references(source.input.outlines) do
+      [] ->
+        {:ok, %{}}
+
+      refs ->
+        with {:ok, seen} <-
+               walk_references(
+                 refs,
+                 selected_refs,
+                 source.objects,
+                 %{},
+                 selected_refs,
+                 source.all_page_refs
+               ) do
+          {:ok, Map.drop(seen, Map.keys(selected_refs))}
+        end
     end
   end
 

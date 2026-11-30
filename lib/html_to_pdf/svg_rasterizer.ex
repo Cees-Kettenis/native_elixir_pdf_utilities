@@ -29,10 +29,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
   @spec rasterize(term(), term(), HtmlValidator.image_budget() | nil, term(), term(), term()) ::
           {:ok, binary()} | {:error, {atom(), map()}}
   def rasterize(svg, options, budget, fonts, context, image_font_options) do
-    with {:ok, request} <-
-           SvgConverterValidator.prepare(svg, options, budget, fonts, context, image_font_options) do
-      convert_prepared(request)
-    end
+    SvgConverterValidator.with_conversion(
+      svg,
+      options,
+      budget,
+      fonts,
+      context,
+      image_font_options,
+      &convert_prepared/2
+    )
   end
 
   @doc "Converts an image while retaining its authorized source for CSS viewport changes."
@@ -99,7 +104,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
                            %{mode: :image}
                          ),
                        {:ok, resized} <- PngDecoder.decode(png, request.budget, false) do
-                    {:ok, %{resized | width: width, height: height}}
+                    {:ok,
+                     resized
+                     |> Map.merge(Map.take(image, [:interpolate]))
+                     |> Map.merge(%{width: width, height: height})}
                   end
                 end,
                 fn
@@ -120,64 +128,70 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
     end
   end
 
-  defp convert_prepared(request) do
+  defp convert_prepared(request, admit \\ fn -> :ok end) do
+    render = fn -> with :ok <- admit.(), do: convert(request) end
+
     case ResourceContext.current() do
       nil ->
-        convert(request)
+        render.()
 
       scope ->
         RenderCache.fetch(
           scope.scope,
           {:svg_converter, scope.document_id, scope.tree_scope_id, request},
-          fn -> convert(request) end
+          render
         )
+    end
+  end
+
+  @doc "Measures admitted SVG artwork with the existing renderer's vector bounds before allocating a raster."
+  @spec measure_bounds(binary(), String.t(), map()) ::
+          {:ok, tuple() | nil} | {:error, {atom(), map()}}
+  def measure_bounds(source, id, context \\ %{mode: :image}) do
+    with {:ok, request} <- SvgConverterValidator.prepare_bounds(source, id, context) do
+      with_staging(fn directory ->
+        path = Path.join(directory, "bounds.svg")
+
+        with :ok <- File.write(path, request.source, [:binary, :exclusive]) do
+          Resvg.query_all(path, skip_system_fonts: true, resources_dir: directory)
+          |> SvgConverterValidator.bounds_result(id)
+        end
+      end)
     end
   end
 
   # The converter accepts font files, so snapshot only bytes already authorized
   # by the canonical font validator. No caller path is read here.
   defp convert(request) do
-    directory =
-      Path.join(
-        System.tmp_dir!(),
-        "nepu-svg-#{System.pid()}-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-      )
+    with_staging(fn directory ->
+      with {:ok, files} <-
+             Enum.reduce_while(request.fonts, {:ok, []}, fn bytes, {:ok, files} ->
+               path = Path.join(directory, Integer.to_string(length(files)) <> ".ttf")
 
-    case File.mkdir(directory) do
-      :ok ->
-        try do
-          with :ok <- File.chmod(directory, 0o700),
-               {:ok, files} <-
-                 Enum.reduce_while(request.fonts, {:ok, []}, fn bytes, {:ok, files} ->
-                   path = Path.join(directory, Integer.to_string(length(files)) <> ".ttf")
+               case File.write(path, bytes, [:binary, :exclusive]) do
+                 :ok -> {:cont, {:ok, [path | files]}}
+                 error -> {:halt, error}
+               end
+             end),
+           {:ok, fontdb} <-
+             Resvg.init_fontdb(
+               request.options ++ [font_files: Enum.reverse(files), skip_system_fonts: true]
+             ),
+           result <-
+             Resvg.svg_string_to_png_binary(
+               request.source,
+               request.options ++
+                 [resources_dir: directory, skip_system_fonts: true, fontdb: fontdb]
+             ) do
+        SvgValidator.conversion_result(result)
+      end
+    end)
+  end
 
-                   case File.write(path, bytes, [:binary, :exclusive]) do
-                     :ok -> {:cont, {:ok, [path | files]}}
-                     error -> {:halt, error}
-                   end
-                 end),
-               {:ok, fontdb} <-
-                 Resvg.init_fontdb(
-                   request.options ++
-                     [font_files: Enum.reverse(files), skip_system_fonts: true]
-                 ),
-               result <-
-                 Resvg.svg_string_to_png_binary(
-                   request.source,
-                   request.options ++
-                     [resources_dir: directory, skip_system_fonts: true, fontdb: fontdb]
-                 ) do
-            SvgValidator.conversion_result(result)
-          else
-            {:error, reason} ->
-              SvgConverterValidator.staging_error(reason)
-          end
-        after
-          File.rm_rf(directory)
-        end
-
-      {:error, reason} ->
-        SvgConverterValidator.staging_error(reason)
+  defp with_staging(operation) do
+    case NativeElixirPdfUtilities.HtmlToPdf.SvgStaging.with_directory(operation) do
+      {:error, reason} when is_atom(reason) -> SvgConverterValidator.staging_error(reason)
+      result -> result
     end
   end
 end

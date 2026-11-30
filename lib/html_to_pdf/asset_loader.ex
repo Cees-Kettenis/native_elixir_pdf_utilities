@@ -8,10 +8,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
   alias NativeElixirPdfUtilities.Validators.ResourceValidator
   alias NativeElixirPdfUtilities.HtmlToPdf.ResourceContext
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator
 
-  @type kind :: :image | :background_image | :font
+  @type kind :: :image | :background_image | :font | :color_profile
 
   @doc false
   @spec resolve(String.t(), kind(), keyword(), HtmlValidator.image_budget() | nil) ::
@@ -22,10 +21,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
         FontValidator.with_budget(fn ->
           case kind do
             :font ->
-              FontValidator.reserve(:max_font_candidates, 1)
+              FontValidator.reserve(:max_entries, 1)
 
               case Map.get(Keyword.get(opts, :assets, %{}), reference) do
-                {:bytes, bytes} -> FontValidator.check(:max_font_source_bytes, byte_size(bytes))
+                {:bytes, bytes} -> FontValidator.check(:max_input_bytes, byte_size(bytes))
                 _ -> :ok
               end
 
@@ -37,6 +36,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
                   do_resolve(reference, kind, opts, :font)
                 end
               )
+
+            :color_profile ->
+              do_resolve(reference, kind, opts, :remaining_input)
 
             _ ->
               do_resolve(reference, kind, opts, image_budget)
@@ -66,14 +68,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
         budget =
           case kind do
             :font -> :local_font
-            :stylesheet -> :stylesheet
+            kind when kind in [:stylesheet, :color_profile] -> :remaining_input
             _ -> context.image_budget
           end
 
         result =
           FontValidator.with_budget(fn ->
-            if kind == :font, do: FontValidator.reserve(:max_font_candidates, 1)
-            resolve_explicit_source(source, reference, budget)
+            if kind == :font, do: FontValidator.reserve(:max_entries, 1)
+
+            if kind == :image and ResourceContext.take_initial_image(context, reference, source) do
+              {:bytes, bytes} = source
+              {:ok, bytes}
+            else
+              resolve_explicit_source(source, reference, budget)
+            end
           end)
 
         TemplateRendererContextValidator.observe_resource(
@@ -184,13 +192,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
     maximum =
       case image_budget do
         :font -> {:ok, FontValidator.read_limit()}
-        :local_font -> {:ok, Limits.get(:max_font_source_bytes)}
-        :stylesheet -> {:ok, Limits.get(:max_css_source_bytes)}
+        budget when budget in [:local_font, :remaining_input] -> {:ok, :remaining_input}
         _ -> HtmlValidator.image_source_read_limit(image_budget)
       end
 
     with {:ok, maximum} <- maximum,
-         result = FileReader.read(path, maximum),
+         result =
+           if(image_budget == :local_font,
+             do: FileReader.read(path, maximum, FontValidator.admitted_sources()),
+             else: FileReader.read(path, maximum)
+           ),
          {:ok, bytes} <-
            if(image_budget in [:font, :local_font],
              do: FontValidator.source_result(result),
@@ -221,8 +232,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
 
   defp reserve_source_bytes(budget, bytes) do
     case budget do
-      budget when budget in [:font, :local_font] -> FontValidator.reserve_source(bytes)
-      :stylesheet -> :ok
+      kind when kind in [:font, :local_font] -> FontValidator.reserve_source(bytes)
+      :remaining_input -> :ok
       _ -> reserve_image_source(budget, byte_size(bytes))
     end
   end
@@ -253,6 +264,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AssetLoader do
     case kind do
       :background_image -> "background image"
       :font -> "font"
+      :color_profile -> "color profile"
       :image -> "image"
     end
   end

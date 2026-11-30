@@ -337,7 +337,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPhantomPaddingTest do
       assert diagnostic.source == "mpadded" and diagnostic.message =~ "prepared"
     end
 
-    Limits.install(Map.put(Limits.effective(), :max_css_numeric_magnitude, 30))
+    Limits.install(Map.put(Limits.effective(), :max_numeric_magnitude, 30))
 
     assert {:error, {:invalid_document, diagnostic}} =
              MathLayoutValidator.prepare_padded_placement(
@@ -382,16 +382,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPhantomPaddingTest do
 
     assert {:error, {:invalid_css, diagnostic}} =
              HtmlToPdf.render(
-               "<math><mphantom style='visibility:visible'><mn>1</mn></mphantom></math>"
+               "<math><mphantom style='visibility:invalid'><mn>1</mn></mphantom></math>"
              )
 
     assert diagnostic.stage == :css and diagnostic.message =~ "visibility"
-    Limits.install(Map.put(Limits.effective(), :max_font_math_work, 1))
+    Limits.install(Map.put(Limits.effective(), :max_work, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              MathLayout.measure(element("mphantom", [token("mn", "1", style)], style))
 
-    assert diagnostic.message =~ "max_font_math_work"
+    assert diagnostic.message =~ "max_work"
     assert diagnostic.operation == :measure_math
+  end
+
+  test "visibility rebuilds logical text through native groups without hidden glyphs" do
+    for content <- [
+          "<mtext><span style='display:inline-flex'><span>A</span><span>B</span></span></mtext>",
+          "<mtext><svg width='70' height='24'><text x='1' y='18' font-family='DejaVu Sans'>Svg</text></svg></mtext>",
+          "<mtext><span style='display:inline-block;width:30pt'>Native</span></mtext>",
+          "<mtext><iframe style='width:80pt;height:20pt' srcdoc=\"<p>Child</p>\"></iframe></mtext>",
+          "<mrow style='background:yellow'><mn>2</mn></mrow>",
+          "<mfrac><mn>2</mn><mn>3</mn></mfrac><mspace width='2pt' />",
+          "<mtext>ffi</mtext><mo>&#x2062;</mo>"
+        ] do
+      assert {:ok, measured} =
+               styled_math("<math><mn style='visibility:hidden'>9</mn>#{content}</math>")
+
+      refute measured.actual_text =~ "9"
+
+      if String.contains?(content, "<svg"),
+        do: assert(measured.actual_text == ""),
+        else: assert(measured.actual_text != "", content)
+
+      assert {:ok, pdf} =
+               HtmlToPdf.render("<math><mn style='visibility:hidden'>9</mn>#{content}</math>",
+                 system_font_discovery: false
+               )
+
+      assert is_binary(pdf)
+    end
   end
 end

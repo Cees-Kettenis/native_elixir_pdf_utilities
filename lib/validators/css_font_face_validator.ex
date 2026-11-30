@@ -2,7 +2,11 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Validators.CssReferenceValidator
+  alias NativeElixirPdfUtilities.Validators.CssFontValidator
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
+
+  @control_descriptors ~w(font-feature-settings font-variation-settings font-language-override font-named-instance)
+  @metric_descriptors Map.keys(NativeElixirPdfUtilities.Validators.FontMetricValidator.fields())
 
   @doc false
   @spec validate([NativeElixirPdfUtilities.HtmlToPdf.CssParser.declaration()]) ::
@@ -13,24 +17,18 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
       nil ->
         family = font_family_descriptor(declarations)
         sources = font_source_descriptor(declarations)
-        weight = font_weight_descriptor(declarations)
-        style = font_style_descriptor(declarations)
+        selection = font_selection_descriptors(declarations)
 
-        case {family, sources, weight, style} do
-          {{:ok, family}, {:ok, sources}, {:ok, weight}, {:ok, style}} ->
-            {:ok, %{family: family, sources: sources, weight: weight, style: style}}
+        case {family, sources, selection} do
+          {{:ok, family}, {:ok, sources}, {:ok, properties}} ->
+            {:ok, Map.merge(%{family: family, sources: sources}, properties)}
 
           _ ->
             property =
-              Enum.find_value(
-                [
-                  {"font-family", family},
-                  {"src", sources},
-                  {"font-weight", weight},
-                  {"font-style", style}
-                ],
-                fn {property, result} -> if result == {:error, :invalid_css}, do: property end
-              )
+              case selection do
+                {:error, property} -> property
+                _ -> if family == {:error, :invalid_css}, do: "font-family", else: "src"
+              end
 
             index =
               declarations
@@ -57,17 +55,17 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
           {:ok, [map()]} | {:error, {atom(), map()}}
   def prepare_original_resources(entries) do
     Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, selected} ->
-      HtmlValidator.reserve_render_resource(:max_css_work, 1, :font)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :font)
 
       case entry do
         %{prepared: %{authored_fonts: records} = prepared} when is_list(records) ->
           result =
             Enum.reduce_while(records, {:ok, selected}, fn record, {:ok, selected} ->
-              HtmlValidator.reserve_render_resource(:max_css_work, 1, :font)
+              HtmlValidator.reserve_render_resource(:max_work, 1, :font)
 
               Enum.reduce_while(record.declarations, {:ok, selected}, fn declaration,
                                                                          {:ok, selected} ->
-                HtmlValidator.reserve_render_resource(:max_css_work, 1, :font)
+                HtmlValidator.reserve_render_resource(:max_work, 1, :font)
 
                 if elem(declaration.declaration, 0) == "src" do
                   # Every original src descriptor keeps its normal ordered fallback
@@ -194,16 +192,27 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
           declarations
           |> Enum.with_index()
           |> Enum.reduce_while(:ok, fn {declaration, index}, :ok ->
-            HtmlValidator.reserve_render_resource(:max_css_work, 1, :css)
+            HtmlValidator.reserve_render_resource(:max_work, 1, :css)
             property = elem(declaration, 0)
 
             valid? =
               if index != last[property] do
                 case property do
-                  "font-family" -> match?({:ok, _}, font_family_descriptor([declaration]))
-                  "font-weight" -> match?({:ok, _}, font_weight_descriptor([declaration]))
-                  "font-style" -> match?({:ok, _}, font_style_descriptor([declaration]))
-                  _ -> true
+                  "font-family" ->
+                    match?({:ok, _}, font_family_descriptor([declaration]))
+
+                  property
+                  when property in [
+                         "font-weight",
+                         "font-style",
+                         "font-width",
+                         "font-stretch",
+                         "unicode-range"
+                       ] ->
+                    match?({:ok, _}, descriptor_properties(property, elem(declaration, 1)))
+
+                  _ ->
+                    true
                 end
               else
                 true
@@ -221,7 +230,16 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
 
   defp supported_font_descriptor?(declaration) do
     case declaration do
-      {property, _value} when property in ["font-family", "src", "font-weight", "font-style"] ->
+      {property, _value}
+      when property in [
+             "font-family",
+             "src",
+             "font-weight",
+             "font-style",
+             "font-width",
+             "font-stretch",
+             "unicode-range"
+           ] or property in @metric_descriptors or property in @control_descriptors ->
         true
 
       {"font-display", value} ->
@@ -296,6 +314,27 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
   end
 
   defp candidate_info(candidate) do
+    tokens = HtmlValidator.split_css_tokens(candidate)
+
+    {candidate, technologies} =
+      case List.last(tokens) do
+        token when is_binary(token) ->
+          case Regex.run(~r/\Atech\((.*)\)\z/isu, token, capture: :all_but_first) do
+            [body] ->
+              technologies =
+                HtmlValidator.split_css_comma(body, true)
+                |> Enum.map(&String.downcase(String.trim(&1), :ascii))
+
+              {Enum.drop(tokens, -1) |> Enum.join(" "), technologies}
+
+            _ ->
+              {candidate, []}
+          end
+
+        _ ->
+          {candidate, []}
+      end
+
     captures =
       Regex.named_captures(
         ~r/^(?<url>url\(\s*(?:"(?<double>[^"]+)"|'(?<single>[^']+)'|(?<bare>[^)'"\s]+))\s*\))(?:\s+format\(\s*(?:"(?<format_double>[^"]+)"|'(?<format_single>[^']+)'|(?<format_bare>[^)'"\s]+))\s*\))?$/ui,
@@ -311,7 +350,10 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
           url: captures["url"],
           reference: reference,
           format: format,
-          supported: supported_font_source?(reference, format),
+          supported:
+            supported_font_source?(reference, format) and
+              Enum.all?(technologies, &supports_technology?/1),
+          technologies: technologies,
           syntax_policy: :recognized_url_candidate_syntax
         }
 
@@ -356,6 +398,36 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
     |> Enum.reject(&(&1 == ""))
   end
 
+  @doc "Reports the static outline font formats accepted by the native font source validator."
+  @spec supports_format?(String.t()) :: boolean()
+  def supports_format?(format),
+    do:
+      String.downcase(format, :ascii) in [
+        "truetype",
+        "opentype",
+        "woff",
+        "woff2",
+        "collection",
+        "truetype-variations",
+        "opentype-variations",
+        "woff-variations",
+        "woff2-variations"
+      ]
+
+  @doc "Reports font technologies used by native layout, including Latin and Math OpenType features."
+  @spec supports_technology?(String.t()) :: boolean()
+  def supports_technology?(technology),
+    do:
+      String.downcase(technology, :ascii) in [
+        "features-opentype",
+        "variations",
+        "color-colrv0",
+        "color-colrv1",
+        "color-svg",
+        "color-sbix",
+        "color-cbdt"
+      ]
+
   defp supported_font_source?(source, format) do
     normalized_format = String.downcase(format)
     extension = source |> Path.extname() |> String.downcase()
@@ -365,10 +437,11 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
     format_supported? =
       case normalized_format do
         "" -> true
-        format -> format in ["truetype", "opentype"]
+        format -> supports_format?(format)
       end
 
-    supported_reference? and extension in [".ttf", ".otf"] and format_supported?
+    supported_reference? and extension in [".ttf", ".otf", ".woff", ".woff2", ".ttc", ".otc"] and
+      format_supported?
   end
 
   defp first_capture(captures, names) do
@@ -380,37 +453,127 @@ defmodule NativeElixirPdfUtilities.Validators.CssFontFaceValidator do
     end)
   end
 
-  defp font_weight_descriptor(declarations) do
-    case declarations |> Enum.reverse() |> List.keyfind("font-weight", 0) do
-      nil ->
-        {:ok, 400}
+  defp font_selection_descriptors(declarations) do
+    declarations
+    |> Enum.reverse()
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reverse()
+    |> Enum.reduce_while({:ok, %{weight: 400, style: :normal}}, fn {property, value},
+                                                                   {:ok, properties} ->
+      if property in ["font-weight", "font-style", "font-width", "font-stretch", "unicode-range"] or
+           property in @metric_descriptors or property in @control_descriptors do
+        case descriptor_properties(property, value) do
+          {:ok, parsed} ->
+            keys =
+              case property do
+                "font-weight" ->
+                  [:weight, :weight_range]
 
-      {"font-weight", value} ->
-        case String.downcase(String.trim(value)) do
-          "normal" -> {:ok, 400}
-          "bold" -> {:ok, 700}
-          value -> parsed_font_weight(Integer.parse(value))
+                "font-style" ->
+                  [:style, :oblique]
+
+                "unicode-range" ->
+                  [:unicode_range]
+
+                property when property in @control_descriptors ->
+                  case property do
+                    "font-feature-settings" -> [:feature_settings]
+                    "font-variation-settings" -> [:variation_settings]
+                    "font-language-override" -> [:language_override]
+                    "font-named-instance" -> [:named_instance]
+                  end
+
+                property when property in @metric_descriptors ->
+                  [
+                    Map.fetch!(
+                      NativeElixirPdfUtilities.Validators.FontMetricValidator.fields(),
+                      property
+                    )
+                  ]
+
+                _ ->
+                  [:width, :width_range]
+              end
+
+            {:cont, {:ok, Map.merge(Map.drop(properties, keys), parsed)}}
+
+          :error ->
+            {:halt, {:error, property}}
         end
-    end
+      else
+        {:cont, {:ok, properties}}
+      end
+    end)
   end
 
-  defp parsed_font_weight(parsed) do
-    case parsed do
-      {weight, ""} when weight >= 100 and weight <= 900 -> {:ok, weight}
-      _ -> {:error, :invalid_css}
-    end
-  end
+  defp descriptor_properties(property, value) do
+    case property do
+      "font-named-instance" ->
+        value = String.trim(value)
 
-  defp font_style_descriptor(declarations) do
-    case declarations |> Enum.reverse() |> List.keyfind("font-style", 0) do
-      nil ->
-        {:ok, :normal}
+        cond do
+          String.downcase(value, :ascii) == "auto" ->
+            {:ok, %{named_instance: nil}}
 
-      {"font-style", value} ->
-        case String.downcase(String.trim(value)) do
-          "normal" -> {:ok, :normal}
-          "italic" -> {:ok, :italic}
-          _ -> {:error, :invalid_css}
+          Regex.match?(
+            Regex.compile!("\\A" <> HtmlValidator.css_string_pattern() <> "\\z", "s"),
+            value
+          ) ->
+            {:ok, %{named_instance: HtmlValidator.decode_css_string(value)}}
+
+          true ->
+            :error
+        end
+
+      property when property in @control_descriptors ->
+        case NativeElixirPdfUtilities.Validators.CssFontControlsValidator.prepare(property, value) do
+          {:ok, control} ->
+            {key, value} = hd(Map.to_list(control))
+
+            option =
+              case key do
+                :"feature-settings" -> :feature_settings
+                :"variation-settings" -> :variation_settings
+                :"language-override" -> :language_override
+              end
+
+            {:ok, %{option => value}}
+
+          _ ->
+            :error
+        end
+
+      property when property in @metric_descriptors ->
+        NativeElixirPdfUtilities.Validators.FontMetricValidator.prepare_descriptor(
+          property,
+          value
+        )
+
+      "font-weight" ->
+        with {:ok, {first, last}} <-
+               CssFontValidator.prepare_range(value, &CssFontValidator.prepare_absolute_weight/1) do
+          {:ok,
+           if(first == last,
+             do: %{weight: first},
+             else: %{weight: first, weight_range: {first, last}}
+           )}
+        end
+
+      "font-style" ->
+        CssFontValidator.prepare_style(value, true)
+
+      "unicode-range" ->
+        with {:ok, ranges} <- CssFontValidator.prepare_unicode_range(value),
+             do: {:ok, %{unicode_range: ranges}}
+
+      _ ->
+        with {:ok, {first, last}} <-
+               CssFontValidator.prepare_range(value, &CssFontValidator.prepare_width/1) do
+          {:ok,
+           if(first == last,
+             do: %{width: first},
+             else: %{width: first, width_range: {first, last}}
+           )}
         end
     end
   end

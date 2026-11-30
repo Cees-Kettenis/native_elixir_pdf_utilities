@@ -12,6 +12,44 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
   alias NativeElixirPdfUtilities.Validators.MimeValidator
   alias NativeElixirPdfUtilities.Validators.ResourceValidator
 
+  @doc "Checks the generated pre element and escaped content against the remaining source capacity."
+  @spec validate_text_wrapper(binary(), non_neg_integer()) :: :ok | {:error, {atom(), map()}}
+  def validate_text_wrapper(text, wrapper_bytes) do
+    available =
+      NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.remaining(:max_input_bytes)
+
+    if escaped_text_fits?(text, available - wrapper_bytes - byte_size(text)),
+      do: :ok,
+      else:
+        Diagnostics.error(
+          :html,
+          :resource_limit_exceeded,
+          "escaped text document exceeds remaining max_input_bytes"
+        )
+  end
+
+  # Raw bytes are already included. Each replacement spends only its extra bytes.
+  defp escaped_text_fits?(text, extra) do
+    case text do
+      _ when extra < 0 ->
+        false
+
+      <<>> ->
+        true
+
+      <<byte, rest::binary>> ->
+        expansion =
+          case byte do
+            ?& -> 4
+            char when char in [?<, ?>] -> 3
+            ?" -> 5
+            _ -> 0
+          end
+
+        escaped_text_fits?(rest, extra - expansion)
+    end
+  end
+
   @doc "Classifies an authorized initial file document using shared MIME evidence before parsing or decoding."
   @spec prepare_initial_file(term(), term()) ::
           {:ok, :html | :text | :raster | :svg, String.t()}
@@ -412,7 +450,13 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
               %{tag: "body", style: style} ->
                 # The propagated value belongs to the viewport; its source body has
                 # used overflow:visible and keeps ordinary margin collapsing.
-                %{node | style: Map.put(style, :overflow, :visible)}
+                %{
+                  node
+                  | style:
+                      style
+                      |> Map.put(:overflow, :visible)
+                      |> Map.drop([:overflow_x, :overflow_y])
+                }
 
               _ ->
                 node
@@ -425,6 +469,15 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
   @spec prepare_scroll_geometry(map(), EmbeddedViewport.t(), number(), number(), map()) ::
           {:paint, map()} | {:relayout, map()}
   def prepare_scroll_geometry(layout, surface, width, height, previous) do
+    style =
+      Enum.find_value(surface.tree.children, %{}, fn node ->
+        if node.tag == "body", do: node.style
+      end)
+
+    scrollbar = Map.get(style, :document_scrollbar, %{})
+    thickness = NativeElixirPdfUtilities.Validators.ScrollbarValidator.thickness(scrollbar)
+    gutter = Map.get(scrollbar, :scrollbar_gutter, :auto)
+
     overflow =
       Enum.find_value(surface.tree.children, :visible, fn node ->
         case node do
@@ -484,7 +537,7 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
 
     enabled? =
       surface.host in [:iframe, :object, :embed, :frame] and width > 0 and height > 0 and
-        overflow != :hidden and
+        thickness > 0 and overflow not in [:hidden, :clip] and
         (surface.host not in [:iframe, :frame] or
            Map.get(surface, :frame_scrollbars, :auto) != :none)
 
@@ -500,19 +553,27 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
 
     # Compare rounded extents against the unclamped client dimension. A gutter
     # wider than a tiny host can still require the other scrollbar axis.
-    available_width = previous.viewport_width - if(previous.vertical, do: 11.25, else: 0)
-    available_height = previous.viewport_height - if(previous.horizontal, do: 11.25, else: 0)
+    stable? =
+      gutter != :auto and surface.host in [:iframe, :object, :embed, :frame] and overflow != :clip
+
+    left = if(stable? and gutter == :both_edges, do: thickness, else: 0.0)
+
+    available_width =
+      previous.viewport_width - left - if(stable? or previous.vertical, do: thickness, else: 0.0)
+
+    available_height =
+      previous.viewport_height - if(previous.horizontal, do: thickness, else: 0.0)
 
     horizontal =
       enabled? and
-        (MapSet.member?(frozen, :horizontal) or
-           (not (fits_viewport? and MapSet.size(frozen) == 0) and
+        (overflow == :scroll or MapSet.member?(frozen, :horizontal) or
+           (not (fits_viewport? and not stable? and MapSet.size(frozen) == 0) and
               DrawingGeometry.snap_css_pixel(scroll_width) > available_width))
 
     vertical =
       enabled? and
-        (MapSet.member?(frozen, :vertical) or
-           (not (fits_viewport? and MapSet.size(frozen) == 0) and
+        (overflow == :scroll or MapSet.member?(frozen, :vertical) or
+           (not (fits_viewport? and not stable? and MapSet.size(frozen) == 0) and
               DrawingGeometry.snap_css_pixel(scroll_height) > available_height))
 
     frozen =
@@ -524,15 +585,21 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
           else: frozen
       end)
 
-    geometry = %{
-      previous
-      | horizontal: horizontal,
+    gutter_width = left + if(stable? or vertical, do: thickness, else: 0.0)
+
+    geometry =
+      Map.merge(previous, %{
+        horizontal: horizontal,
         vertical: vertical,
-        client_width: max(previous.viewport_width - if(vertical, do: 11.25, else: 0), 0),
-        client_height: max(previous.viewport_height - if(horizontal, do: 11.25, else: 0), 0),
+        client_width: max(previous.viewport_width - gutter_width, 0),
+        client_height: max(previous.viewport_height - if(horizontal, do: thickness, else: 0), 0),
         scroll_width: scroll_width,
-        scroll_height: scroll_height
-    }
+        scroll_height: scroll_height,
+        scrollbar_thickness: thickness,
+        scrollbar_color: Map.get(scrollbar, :scrollbar_color, :auto),
+        gutter_width: gutter_width,
+        client_left: left
+      })
 
     if geometry.client_width == previous.client_width and
          geometry.client_height == previous.client_height do

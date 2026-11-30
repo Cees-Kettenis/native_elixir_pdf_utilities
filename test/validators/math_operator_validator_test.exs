@@ -1,15 +1,8 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.MathOperatorValidatorTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.MathOperatorDictionary
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.MathOperatorValidator
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "pinned normative tables retain every category, axis and special entry" do
     data = MathOperatorDictionary.data()
@@ -436,81 +429,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathOperatorValidatorTest do
     assert diagnostic.source == "1ex"
   end
 
-  test "resource diagnostics cover text, positional work, numeric tokens and resolved spacing" do
-    Limits.install(
-      Map.merge(Limits.effective(), %{
-        max_rendered_text_bytes: 1,
-        max_html_nodes: 3,
-        max_html_numeric_token_bytes: 4,
-        max_css_numeric_magnitude: 100
-      })
-    )
-
-    for {text, attrs, context, message} <- [
-          {"++", %{}, %{}, "max_rendered_text_bytes"},
-          {"+", %{}, %{count: 4}, "max_html_nodes"},
-          {"+", %{}, %{child_index: 4}, "max_html_nodes"},
-          {"+", %{"lspace" => "100pt"}, %{}, "max_html_numeric_token_bytes"},
-          {"+", %{"lspace" => "100%"}, %{font_size: 100}, nil}
-        ] do
-      case message do
-        nil ->
-          assert {:ok, _} = MathOperatorValidator.prepare(text, attrs, context)
-
-        _ ->
-          assert {:error, {:resource_limit_exceeded, diagnostic}} =
-                   MathOperatorValidator.prepare(text, attrs, context)
-
-          assert diagnostic.stage == :layout
-          assert diagnostic.operation == :prepare_math_operator
-          assert diagnostic.message =~ message
-      end
-    end
-
-    Limits.install(
-      Map.merge(Limits.effective(), %{
-        max_html_numeric_token_bytes: 100,
-        max_css_numeric_magnitude: 1_000
-      })
-    )
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             MathOperatorValidator.prepare("+", %{"lspace" => "1000%"}, %{font_size: 1_000})
-
-    assert diagnostic.message =~ "max_css_numeric_magnitude"
-    assert diagnostic.source == "1000%"
-
-    for {attribute, value, context} <- [
-          {"minsize", "2rem", %{root_font_size: 1_000}},
-          {"minsize", "2em", %{font_size: 1_000}},
-          {"maxsize", "100pc", %{}},
-          {"minsize", "2ex", %{x_height: 1_000}}
-        ] do
-      assert {:error, {:resource_limit_exceeded, diagnostic}} =
-               MathOperatorValidator.prepare("+", %{attribute => value}, context)
-
-      assert diagnostic.message =~ "max_css_numeric_magnitude"
-      assert diagnostic.source == value
-    end
-  end
-
-  test "resolved viewport operator lengths retain shared calculation diagnostics" do
-    Limits.install(Map.put(Limits.effective(), :max_css_numeric_magnitude, 1_000))
-
-    assert {:error, {:invalid_document, diagnostic}} =
-             MathOperatorValidator.prepare("+", %{"lspace" => "200vw"}, %{
-               viewport_width: 1_000,
-               viewport_height: 500
-             })
-
-    assert diagnostic.stage == :layout
-    assert diagnostic.operation == :prepare_math_operator
-    assert diagnostic.module == MathOperatorValidator
-    assert diagnostic.source == "200vw"
-    assert diagnostic.message =~ "operator lspace"
-    assert diagnostic.message =~ "validated expression"
-  end
-
   test "valid CSS lengths requiring unimplemented geometry diagnose instead of taking a dictionary fallback" do
     for value <- [
           "2vw",
@@ -575,9 +493,97 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathOperatorValidatorTest do
       assert_in_delta operator.lspace, 12 * 4 / 18, 1.0e-10
     end
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.MathOperatorValidatorGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Validators.MathOperatorValidator
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "resource diagnostics cover text, positional work, numeric tokens and resolved spacing" do
+    Limits.install(
+      Map.merge(Limits.effective(), %{
+        max_output_bytes: 1,
+        max_entries: 3,
+        max_numeric_token_bytes: 4,
+        max_numeric_magnitude: 100
+      })
+    )
+
+    for {text, attrs, context, message} <- [
+          {"++", %{}, %{}, "max_output_bytes"},
+          {"+", %{}, %{count: 4}, "max_entries"},
+          {"+", %{}, %{child_index: 4}, "max_entries"},
+          {"+", %{"lspace" => "100pt"}, %{}, "max_numeric_token_bytes"},
+          {"+", %{"lspace" => "100%"}, %{font_size: 100}, nil}
+        ] do
+      case message do
+        nil ->
+          assert {:ok, _} = MathOperatorValidator.prepare(text, attrs, context)
+
+        _ ->
+          assert {:error, {:resource_limit_exceeded, diagnostic}} =
+                   MathOperatorValidator.prepare(text, attrs, context)
+
+          assert diagnostic.stage == :layout
+          assert diagnostic.operation == :prepare_math_operator
+          assert diagnostic.message =~ message
+      end
+    end
+
+    Limits.install(
+      Map.merge(Limits.effective(), %{
+        max_numeric_token_bytes: 100,
+        max_numeric_magnitude: 1_000
+      })
+    )
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             MathOperatorValidator.prepare("+", %{"lspace" => "1000%"}, %{font_size: 1_000})
+
+    assert diagnostic.message =~ "max_numeric_magnitude"
+    assert diagnostic.source == "1000%"
+
+    for {attribute, value, context} <- [
+          {"minsize", "2rem", %{root_font_size: 1_000}},
+          {"minsize", "2em", %{font_size: 1_000}},
+          {"maxsize", "100pc", %{}},
+          {"minsize", "2ex", %{x_height: 1_000}}
+        ] do
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               MathOperatorValidator.prepare("+", %{attribute => value}, context)
+
+      assert diagnostic.message =~ "max_numeric_magnitude"
+      assert diagnostic.source == value
+    end
+  end
+
+  test "resolved viewport operator lengths retain shared calculation diagnostics" do
+    Limits.install(Map.put(Limits.effective(), :max_numeric_magnitude, 1_000))
+
+    assert {:error, {:invalid_document, diagnostic}} =
+             MathOperatorValidator.prepare("+", %{"lspace" => "200vw"}, %{
+               viewport_width: 1_000,
+               viewport_height: 500
+             })
+
+    assert diagnostic.stage == :layout
+    assert diagnostic.operation == :prepare_math_operator
+    assert diagnostic.module == MathOperatorValidator
+    assert diagnostic.source == "200vw"
+    assert diagnostic.message =~ "operator lspace"
+    assert diagnostic.message =~ "validated expression"
+  end
 
   test "ignored calculated attributes consume no calculation budget and need no font metrics" do
-    Limits.install(Map.put(Limits.effective(), :max_css_calculation_depth, 2))
+    Limits.install(Map.put(Limits.effective(), :max_depth, 2))
 
     for value <- ["calc(1em / 0)", "calc(1em + 1rch)", "calc(min(max(1em, 2em), 3em))"] do
       assert {:ok, operator} = MathOperatorValidator.prepare("+", %{"lspace" => value})

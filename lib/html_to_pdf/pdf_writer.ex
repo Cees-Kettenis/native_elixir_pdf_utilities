@@ -37,6 +37,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           | :invalid_pdf_input
           | :resource_limit_exceeded
           | :unsupported_form
+          | :unsupported_html
+          | :unsupported_pdf_feature
 
   @doc """
   Renders paginated drawing instructions to a PDF binary.
@@ -46,10 +48,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   without Latin ligature shaping or automatic kerning, and retain their original
   Unicode in ToUnicode mappings. The selected outlines and widths, cumulative
   font work, and fixed PDF CID bound are validated before writing.
+  Explicit runs may also supply `:glyph_advances`, one bounded advance in PDF
+  points per glyph, for previously shaped text. These advances replace the
+  font's nominal widths; zero-size text requires zero advances.
+  Text may supply `:glyph_basis` as `{a, b, c, d}` to orient its glyph outlines
+  using a bounded, nondegenerate linear transform around each text baseline.
+  Linear coefficients retain their precision, including small compression factors.
+  A stroked rectangle may use `shape: :wave` with no fill or corner radius.
+  Its cubic stroke is clipped to the rectangle; `:wave_offset` shifts its phase
+  by a bounded point length. Its stroke width controls the wave proportions.
+  `:word_spacing` adds a bounded point length at word separators. Explicit
+  zero-size glyph runs require zero word spacing as well.
+
+  Text and image paint can carry `:text_baseline_offset` in points. CSS paint
+  snaps the original baseline before adding this offset, keeping fractional
+  shadow and emphasis placement independent of the page's pixel-grid phase.
 
   A `:glyph_group` box contains `:actual_text` and a list of text `:boxes`.
   Its painted pieces share one PDF replacement string, so an assembled symbol
-  can be extracted once. Groups cannot contain other groups.
+  can be extracted once. Nested groups must also contain only text pieces.
 
   Text and image links may supply `:link_destination` as
   `{:xyz, page_number, x, y}` using one-based pages and PDF bottom-left points.
@@ -77,6 +94,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   viewports carry validator-issued fields separately, preserving their document
   names, owners, actual clipped widgets and genuine appearance paint.
   Group depth and all nested drawing instructions use shared resource limits.
+  A group whose CSS filter references a missing same-document definition returns
+  `:unsupported_html`. The diagnostic's `:source` identifies the filter reference.
 
   Text and image links may supply `:link_destination` as
   `{:xyz, page_number, x, y}` using one-based pages and PDF bottom-left points.
@@ -133,46 +152,50 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   def render(pages, opts \\ []) do
     Font.with_measurement_cache(fn ->
       HtmlValidator.with_render_budget(fn ->
-        case WriterValidator.prepare(pages, opts) do
-          {:ok, context} ->
-            with {:ok, pages, controls} <-
-                   NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare(
-                     context.pages,
-                     Keyword.put(opts, :__retain_html_identity__, true)
-                   ),
-                 {:ok, controls} <-
-                   NativeElixirPdfUtilities.Validators.HtmlFormValidator.merge_composition(
-                     pages,
-                     controls,
-                     opts
-                   ),
-                 {font_resources, next_object_id} <- font_resources(pages, 3),
-                 {:ok, font_resources} <-
-                   subset_font_resources(font_resources, context.subset_fonts) do
-              pdf =
-                pages_to_pdf(
-                  pages,
-                  context.metadata,
-                  context.outlines,
-                  context.compress_streams,
-                  font_resources,
-                  next_object_id,
-                  context.pdf_forms
-                )
+        with {:ok, context} <-
+               NativeElixirPdfUtilities.HtmlToPdf.CssEffectScene.prepare_writer(pages, opts),
+             {:ok, context} <-
+               NativeElixirPdfUtilities.Validators.ColorFontValidator.prepare(context, opts),
+             {:ok, pages, controls} <-
+               NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare(
+                 context.pages,
+                 Keyword.put(opts, :__retain_html_identity__, true)
+               ),
+             {:ok, controls} <-
+               NativeElixirPdfUtilities.Validators.HtmlFormValidator.merge_composition(
+                 pages,
+                 controls,
+                 opts
+               ),
+             {font_resources, next_object_id} <- font_resources(pages, 3),
+             {:ok, font_resources} <-
+               subset_font_resources(font_resources, context.subset_fonts) do
+          pdf =
+            pages_to_pdf(
+              pages,
+              context.metadata,
+              context.outlines,
+              context.compress_streams,
+              font_resources,
+              next_object_id,
+              context.pdf_forms
+            )
 
-              case controls do
-                [] ->
-                  {:ok, pdf}
+          case controls do
+            [] ->
+              {:ok, pdf}
 
-                _ ->
-                  with {:ok, document} <- NativeElixirPdfUtilities.Pdf.Reader.read_validated(pdf) do
+            _ ->
+              NativeElixirPdfUtilities.Operation.run_with_shared_budget(
+                __MODULE__,
+                :write_pdf,
+                fn ->
+                  with {:ok, document} <- NativeElixirPdfUtilities.Pdf.Reader.read_admitted(pdf) do
                     NativeElixirPdfUtilities.Pdf.FormWriter.create(document, controls)
                   end
-              end
-            end
-
-          {:error, {reason, diagnostic}} ->
-            {:error, {reason, Map.put(diagnostic, :module, __MODULE__)}}
+                end
+              )
+          end
         end
       end)
     end)
@@ -196,6 +219,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     Font.with_measurement_cache(fn ->
       HtmlValidator.with_render_budget(fn ->
         with {:ok, context} <- WriterValidator.prepare_appearances(frames, first_object_id),
+             {:ok, context} <-
+               NativeElixirPdfUtilities.Validators.ColorFontValidator.prepare(context, []),
              {fonts, next} <- font_resources(context.pages, first_object_id),
              {:ok, fonts} <- subset_font_resources(fonts, context.subset_fonts) do
           frames = prepare_images(context.pages)
@@ -231,7 +256,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
               {{id, dictionary <> "\nstream\n" <> content <> "\nendstream"}, id + 1}
             end)
 
-          HtmlValidator.check_render_resource(:max_pdf_objects, next, :writer)
+          HtmlValidator.check_render_resource(:max_entries, next, :writer)
 
           serialized =
             font_objects(fonts, context.compress_streams) ++
@@ -241,7 +266,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
           Enum.reduce(serialized, 0, fn {_id, body}, bytes ->
             bytes = bytes + byte_size(body)
-            HtmlValidator.check_render_resource(:max_rendered_pdf_bytes, bytes, :writer)
+            HtmlValidator.check_render_resource(:max_output_bytes, bytes, :writer)
             bytes
           end)
 
@@ -403,28 +428,55 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         page.boxes
         |> Enum.with_index()
         |> Enum.map(fn {box, box_index} ->
-          box =
-            if Map.has_key?(box, :css_border_surface),
-              do:
-                Map.put(
-                  box,
-                  :select_opacity_resource_key,
-                  {:css_border_surface, page_index, box_index}
-                ),
-              else: box
+          case box do
+            %{type: type}
+            when type != :image and not is_map_key(box, :css_border_surface) and
+                   not is_map_key(box, :initial_select_opacity) and
+                   not is_map_key(box, :css_compositing_scopes) ->
+              box
 
-          box =
-            case Map.get(box, :initial_select_opacity) do
-              nil ->
-                box
+            _ ->
+              box =
+                if Map.has_key?(box, :css_border_surface),
+                  do:
+                    Map.put(
+                      box,
+                      :select_opacity_resource_key,
+                      {:css_border_surface, page_index, box_index}
+                    ),
+                  else: box
 
-              %{owner: owner} ->
-                Map.put(box, :select_opacity_resource_key, {:select_opacity, page_index, owner})
-            end
+              box =
+                case Map.get(box, :initial_select_opacity) do
+                  nil ->
+                    box
 
-          case box.type do
-            :image -> Map.put(box, :image_resource_key, image_key(box.image))
-            _ -> box
+                  %{owner: owner} ->
+                    Map.put(
+                      box,
+                      :select_opacity_resource_key,
+                      {:select_opacity, page_index, owner}
+                    )
+                end
+
+              box =
+                case Map.get(box, :css_compositing_scopes, []) do
+                  [] ->
+                    box
+
+                  [scope | _] ->
+                    box
+                    |> Map.put(:css_inner_opacity_key, Map.get(box, :select_opacity_resource_key))
+                    |> Map.put(
+                      :select_opacity_resource_key,
+                      {:css_compositing, page_index, scope.id}
+                    )
+                end
+
+              case box.type do
+                :image -> Map.put(box, :image_resource_key, image_key(box.image))
+                _ -> box
+              end
           end
         end)
 
@@ -528,8 +580,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     annotations = annotation_dictionary(annotation_object_ids)
     gradients = gauge_gradient_dictionary(page.boxes)
 
+    page_boxes =
+      Enum.map_join([{:trim_box, "TrimBox"}, {:bleed_box, "BleedBox"}], fn {key, name} ->
+        case Map.fetch(page, key) do
+          :error ->
+            ""
+
+          {:ok, rectangle} ->
+            " /#{name} [" <>
+              (rectangle |> Tuple.to_list() |> Enum.map_join(" ", &format_number/1)) <> "]"
+        end
+      end)
+
     """
-    << /Type /Page /Parent #{pages_object_id} 0 R /MediaBox [0 0 #{format_number(width)} #{format_number(height)}] /Resources << /Font << #{fonts} >>#{xobjects}#{graphics_states}#{gradients} >> /Contents #{content_object_id} 0 R#{annotations} >>
+    << /Type /Page /Parent #{pages_object_id} 0 R /MediaBox [0 0 #{format_number(width)} #{format_number(height)}]#{page_boxes} /Resources << /Font << #{fonts} >>#{xobjects}#{graphics_states}#{gradients} >> /Contents #{content_object_id} 0 R#{annotations} >>
     """
     |> String.trim()
   end
@@ -627,25 +691,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          image_resources,
          graphics_state_resources
        ) do
-    {pieces, _groups} =
-      Enum.map_reduce(boxes, MapSet.new(), fn box, groups ->
+    {pieces, _state} =
+      Enum.map_reduce(boxes, {MapSet.new(), nil}, fn box, {groups, last_text} ->
         {piece, groups} =
-          case Map.get(box, :select_opacity_resource_key) do
-            nil ->
-              {box_content_stream(
-                 box,
-                 page_height,
-                 font_resources,
-                 image_resources,
-                 graphics_state_resources
-               ), groups}
+          case box do
+            %{type: :actual_text_end} ->
+              {actual_text_end_stream(last_text, page_height, font_resources), groups}
 
-            key ->
+            %{select_opacity_resource_key: key} when key != nil ->
               if MapSet.member?(groups, key) do
                 {"", groups}
               else
                 resource = Map.fetch!(image_resources, key)
-                state = Map.fetch!(graphics_state_resources, {:group, resource.alpha})
+
+                state =
+                  Map.fetch!(
+                    graphics_state_resources,
+                    Map.get(resource, :state_key, {:group, resource.alpha})
+                  )
 
                 clip =
                   case resource.clip do
@@ -665,12 +728,82 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
                 {"q /#{state.name} gs #{clip}/#{resource.name} Do Q", MapSet.put(groups, key)}
               end
+
+            _ ->
+              {box_content_stream(
+                 box,
+                 page_height,
+                 font_resources,
+                 image_resources,
+                 graphics_state_resources
+               ), groups}
           end
 
-        {IO.iodata_to_binary(piece), groups}
+        last_text =
+          if box.type == :text and box.text != "" and box.font_size > 0,
+            do: box,
+            else: last_text
+
+        {IO.iodata_to_binary(piece), {groups, last_text}}
       end)
 
     Enum.join(pieces, "\n")
+  end
+
+  # ActualText consumers measure replacement text with the text state active at
+  # EMC. Each glyph's q/Q restores its canvas and font, so reinstate the final
+  # glyph's admitted state without painting before closing the marked content.
+  defp actual_text_end_stream(box, page_height, font_resources) do
+    if box == nil do
+      "EMC"
+    else
+      page_height = Map.get(box, :drawing_page_height, page_height)
+      resource = Map.fetch!(font_resources, font_key(box))
+      paint = WriterValidator.prepare_text_paint(box, page_height)
+      {a, b, c, d} = DrawingGeometry.glyph_basis(box)
+
+      {canvas, size, matrix} =
+        case paint do
+          nil ->
+            {x, y} = DrawingGeometry.text_position(box, page_height)
+            y = y + Font.baseline_offset(Map.get(box, :font_face, %{}), box.font_size)
+            {[], painted_font_size(box), [a, b, c, d, x, y]}
+
+          paint ->
+            scale = :erlang.float_to_binary(paint.point_scale, decimals: 8)
+
+            canvas = [
+              scale,
+              " 0 0 -",
+              scale,
+              " 0 ",
+              format_number(page_height),
+              " cm ",
+              format_number(paint.css_scale),
+              " 0 0 ",
+              format_number(paint.css_scale),
+              " 0 0 cm "
+            ]
+
+            {canvas, paint.size, [a, -b, c, -d, paint.x, paint.y]}
+        end
+
+      [
+        "q ",
+        canvas,
+        "BT /",
+        resource.name,
+        " ",
+        format_number(size),
+        " Tf ",
+        matrix
+        |> Enum.with_index()
+        |> Enum.map_join(" ", fn {value, index} ->
+          if index < 4, do: serialized_value(value), else: format_number(value)
+        end),
+        " Tm <> Tj ET EMC Q"
+      ]
+    end
   end
 
   defp box_content_stream(
@@ -714,21 +847,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
       :actual_text_start ->
         {:ok, encoded} = box.text |> InfoCodec.encode_text() |> InfoCodec.serialize_value()
-        IO.iodata_to_binary(["/Span << /ActualText ", encoded, " >> BDC"])
-
-      :actual_text_end ->
-        "EMC"
+        # A position outside marked content ends the preceding logical line.
+        # Each painted child supplies its own text matrix afterward.
+        boundary = if Map.get(box, :break_join?, false), do: "BT 1 0 0 1 0 0 Tm ET\n", else: ""
+        IO.iodata_to_binary([boundary, "/Span << /ActualText ", encoded, " >> BDC"])
 
       :drawing_group_start ->
         transform =
-          if Map.get(box, :role) in [:frameset_viewport, :iframe_viewport] do
+          if Map.get(box, :role) in [:frameset_viewport, :iframe_viewport, :page_writing_mode] do
             {a, b, c, d, x, y} = box.transform
             # Original Chromium clips use .23999999 * 3.125 rather than an
             # exact .75 scale. Keep only paint below those half-pixel ties.
-            # Iframe client clipping needs the vertical tie adjustment too.
+            # Iframe clips and page writing canvases also use the vertical adjustment.
             # Layout and transported annotation geometry retain their real bounds.
             {a, b, c, d, x - @raster_boundary_bias,
-             if(Map.get(box, :role) == :iframe_viewport, do: y + @raster_boundary_bias, else: y)}
+             if(Map.get(box, :role) == :frameset_viewport, do: y, else: y + @raster_boundary_bias)}
           else
             box.transform
           end
@@ -762,10 +895,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     {page_width, page_height} = page.size
 
     page.boxes
-    |> Enum.filter(
-      &(&1.type in [:text, :image, :link_region] and
-          (is_binary(Map.get(&1, :link_url)) or Map.get(&1, :link_destination) != nil))
-    )
+    |> Enum.filter(fn box ->
+      (is_map_key(box, :link_url) or is_map_key(box, :link_destination)) and
+        box.type in [:text, :image, :link_region] and
+        (is_binary(:maps.get(:link_url, box, nil)) or
+           :maps.get(:link_destination, box, nil) != nil)
+    end)
     |> Enum.flat_map(fn box ->
       {width, height} =
         case box.type do
@@ -921,13 +1056,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         coordinate_scale = if paint == nil, do: 1.0, else: paint.css_pixels_per_point
         text_operator = text_operator(box, font_resource, coordinate_scale)
 
+        synthesis =
+          case Map.get(box, :font_face) do
+            %{type: :embedded, synthesis: synthesis} -> synthesis
+            _ -> %{weight: false, shear: 0}
+          end
+
+        {stroke_width, stroke_color, stroked?, {stroke_red, stroke_green, stroke_blue}} =
+          case box do
+            %{text_stroke_width: width, text_stroke_color: color} when width > 0 ->
+              {width, color, true, color_channels(color)}
+
+            _ ->
+              {0.0, box.color, synthesis.weight, {red, green, blue}}
+          end
+
         text =
           case paint do
             nil ->
               {text_x, text_y} = DrawingGeometry.text_position(box, page_height)
+              text_y = text_y + Font.baseline_offset(Map.get(box, :font_face, %{}), box.font_size)
 
               [
                 "BT",
+                if(stroked?,
+                  do: [
+                    " 2 Tr ",
+                    format_number(if(stroke_width > 0, do: stroke_width, else: font_size / 32)),
+                    if(stroke_width > 0, do: " w 1 j", else: " w")
+                  ],
+                  else: []
+                ),
                 " /",
                 font_resource.name,
                 " ",
@@ -940,17 +1099,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                 " ",
                 format_number(blue),
                 " rg",
-                " ",
-                format_number(text_x),
-                " ",
-                format_number(text_y),
-                " Td",
+                if(synthesis.shear == 0 and not Map.has_key?(box, :glyph_basis),
+                  do: [" ", format_number(text_x), " ", format_number(text_y), " Td"],
+                  else: [
+                    " ",
+                    Enum.map_join(
+                      Tuple.to_list(DrawingGeometry.glyph_basis(box)),
+                      " ",
+                      &serialized_value/1
+                    ),
+                    " ",
+                    format_number(text_x),
+                    " ",
+                    format_number(text_y),
+                    " Tm"
+                  ]
+                ),
                 text_operator,
                 " ET"
               ]
 
             paint ->
               scale = :erlang.float_to_binary(paint.point_scale, decimals: 8)
+              {basis_a, basis_b, basis_c, basis_d} = DrawingGeometry.glyph_basis(box)
 
               [
                 "q ",
@@ -963,7 +1134,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                 format_number(paint.css_scale),
                 " 0 0 ",
                 format_number(paint.css_scale),
-                " 0 0 cm BT /",
+                " 0 0 cm BT ",
+                if(stroked?,
+                  do: [
+                    "2 Tr ",
+                    format_number(
+                      if(stroke_width > 0,
+                        do: stroke_width * coordinate_scale,
+                        else: paint.size / 32
+                      )
+                    ),
+                    if(stroke_width > 0, do: " w 1 j ", else: " w ")
+                  ],
+                  else: []
+                ),
+                "/",
                 font_resource.name,
                 " ",
                 format_number(paint.size),
@@ -974,7 +1159,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                 " ",
                 format_number(blue),
                 " rg ",
-                "1 0 0 -1 ",
+                Enum.map_join([basis_a, -basis_b, basis_c, -basis_d], " ", &serialized_value/1),
+                " ",
                 format_number(paint.x),
                 " ",
                 format_number(paint.y),
@@ -982,6 +1168,32 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                 text_operator,
                 " ET Q"
               ]
+          end
+
+        text =
+          if stroked? or synthesis.shear != 0 do
+            stroke =
+              if stroked? do
+                parts = [
+                  format_number(stroke_red),
+                  " ",
+                  format_number(stroke_green),
+                  " ",
+                  format_number(stroke_blue),
+                  " RG "
+                ]
+
+                case opacity_resource(stroke_color, :stroke, graphics_state_resources) do
+                  nil -> parts
+                  resource -> [parts, "/", resource.name, " gs "]
+                end
+              else
+                []
+              end
+
+            ["q ", stroke, text, " Q"]
+          else
+            text
           end
 
         text =
@@ -1006,12 +1218,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp painted_font_size(box) do
+    used_size = Font.used_size(Map.get(box, :font_face, %{}), box.font_size)
+
     case WriterValidator.css_source_text?(box) do
       true ->
-        Float.floor(box.font_size / @css_pixel_points * 100) / 100 * @css_pixel_points
+        Float.floor(used_size / @css_pixel_points * 100) / 100 * @css_pixel_points
 
       false ->
-        box.font_size
+        used_size
     end
   end
 
@@ -1022,6 +1236,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           glyph_text_operator(box, glyph_ids, font_resource)
 
         {%{type: :embedded} = font, :error} ->
+          # The PDF resource is shared by physical face. Run controls and
+          # writing orientation belong to the selected box, not its first use.
+          font = Map.get(box, :font_face, font)
           size = box.font_size
           css_advances? = WriterValidator.css_source_text?(box)
 
@@ -1030,10 +1247,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
               do: box.text,
               else: Font.shape_ligatures(box.text, font, Map.get(box, :letter_spacing, 0))
 
+          used_size = Font.used_size(font, size)
+
           shaped_size =
             if css_advances?,
-              do: Float.floor(size / 0.75 * 64) / 64 * 0.75,
-              else: size
+              do: Float.floor(used_size / 0.75 * 64) / 64 * 0.75,
+              else: used_size
 
           painted_size = painted_font_size(box)
 
@@ -1124,7 +1343,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           end
 
         _ ->
-          " (" <> escape_text(box.text) <> ") Tj"
+          operator = " (" <> escape_text(box.text) <> ") Tj"
+
+          case box do
+            %{word_spacing: spacing} when spacing != 0 ->
+              " " <> format_number(spacing * coordinate_scale) <> " Tw" <> operator <> " 0 Tw"
+
+            _ ->
+              operator
+          end
       end
 
     case Map.get(box, :letter_spacing, 0.0) do
@@ -1139,23 +1366,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   defp glyph_text_operator(box, glyph_ids, resource) do
     font = resource.font_face
 
+    used_size = Font.used_size(font, box.font_size)
+
     shaped_size =
       if Map.get(box, :snap_to_css_pixel_grid, false),
-        do: Float.floor(box.font_size / 0.75 * 64) / 64 * 0.75,
-        else: box.font_size
+        do: Float.floor(used_size / 0.75 * 64) / 64 * 0.75,
+        else: used_size
 
     painted_size = painted_font_size(box)
+
+    advances =
+      case Map.fetch(box, :glyph_advances) do
+        {:ok, advances} -> advances
+        :error -> List.duplicate(nil, length(glyph_ids))
+      end
 
     segments =
       box.text
       |> String.to_charlist()
       |> Enum.zip(glyph_ids)
-      |> Enum.map(fn {unicode, glyph} ->
+      |> Enum.zip(advances)
+      |> Enum.map(fn {{unicode, glyph}, advance} ->
         cid = Map.fetch!(resource.encoding.codepoint_to_cid, {unicode, glyph})
         encoded = Base.encode16(<<cid::16>>, case: :upper)
         width = elem(resource.widths, glyph)
 
-        adjustment = width * (1 - shaped_size / painted_size) * 1000 / font.units_per_em
+        word_spacing =
+          if NativeElixirPdfUtilities.Validators.CssTextSpacingValidator.word_separator?(unicode),
+            do: Map.get(box, :word_spacing, 0.0),
+            else: 0.0
+
+        # text_stream excludes zero painted sizes before serializing glyph operators.
+        adjustment =
+          if advance == nil do
+            width * (1 - shaped_size / painted_size) * 1000 / font.units_per_em -
+              word_spacing * 1000 / painted_size
+          else
+            width * 1000 / font.units_per_em - (advance + word_spacing) * 1000 / painted_size
+          end
 
         {encoded, format_number(adjustment)}
       end)
@@ -1298,7 +1546,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       end
 
     box =
-      case Map.get(box, :snap_to_css_pixel_grid, false) do
+      case Map.get(box, :snap_to_css_pixel_grid, false) and Map.get(box, :shape) != :wave do
         true ->
           snapped =
             PageGeometry.snap_box_to_css_pixel_grid(%{box | y: page_height - box.y - box.height})
@@ -1400,7 +1648,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
     border_style = uniform_border_style(box)
 
-    case side_specific_border?(box) or
+    case Map.has_key?(box, :border_radii) or side_specific_border?(box) or
            (border_style in [:dotted, :dashed] and box.border_radius == 0) or
            (Map.get(box, :role) in [:table_border, :table_outline] and
               Map.has_key?(box, :border_widths) and box.border_radius == 0) do
@@ -1464,12 +1712,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                         if (Map.get(box, :role) == :css_menu and
                               is_map(get_in(box, [:initial_select_opacity, :clip]))) or
                              Map.has_key?(box, :css_border_surface),
-                           do: %{fill_box | border_radius: 0.0},
+                           do: Map.delete(%{fill_box | border_radius: 0.0}, :border_radii),
                            else: fill_box
 
                       fill_box =
                         case fill_box do
-                          %{role: :block_fragment_paint, snap_to_css_pixel_grid: true} ->
+                          %{role: :block_fragment_paint, snap_to_css_pixel_grid: true}
+                          when not is_map_key(fill_box, :css_compositing_paint) ->
                             # Block fills share Chromium's print-matrix edge ties
                             # with inline fills; layout bounds stay unchanged.
                             %{
@@ -1482,7 +1731,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                             fill_box
                         end
 
-                      [rect_path(fill_box), "f", "Q"]
+                      if Map.get(fill_box, :css_compositing_paint, false) and
+                           fill_box.border_radius == 0 and
+                           not Map.has_key?(fill_box, :border_radii) and
+                           Map.get(fill_box, :snap_to_css_pixel_grid, false) do
+                        # Intermediate CSS surfaces keep the original print canvas.
+                        # A physical-point rectangle loses its edge phase under
+                        # alpha/blending even when its nominal bounds are equal.
+                        {paint, canvas} =
+                          WriterValidator.prepare_compositing_fill(fill_box, page_height)
+
+                        css_canvas_operators(canvas) ++ [rect_path(paint), "f", "Q"]
+                      else
+                        [rect_path(fill_box), "f", "Q"]
+                      end
                     end
 
                   colors ->
@@ -1499,112 +1761,119 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         stroke_stream =
           case WriterValidator.visible_border?(box) and border_style not in [:none, :hidden] do
             true ->
-              if box.border_radius > 0 and border_style in [:dashed, :dotted] and
-                   Map.get(box, :shape, :rectangle) == :rectangle do
-                curved_border_stream(box, page_height, border_style, graphics_state_resources)
+              if Map.get(box, :shape) == :wave do
+                wavy_rect_stream(box, page_height, graphics_state_resources)
               else
-                stroke_box =
-                  if Map.get(box, :shape) in [{:chevron, :down}, {:diagonal, :up}],
-                    do: box,
-                    else: inset_stroke_box(box)
-
-                stroke_box =
-                  if Map.get(box, :snap_to_css_pixel_grid, false) and border_style == :solid and
-                       (box.border_radius == 0 or
-                          Map.get(box, :role) in [:native_listbox, :native_menu, :css_menu]) and
-                       color_alpha(box.stroke_color) == 1.0 and
-                       (is_nil(Map.get(box, :form_control)) or
-                          not is_nil(Map.get(box, :form_owner))) do
-                    # Chromium's 0.23999999 print matrix places edge ties just
-                    # below exact CSS-pixel coordinates, as for inline backgrounds.
-                    # Control appearances use their own local coordinate system.
-                    %{
-                      stroke_box
-                      | x: stroke_box.x - @raster_boundary_bias,
-                        y: stroke_box.y + @raster_boundary_bias
-                    }
-                  else
-                    stroke_box
-                  end
-
-                scale = @css_pixel_points
-
-                canvas =
-                  if Map.get(box, :role) == :fieldset,
-                    do: DrawingGeometry.css_print_canvas(page_height)
-
-                stroke_box = %{
-                  stroke_box
-                  | x: stroke_box.x / scale,
-                    y: stroke_box.y / scale,
-                    width: stroke_box.width / scale,
-                    height: stroke_box.height / scale,
-                    border_radius: stroke_box.border_radius / scale
-                }
-
-                stroke_box =
-                  if canvas,
-                    do: %{stroke_box | y: page_height / scale - stroke_box.y - stroke_box.height},
-                    else: stroke_box
-
-                stroke_canvas =
-                  if canvas,
-                    do: [
-                      "#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 0 -#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 #{format_number(canvas.height)} cm",
-                      "#{format_number(canvas.css_scale)} 0 0 #{format_number(canvas.css_scale)} 0 0 cm"
-                    ],
-                    else: ["#{format_number(scale)} 0 0 #{format_number(scale)} 0 0 cm"]
-
-                contours = PageGeometry.rounded_border_contours(box, page_height)
-
-                if contours do
-                  # CSS BoxBorderPainter's rounded solid fast path fills the
-                  # independently snapped outer and inner contours (drawDRRect).
-                  paths =
-                    Enum.map(contours, fn contour ->
-                      contour
-                      |> Map.update!(:x, &(&1 / scale))
-                      |> Map.update!(:y, &(&1 / scale))
-                      |> Map.update!(:width, &(&1 / scale))
-                      |> Map.update!(:height, &(&1 / scale))
-                      |> Map.update!(:border_radius, &(&1 / scale))
-                      |> rect_path()
-                    end)
-
-                  ["q", "#{format_number(scale)} 0 0 #{format_number(scale)} 0 0 cm"]
-                  |> put_opacity(box.stroke_color, :fill, graphics_state_resources)
-                  |> put_fill_color(box.stroke_color)
-                  |> Kernel.++(paths ++ ["f*", "Q"])
+                if box.border_radius > 0 and border_style in [:dashed, :dotted] and
+                     Map.get(box, :shape, :rectangle) == :rectangle do
+                  curved_border_stream(box, page_height, border_style, graphics_state_resources)
                 else
-                  (["q"] ++
-                     if(Map.get(box, :gauge_clip_track, false),
-                       do: [rect_path(box), "W n"],
-                       else: []
-                     ) ++
-                     stroke_canvas)
-                  |> put_opacity(box.stroke_color, :stroke, graphics_state_resources)
-                  |> put_stroke_color(
-                    box.stroke_color,
-                    if(Map.get(box, :role) in [:native_menu, :textarea_resizer],
-                      do: 0.0,
-                      else: box.stroke_width / scale
-                    )
-                  )
-                  |> put_stroke_pattern(border_style, box.stroke_width / scale, nil)
-                  |> Kernel.++(
-                    if(
-                      Map.get(box, :role) in [
-                        :native_color_button,
-                        :native_file_button,
-                        :fieldset
-                      ],
+                  stroke_box =
+                    if Map.get(box, :shape) in [{:chevron, :down}, {:diagonal, :up}],
+                      do: box,
+                      else: inset_stroke_box(box)
+
+                  stroke_box =
+                    if Map.get(box, :snap_to_css_pixel_grid, false) and border_style == :solid and
+                         (box.border_radius == 0 or
+                            Map.get(box, :role) in [:native_listbox, :native_menu, :css_menu]) and
+                         color_alpha(box.stroke_color) == 1.0 and
+                         (is_nil(Map.get(box, :form_control)) or
+                            not is_nil(Map.get(box, :form_owner))) do
+                      # Chromium's 0.23999999 print matrix places edge ties just
+                      # below exact CSS-pixel coordinates, as for inline backgrounds.
+                      # Control appearances use their own local coordinate system.
+                      %{
+                        stroke_box
+                        | x: stroke_box.x - @raster_boundary_bias,
+                          y: stroke_box.y + @raster_boundary_bias
+                      }
+                    else
+                      stroke_box
+                    end
+
+                  scale = @css_pixel_points
+
+                  canvas =
+                    if Map.get(box, :role) == :fieldset,
+                      do: DrawingGeometry.css_print_canvas(page_height)
+
+                  stroke_box = %{
+                    stroke_box
+                    | x: stroke_box.x / scale,
+                      y: stroke_box.y / scale,
+                      width: stroke_box.width / scale,
+                      height: stroke_box.height / scale,
+                      border_radius: stroke_box.border_radius / scale
+                  }
+
+                  stroke_box =
+                    if canvas,
+                      do: %{
+                        stroke_box
+                        | y: page_height / scale - stroke_box.y - stroke_box.height
+                      },
+                      else: stroke_box
+
+                  stroke_canvas =
+                    if canvas,
                       do: [
-                        "/#{Map.fetch!(graphics_state_resources, {:stroke_adjust, 1.0}).name} gs"
+                        "#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 0 -#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 #{format_number(canvas.height)} cm",
+                        "#{format_number(canvas.css_scale)} 0 0 #{format_number(canvas.css_scale)} 0 0 cm"
                       ],
-                      else: []
+                      else: ["#{format_number(scale)} 0 0 #{format_number(scale)} 0 0 cm"]
+
+                  contours = PageGeometry.rounded_border_contours(box, page_height)
+
+                  if contours do
+                    # CSS BoxBorderPainter's rounded solid fast path fills the
+                    # independently snapped outer and inner contours (drawDRRect).
+                    paths =
+                      Enum.map(contours, fn contour ->
+                        contour
+                        |> Map.update!(:x, &(&1 / scale))
+                        |> Map.update!(:y, &(&1 / scale))
+                        |> Map.update!(:width, &(&1 / scale))
+                        |> Map.update!(:height, &(&1 / scale))
+                        |> Map.update!(:border_radius, &(&1 / scale))
+                        |> rect_path()
+                      end)
+
+                    ["q", "#{format_number(scale)} 0 0 #{format_number(scale)} 0 0 cm"]
+                    |> put_opacity(box.stroke_color, :fill, graphics_state_resources)
+                    |> put_fill_color(box.stroke_color)
+                    |> Kernel.++(paths ++ ["f*", "Q"])
+                  else
+                    (["q"] ++
+                       if(Map.get(box, :gauge_clip_track, false),
+                         do: [rect_path(box), "W n"],
+                         else: []
+                       ) ++
+                       stroke_canvas)
+                    |> put_opacity(box.stroke_color, :stroke, graphics_state_resources)
+                    |> put_stroke_color(
+                      box.stroke_color,
+                      if(Map.get(box, :role) in [:native_menu, :textarea_resizer],
+                        do: 0.0,
+                        else: box.stroke_width / scale
+                      )
                     )
-                  )
-                  |> Kernel.++([rect_path(stroke_box), "S", "Q"])
+                    |> put_stroke_pattern(border_style, box.stroke_width / scale, nil)
+                    |> Kernel.++(
+                      if(
+                        Map.get(box, :role) in [
+                          :native_color_button,
+                          :native_file_button,
+                          :fieldset
+                        ],
+                        do: [
+                          "/#{Map.fetch!(graphics_state_resources, {:stroke_adjust, 1.0}).name} gs"
+                        ],
+                        else: []
+                      )
+                    )
+                    |> Kernel.++([rect_path(stroke_box), "S", "Q"])
+                  end
                 end
               end
 
@@ -1614,6 +1883,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
         Enum.join(fill_stream ++ border_cutout_stream(stroke_stream, box), " ")
     end
+  end
+
+  defp css_canvas_operators(canvas) do
+    [
+      "#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 0 -#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 #{format_number(canvas.height)} cm",
+      "#{format_number(canvas.css_scale)} 0 0 #{format_number(canvas.css_scale)} 0 0 cm"
+    ]
+  end
+
+  defp wavy_rect_stream(box, page_height, states) do
+    paint = WriterValidator.prepare_wave(box, page_height)
+    canvas = DrawingGeometry.css_print_canvas(page_height)
+    commands = NativeElixirPdfUtilities.HtmlToPdf.TextDecorationWave.commands(paint)
+
+    path =
+      Enum.map_join(commands, " ", fn {kind, coordinates} ->
+        Enum.map_join(coordinates, " ", &format_number/1) <>
+          if(kind == :move, do: " m", else: " c")
+      end)
+
+    (["q"] ++
+       css_canvas_operators(canvas) ++
+       [
+         "#{format_number(paint.x)} #{format_number(paint.y)} #{format_number(paint.width)} #{format_number(paint.height)} re W n"
+       ])
+    |> put_opacity(box.stroke_color, :stroke, states)
+    |> put_stroke_color(box.stroke_color, paint.thickness)
+    |> Kernel.++([path, "S Q"])
   end
 
   # Rounded dashes are drawn around the snapped center contour, with a wide
@@ -1674,7 +1971,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           1
 
     uniform? = uniform? and uniform_border_style(box) not in [:inset, :outset, :groove, :ridge]
-    sides = if uniform?, do: [:top], else: [:top, :right, :bottom, :left]
+
+    sides =
+      if uniform?,
+        do: List.wrap(Enum.find([:top, :right, :bottom, :left], &(geometry.widths[&1] > 0))),
+        else: [:top, :right, :bottom, :left]
 
     strokes =
       Enum.flat_map(sides, fn side ->
@@ -1889,53 +2190,82 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
   defp clip_rectangle_stream(clip) do
     path =
-      if Map.has_key?(clip, :border_radii) do
-        commands =
-          DrawingGeometry.elliptical_rect_commands(
-            clip.x,
-            clip.y,
-            clip.width,
-            clip.height,
-            clip.border_radii,
-            4
-          )
+      if Map.has_key?(clip, :path_commands) do
+        if Map.has_key?(clip, :css_print_height) do
+          height = clip.css_print_height
+          canvas = DrawingGeometry.css_print_canvas(height)
+          scale = canvas.point_scale * canvas.css_scale
 
-        [
-          Enum.map_join(commands, " ", fn {operation, coordinates} ->
-            case operation do
-              4 ->
-                "h"
+          commands =
+            Enum.map(clip.path_commands, fn {operation, coordinates} ->
+              {operation,
+               coordinates
+               |> Enum.chunk_every(2)
+               |> Enum.flat_map(fn [x, y] -> [x / 0.75, (height - y) / 0.75] end)}
+            end)
 
-              _ ->
-                Enum.map_join(coordinates, " ", &format_number(&1, 8)) <>
-                  " " <> Enum.at(["m", "l", "", "c"], operation)
-            end
-          end),
-          " W n "
-        ]
-      else
-        if Map.get(clip, :border_radius, 0.0) > 0 do
           [
-            rounded_rect_path(
+            "#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 0 -#{:erlang.float_to_binary(canvas.point_scale, decimals: 8)} 0 #{format_number(height)} cm ",
+            "#{format_number(canvas.css_scale)} 0 0 #{format_number(canvas.css_scale)} 0 0 cm ",
+            path_commands(commands),
+            if(clip.fill_rule == :evenodd, do: " W* n ", else: " W n "),
+            "#{serialized_value(1 / scale)} 0 0 #{serialized_value(-1 / scale)} 0 #{serialized_value(height / scale)} cm "
+          ]
+        else
+          [
+            path_commands(clip.path_commands),
+            if(clip.fill_rule == :evenodd, do: " W* n ", else: " W n ")
+          ]
+        end
+      else
+        if Map.has_key?(clip, :border_radii) do
+          commands =
+            DrawingGeometry.elliptical_rect_commands(
               clip.x,
               clip.y,
               clip.width,
               clip.height,
-              clip.border_radius
-            ),
+              clip.border_radii,
+              4
+            )
+
+          [
+            Enum.map_join(commands, " ", fn {operation, coordinates} ->
+              case operation do
+                4 ->
+                  "h"
+
+                _ ->
+                  Enum.map_join(coordinates, " ", &format_number(&1, 8)) <>
+                    " " <> Enum.at(["m", "l", "", "c"], operation)
+              end
+            end),
             " W n "
           ]
         else
-          [
-            format_number(clip.x),
-            " ",
-            format_number(clip.y),
-            " ",
-            format_number(clip.width),
-            " ",
-            format_number(clip.height),
-            " re W n "
-          ]
+          if Map.get(clip, :border_radius, 0.0) > 0 do
+            [
+              rounded_rect_path(
+                clip.x,
+                clip.y,
+                clip.width,
+                clip.height,
+                clip.border_radius
+              ),
+              " W n "
+            ]
+          else
+            [
+              format_number(clip.x),
+              " ",
+              format_number(clip.y),
+              " ",
+              format_number(clip.width),
+              " ",
+              format_number(clip.height),
+              " re W n "
+            ]
+          end
         end
       end
 
@@ -1950,6 +2280,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp image_cell_stream(box, page_height, image_resources) do
+    box =
+      case Map.fetch(box, :text_baseline_offset) do
+        {:ok, offset} ->
+          baseline =
+            DrawingGeometry.text_baseline(
+              box.y - offset,
+              page_height,
+              Map.get(box, :baseline_snap_depth, 0)
+            )
+
+          %{box | y: baseline + offset}
+
+        :error ->
+          box
+      end
+
     # CSS image edges are snapped in the source's top-down canvas, including
     # pages whose height is a fractional CSS pixel.
     box =
@@ -1996,11 +2342,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           ]
       end
 
+    orientation = Map.get(box.image, :image_orientation, 1)
+
+    orientation =
+      if orientation == 1,
+        do: [],
+        else: [
+          NativeElixirPdfUtilities.HtmlToPdf.CssImageValue.orientation_matrix(orientation)
+          |> Enum.map_join(" ", &format_number/1),
+          " cm "
+        ]
+
     [
       "q ",
       clip,
       matrix,
-      " cm /",
+      " cm ",
+      orientation,
+      "/",
       image_resource.name,
       " Do Q"
     ]
@@ -2043,90 +2402,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp put_stroke_pattern(parts, border_style, stroke_width, side_length) do
-    case {border_style, stroke_width > 0} do
-      {:dotted, true} ->
-        spacing =
-          case side_length do
-            length when is_number(length) and length > stroke_width ->
-              intervals = max(round((length - stroke_width) / (stroke_width * 2)), 1)
-              (length - stroke_width) / intervals
-
-            _ ->
-              stroke_width * 2
-          end
-
-        parts ++ ["[0 #{format_number(spacing)}] 0 d", "1 J"]
-
-      {:dashed, true} ->
-        dash_length = stroke_width * 2
-
-        gap =
-          case side_length do
-            length when is_number(length) and length > dash_length ->
-              count = max(round((length + stroke_width) / (dash_length + stroke_width)), 1)
-
-              case count > 1 do
-                true -> max((length - count * dash_length) / (count - 1), 0.0)
-                false -> stroke_width
-              end
-
-            _ ->
-              stroke_width
-          end
-
-        parts ++ ["[#{format_number(dash_length)} #{format_number(gap)}] 0 d", "0 J"]
-
-      _ ->
+    case NativeElixirPdfUtilities.HtmlToPdf.CssBorderArtwork.open_pattern(
+           border_style,
+           stroke_width,
+           side_length
+         ) do
+      nil ->
         parts
+
+      %{dash: dash, gap: gap, cap: cap} ->
+        parts ++
+          [
+            "[#{format_number(dash)} #{format_number(gap)}] 0 d",
+            if(cap == :round, do: "1 J", else: "0 J")
+          ]
     end
   end
 
   defp rect_path(box) do
     case Map.get(box, :shape, :rectangle) do
-      {:diagonal, :up} ->
-        "#{format_number(box.x)} #{format_number(box.y)} m " <>
-          "#{format_number(box.x + box.width)} #{format_number(box.y + box.height)} l"
+      shape when shape not in [:rectangle, :wave] ->
+        DrawingGeometry.marker_commands(box) |> path_commands()
 
-      {:chevron, :down} ->
-        "#{format_number(box.x)} #{format_number(box.y + box.height)} m " <>
-          "#{format_number(box.x + box.width / 2)} #{format_number(box.y)} l " <>
-          "#{format_number(box.x + box.width)} #{format_number(box.y + box.height)} l"
+      shape when shape in [:rectangle, :wave] ->
+        case Map.get(box, :border_radii) do
+          nil ->
+            radius = min(box.border_radius, min(box.width, box.height) / 2)
 
-      {:triangle, direction} ->
-        left = box.x
-        right = box.x + box.width
-        bottom = box.y
-        top = box.y + box.height
+            if radius > 0,
+              do: rounded_rect_path(box.x, box.y, box.width, box.height, radius),
+              else:
+                "#{format_number(box.x)} #{format_number(box.y)} #{format_number(box.width)} #{format_number(box.height)} re"
 
-        [{x, y} | points] =
-          case direction do
-            :up -> [{left, bottom}, {right, bottom}, {(left + right) / 2, top}]
-            :down -> [{left, top}, {right, top}, {(left + right) / 2, bottom}]
-            :left -> [{right, bottom}, {right, top}, {left, (bottom + top) / 2}]
-            :right -> [{left, bottom}, {left, top}, {right, (bottom + top) / 2}]
-          end
-
-        Enum.join(
-          [
-            "#{format_number(x)} #{format_number(y)} m"
-            | Enum.map(points, fn {x, y} -> "#{format_number(x)} #{format_number(y)} l" end)
-          ] ++ ["h"],
-          " "
-        )
-
-      :rectangle ->
-        radius = min(box.border_radius, min(box.width, box.height) / 2)
-
-        if radius > 0,
-          do: rounded_rect_path(box.x, box.y, box.width, box.height, radius),
-          else:
-            "#{format_number(box.x)} #{format_number(box.y)} #{format_number(box.width)} #{format_number(box.height)} re"
+          radii ->
+            DrawingGeometry.elliptical_rect_commands(
+              box.x,
+              box.y,
+              box.width,
+              box.height,
+              radii,
+              4
+            )
+            |> path_commands()
+        end
     end
   end
 
   defp rounded_rect_path(x, y, width, height, radius) do
     DrawingGeometry.rounded_rect_commands(x, y, width, height, radius)
-    |> Enum.map_join(" ", fn {operation, coordinates} ->
+    |> path_commands()
+  end
+
+  defp path_commands(commands) do
+    Enum.map_join(commands, " ", fn {operation, coordinates} ->
       case operation do
         4 ->
           "h"
@@ -2189,7 +2517,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           |> put_fill_color(box.fill_color)
           |> Kernel.++([
             rect_path(
-              if Map.has_key?(box, :css_border_surface), do: %{box | border_radius: 0}, else: box
+              if Map.has_key?(box, :css_border_surface),
+                do: Map.delete(%{box | border_radius: 0}, :border_radii),
+                else: box
             ),
             "f",
             "Q"
@@ -2197,12 +2527,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       end
 
     stroke_parts =
-      if (Map.get(box, :role) in [:temporal_host, :css_control_host] and box.border_radius > 0 and
-            (length(Enum.uniq(Map.values(box.border_widths))) > 1 or
-               Enum.any?(
-                 Map.values(box.border_styles),
-                 &(&1 not in [:solid, :inset, :outset, :none, :hidden])
-               ))) or
+      if Map.has_key?(box, :border_radii) or
+           (Map.get(box, :role) in [:temporal_host, :css_control_host] and box.border_radius > 0 and
+              (length(Enum.uniq(Map.values(box.border_widths))) > 1 or
+                 Enum.any?(
+                   Map.values(box.border_styles),
+                   &(&1 not in [:solid, :inset, :outset, :none, :hidden])
+                 ))) or
            (box.border_radius > 0 and
               Enum.all?(
                 Enum.map([:top, :right, :bottom, :left], &border_side_style(box, &1)),
@@ -2641,10 +2972,30 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         %{alpha: alpha} -> [{:group, alpha}]
       end
 
+    group_keys =
+      case box do
+        %{css_compositing_scopes: [_ | _] = scopes} ->
+          Enum.map(scopes, &{:compositing, {&1.opacity, &1.mix_blend_mode}}) ++ group_keys
+
+        _ ->
+          group_keys
+      end
+
     group_keys ++
       case box.type do
         :text ->
-          opacity_resource_keys(box.color, :fill)
+          opacity_resource_keys(box.color, :fill) ++
+            case box do
+              %{text_stroke_color: color} -> opacity_resource_keys(color, :stroke)
+              _ -> []
+            end ++
+            case Map.get(box, :font_face) do
+              %{type: :embedded, synthesis: %{weight: true}} ->
+                opacity_resource_keys(box.color, :stroke)
+
+              _ ->
+                []
+            end
 
         :rect ->
           border_colors =
@@ -2692,16 +3043,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     |> Enum.sort_by(& &1.object_id)
     |> Enum.map(fn resource ->
       body =
-        if resource.kind == :stroke_adjust do
-          # Chromium's AA native button stroke serializes Skia stroke
-          # adjustment. Keep this graphics state local to the button paint.
-          "<< /Type /ExtGState /SA true >>"
+        if resource.kind == :compositing do
+          {alpha, mode} = resource.alpha
+
+          "<< /Type /ExtGState /ca #{format_number(alpha)} /CA #{format_number(alpha)} /BM /#{mode} >>"
         else
-          if resource.kind == :group do
-            "<< /Type /ExtGState /ca #{format_number(resource.alpha)} /CA #{format_number(resource.alpha)} >>"
+          if resource.kind == :stroke_adjust do
+            # Chromium's AA native button stroke serializes Skia stroke
+            # adjustment. Keep this graphics state local to the button paint.
+            "<< /Type /ExtGState /SA true >>"
           else
-            alpha_key = if resource.kind == :fill, do: "/ca", else: "/CA"
-            "<< /Type /ExtGState #{alpha_key} #{format_number(resource.alpha)} >>"
+            if resource.kind == :group do
+              "<< /Type /ExtGState /ca #{format_number(resource.alpha)} /CA #{format_number(resource.alpha)} >>"
+            else
+              alpha_key = if resource.kind == :fill, do: "/ca", else: "/CA"
+              "<< /Type /ExtGState #{alpha_key} #{format_number(resource.alpha)} >>"
+            end
           end
         end
 
@@ -2777,45 +3134,57 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp subset_font_resources(resources, subset?) do
-    case subset? do
-      false ->
-        {:ok, resources}
+    NativeElixirPdfUtilities.Validators.FontValidator.with_budget(fn ->
+      Enum.reduce_while(resources, {:ok, %{}}, fn {key, resource}, {:ok, prepared} ->
+        case Map.get(resource, :font_face) do
+          %{type: :embedded} = font ->
+            glyph_ids = resource.encoding.cid_to_gid |> Map.values() |> Enum.uniq() |> Enum.sort()
 
-      true ->
-        NativeElixirPdfUtilities.Validators.FontValidator.with_budget(fn ->
-          Enum.reduce_while(resources, {:ok, %{}}, fn {key, resource}, {:ok, prepared} ->
-            case Map.get(resource, :font_face) do
-              %{type: :embedded} = font ->
-                glyph_ids =
-                  resource.encoding.cid_to_gid |> Map.values() |> Enum.uniq() |> Enum.sort()
+            {result, resource} =
+              case font.data do
+                <<"OTTO", _::binary>> ->
+                  {NativeElixirPdfUtilities.HtmlToPdf.Font.Cff.subset(font, glyph_ids, subset?),
+                   Map.put(resource, :outline_format, :cff)}
 
-                case TrueTypeSubset.subset(font, glyph_ids) do
-                  {:ok, data} when data == font.data ->
-                    {:cont, {:ok, Map.put(prepared, key, resource)}}
+                _ ->
+                  result =
+                    if subset?, do: TrueTypeSubset.subset(font, glyph_ids), else: {:ok, font.data}
 
-                  {:ok, data} ->
-                    digest = :crypto.hash(:sha256, :erlang.term_to_binary({font.id, glyph_ids}))
+                  result =
+                    case result do
+                      {:ok, data} -> {:ok, data, data != font.data}
+                      error -> error
+                    end
 
-                    prefix =
-                      for <<byte <- binary_part(digest, 0, 6)>>,
-                        into: "",
-                        do: <<?A + rem(byte, 26)>>
+                  {result, resource}
+              end
 
-                    resource = %{resource | pdf_name: prefix <> "+" <> resource.pdf_name}
-
-                    {:cont,
-                     {:ok, Map.put(prepared, key, Map.put(resource, :font_file_data, data))}}
-
-                  {:error, _reason} = error ->
-                    {:halt, error}
-                end
-
-              _ ->
+            case result do
+              {:ok, data, _subsetted?} when data == font.data ->
                 {:cont, {:ok, Map.put(prepared, key, resource)}}
+
+              {:ok, data, subsetted?} ->
+                digest = :crypto.hash(:sha256, :erlang.term_to_binary({font.id, glyph_ids}))
+
+                prefix =
+                  for <<byte <- binary_part(digest, 0, 6)>>, into: "", do: <<?A + rem(byte, 26)>>
+
+                resource =
+                  if subsetted?,
+                    do: %{resource | pdf_name: prefix <> "+" <> resource.pdf_name},
+                    else: resource
+
+                {:cont, {:ok, Map.put(prepared, key, Map.put(resource, :font_file_data, data))}}
+
+              {:error, _reason} = error ->
+                {:halt, error}
             end
-          end)
-        end)
-    end
+
+          _ ->
+            {:cont, {:ok, Map.put(prepared, key, resource)}}
+        end
+      end)
+    end)
   end
 
   defp font_objects(font_resources, compress?) do
@@ -2934,27 +3303,50 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp embedded_font_objects(resource, font, compress?) do
+    cff? = Map.get(resource, :outline_format) == :cff
+    file_data = Map.get(resource, :font_file_data, font.data)
+
     [
       {resource.object_id, embedded_type0_font_object(resource)},
       {resource.descendant_object_id, embedded_cid_font_object(resource, font)},
       {resource.descriptor_object_id, embedded_descriptor_object(resource, font)},
       {resource.font_file_object_id,
-       stream_object(
-         Map.get(resource, :font_file_data, font.data),
-         compress?,
-         &FontCache.compressed/1
+       if(cff?,
+         do:
+           stream_object(
+             file_data,
+             compress?,
+             " /Subtype /CIDFontType0C",
+             1_024,
+             &FontCache.compressed/1
+           ),
+         else: stream_object(file_data, compress?, &FontCache.compressed/1)
        )},
-      {resource.cid_to_gid_object_id, cid_to_gid_object(resource, compress?)},
+      {resource.cid_to_gid_object_id,
+       if(cff?,
+         do: cff_encoding_object(resource, compress?),
+         else: cid_to_gid_object(resource, compress?)
+       )},
       {resource.to_unicode_object_id, to_unicode_object(resource, compress?)}
     ]
   end
 
   defp embedded_type0_font_object(resource) do
-    "<< /Type /Font /Subtype /Type0 /BaseFont /#{resource.pdf_name} /Encoding /Identity-H /DescendantFonts [#{resource.descendant_object_id} 0 R] /ToUnicode #{resource.to_unicode_object_id} 0 R >>"
+    encoding =
+      if Map.get(resource, :outline_format) == :cff,
+        do: "#{resource.cid_to_gid_object_id} 0 R",
+        else: "/Identity-H"
+
+    "<< /Type /Font /Subtype /Type0 /BaseFont /#{resource.pdf_name} /Encoding #{encoding} /DescendantFonts [#{resource.descendant_object_id} 0 R] /ToUnicode #{resource.to_unicode_object_id} 0 R >>"
   end
 
   defp embedded_cid_font_object(resource, font) do
-    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /#{resource.pdf_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor #{resource.descriptor_object_id} 0 R /W #{cid_widths(resource, font)} /CIDToGIDMap #{resource.cid_to_gid_object_id} 0 R >>"
+    {subtype, mapping} =
+      if Map.get(resource, :outline_format) == :cff,
+        do: {"CIDFontType0", ""},
+        else: {"CIDFontType2", " /CIDToGIDMap #{resource.cid_to_gid_object_id} 0 R"}
+
+    "<< /Type /Font /Subtype /#{subtype} /BaseFont /#{resource.pdf_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor #{resource.descriptor_object_id} 0 R /W #{cid_widths(resource, font)}#{mapping} >>"
   end
 
   defp embedded_descriptor_object(resource, font) do
@@ -2962,7 +3354,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     ascent = scale_metric(font.ascent, font.units_per_em)
     descent = scale_metric(font.descent, font.units_per_em)
 
-    "<< /Type /FontDescriptor /FontName /#{resource.pdf_name} /Flags 4 /FontBBox [#{x_min} #{y_min} #{x_max} #{y_max}] /ItalicAngle 0 /Ascent #{ascent} /Descent #{descent} /CapHeight #{ascent} /StemV 80 /FontFile2 #{resource.font_file_object_id} 0 R >>"
+    file_key = if Map.get(resource, :outline_format) == :cff, do: "FontFile3", else: "FontFile2"
+
+    "<< /Type /FontDescriptor /FontName /#{resource.pdf_name} /Flags 4 /FontBBox [#{x_min} #{y_min} #{x_max} #{y_max}] /ItalicAngle 0 /Ascent #{ascent} /Descent #{descent} /CapHeight #{ascent} /StemV 80 /#{file_key} #{resource.font_file_object_id} 0 R >>"
   end
 
   defp to_unicode_object(resource, compress?) do
@@ -3025,7 +3419,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     compressed =
       if compress? and byte_size(data) >= minimum_size, do: compressor.(data), else: <<>>
 
-    ratio = Limits.get(:max_pdf_decompression_ratio)
+    ratio = Limits.get(:max_decompression_ratio)
 
     compressed =
       if minimum_size == 0 and compress? and ratio > 0 and
@@ -3083,11 +3477,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     stream_object(data, compress?)
   end
 
+  defp cff_encoding_object(resource, compress?) do
+    sections =
+      resource.encoding.cid_to_gid
+      |> Enum.sort()
+      |> Enum.chunk_every(@cmap_section_size)
+      |> Enum.map_join("\n", fn mappings ->
+        "#{length(mappings)} begincidchar\n" <>
+          Enum.map_join(mappings, "\n", fn {code, glyph} -> "<#{hex16(code)}> #{glyph}" end) <>
+          "\nendcidchar"
+      end)
+
+    stream =
+      "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n/CMapName /Native-CFF-Encoding def\n/CMapType 1 def\n/WMode 0 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n" <>
+        sections <> "\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+
+    stream_object(stream, compress?)
+  end
+
   defp cid_widths(resource, font) do
     WriterValidator.reserve_container_entries(2 * map_size(resource.encoding.cid_to_gid))
 
     widths =
       resource.encoding.cid_to_gid
+      |> then(fn mappings ->
+        if Map.get(resource, :outline_format) == :cff,
+          do: mappings |> Map.values() |> Enum.uniq() |> Map.new(&{&1, &1}),
+          else: mappings
+      end)
       |> Enum.sort_by(fn {cid, _glyph_id} -> cid end)
       |> Enum.map(fn {cid, glyph_id} ->
         width =
@@ -3111,6 +3528,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp image_resources(pages, first_object_id, pdf_forms) do
+    # Image and transparency resources share these candidates. Plain text boxes
+    # do not need three separate resource collection passes.
+    pages =
+      Enum.map(pages, fn page ->
+        %{
+          page
+          | boxes:
+              Enum.filter(page.boxes, fn box ->
+                box.type == :image or Map.has_key?(box, :select_opacity_resource_key) or
+                  Map.has_key?(box, :css_compositing_scopes)
+              end)
+        }
+      end)
+
     pages
     |> Enum.flat_map(& &1.boxes)
     |> Enum.filter(&(&1.type == :image))
@@ -3156,7 +3587,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       |> Enum.flat_map(fn page ->
         page.boxes
         |> Enum.with_index()
-        |> Enum.filter(fn {box, _index} -> Map.has_key?(box, :select_opacity_resource_key) end)
+        |> Enum.flat_map(fn {box, index} ->
+          case Map.get(box, :css_inner_opacity_key, Map.get(box, :select_opacity_resource_key)) do
+            nil -> []
+            key -> [{Map.put(box, :select_opacity_resource_key, key), index}]
+          end
+        end)
         |> Enum.group_by(fn {box, _index} -> box.select_opacity_resource_key end)
         |> Enum.sort_by(fn {_key, boxes} -> elem(hd(boxes), 1) end)
         |> Enum.map(fn {key, boxes} -> {key, Enum.map(boxes, &elem(&1, 0)), page} end)
@@ -3170,7 +3606,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           boxes:
             Enum.map(
               boxes,
-              &Map.delete(&1, :select_opacity_resource_key)
+              &Map.drop(&1, [
+                :select_opacity_resource_key,
+                :css_compositing_scopes,
+                :css_inner_opacity_key
+              ])
             ),
           page_height: Map.get(page, :paint_frame, %{height: elem(page.size, 1)}).height,
           size:
@@ -3190,7 +3630,78 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
         {Map.put(resources, key, resource), id + 1, index + 1}
       end)
-      |> elem(0)
+      |> then(fn {resources, id, index} ->
+        pages
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {page, page_index} ->
+          page.boxes
+          |> Enum.flat_map(fn box ->
+            case box do
+              %{css_compositing_scopes: scopes} when scopes != [] ->
+                for scope <- scopes,
+                    do:
+                      (
+                        NativeElixirPdfUtilities.Validators.HtmlValidator.reserve_render_resource(
+                          :max_work,
+                          1,
+                          :writer
+                        )
+
+                        {{:css_compositing, page_index, scope.id}, scope, box, page}
+                      )
+
+              _ ->
+                []
+            end
+          end)
+        end)
+        |> Enum.group_by(&elem(&1, 0))
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.reduce({resources, id, index}, fn {key, entries}, {resources, id, index} ->
+          {_, scope, _, page} = hd(entries)
+
+          boxes =
+            Enum.map(entries, fn {_, _, box, _} ->
+              scopes = box.css_compositing_scopes |> Enum.drop_while(&(&1.id != scope.id)) |> tl()
+              inner = Map.get(box, :css_inner_opacity_key)
+
+              box =
+                box
+                |> Map.put(:css_compositing_scopes, scopes)
+                |> Map.put(:css_compositing_paint, true)
+
+              case scopes do
+                [] ->
+                  if inner == nil,
+                    do: Map.delete(box, :select_opacity_resource_key),
+                    else: Map.put(box, :select_opacity_resource_key, inner)
+
+                [next | _] ->
+                  Map.put(
+                    box,
+                    :select_opacity_resource_key,
+                    {:css_compositing, elem(key, 1), next.id}
+                  )
+              end
+            end)
+
+          resource = %{
+            name: "Composite#{index}",
+            object_id: id,
+            object_count: 1,
+            image: %{format: :select_opacity},
+            boxes: boxes,
+            page_height: elem(page.size, 1),
+            size: %{width: elem(page.size, 0), height: elem(page.size, 1)},
+            clip: nil,
+            alpha: scope.opacity,
+            state_key: {:compositing, {scope.opacity, scope.mix_blend_mode}}
+          }
+
+          {Map.put(resources, key, resource), id + 1, index + 1}
+        end)
+        |> elem(0)
+      end)
     end)
   end
 
@@ -3218,13 +3729,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       resources =
         Map.reject(images, fn {_key, entry} -> entry.image.format == :select_opacity end)
 
+      {group_fonts, resources, group_states} =
+        if Map.has_key?(resource, :state_key),
+          do: page_resources(%{boxes: resource.boxes}, fonts, images, states),
+          else: {fonts, resources, states}
+
       content =
         content_stream(
           resource.boxes,
           resource.page_height,
-          fonts,
+          group_fonts,
           resources,
-          states
+          group_states
         )
 
       bounds =
@@ -3236,7 +3752,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       bbox = bounds |> Tuple.to_list() |> Enum.map_join(" ", &format_number/1)
 
       dictionary =
-        "<< /Type /XObject /Subtype /Form /BBox [#{bbox}] /Group << /S /Transparency /I true /CS /DeviceRGB >> /Resources << /Font << #{font_resource_dictionary(fonts)} >>#{xobject_resource_dictionary(resources)}#{graphics_state_resource_dictionary(states)} >> /Length #{byte_size(content)} >>"
+        "<< /Type /XObject /Subtype /Form /BBox [#{bbox}] /Group << /S /Transparency /I true /CS /DeviceRGB >> /Resources << /Font << #{font_resource_dictionary(group_fonts)} >>#{xobject_resource_dictionary(resources)}#{graphics_state_resource_dictionary(group_states)} >> /Length #{byte_size(content)} >>"
 
       {resource.object_id, dictionary <> "\nstream\n" <> content <> "\nendstream"}
     end)
@@ -3366,9 +3882,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       end
 
     decode = if Map.get(image, :inverted_cmyk, false), do: " /Decode [1 0 1 0 1 0 1 0]", else: ""
+    interpolation = if Map.get(image, :interpolate, false), do: " /Interpolate true", else: ""
 
     entries =
-      " /Type /XObject /Subtype /Image /Width #{image.width_px} /Height #{image.height_px} /ColorSpace #{color_space} /BitsPerComponent #{image.bits_per_component}#{filter}#{smask}#{decode}#{color_transform}"
+      " /Type /XObject /Subtype /Image /Width #{image.width_px} /Height #{image.height_px} /ColorSpace #{color_space} /BitsPerComponent #{image.bits_per_component}#{filter}#{smask}#{decode}#{color_transform}#{interpolation}"
 
     stream_object(image_color_data(image), image.format == :png, entries, 0)
   end
@@ -3464,8 +3981,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp image_mask_object(image) do
+    interpolation = if Map.get(image, :interpolate, false), do: " /Interpolate true", else: ""
+
     entries =
-      " /Type /XObject /Subtype /Image /Width #{image.width_px} /Height #{image.height_px} /ColorSpace /DeviceGray /BitsPerComponent #{image.bits_per_component}"
+      " /Type /XObject /Subtype /Image /Width #{image.width_px} /Height #{image.height_px} /ColorSpace /DeviceGray /BitsPerComponent #{image.bits_per_component}#{interpolation}"
 
     stream_object(Map.fetch!(image, :alpha_data), true, entries, 0)
   end
@@ -3524,6 +4043,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       :crypto.hash(:sha256, image.data) |> Base.encode16(case: :lower)
     else
       :crypto.hash(:sha256, [
+        if(Map.get(image, :interpolate, false), do: "interpolate", else: []),
         :erlang.term_to_binary(
           {image.format, image.width_px, image.height_px, image.color_space,
            image.bits_per_component, Map.get(image, :color_transform),
@@ -3574,7 +4094,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       Enum.reduce(objects, {[], [], byte_size(header)}, fn {id, content},
                                                            {pieces, offsets, position} ->
         HtmlValidator.check_render_resource(
-          :max_rendered_pdf_bytes,
+          :max_output_bytes,
           position + IO.iodata_length(content),
           :writer
         )
@@ -3607,8 +4127,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     ]
 
     bytes = IO.iodata_length(output)
-    HtmlValidator.check_render_resource(:max_rendered_pdf_bytes, bytes, :writer)
-    HtmlValidator.check_render_resource(:max_pdf_input_bytes, bytes, :writer)
+    HtmlValidator.check_render_resource(:max_output_bytes, bytes, :writer)
+    HtmlValidator.check_render_resource(:max_input_bytes, bytes, :writer)
     IO.iodata_to_binary(output)
   end
 

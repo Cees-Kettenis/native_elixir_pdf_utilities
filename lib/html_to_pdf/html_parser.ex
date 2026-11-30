@@ -1,4 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
+  alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
+
   @moduledoc """
   Strict HTML parser for the native HTML-to-PDF renderer.
 
@@ -222,7 +224,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
     HtmlValidator.with_render_budget(fn ->
       TemplatePatchValidator.with_parser_invocation(html, fn html ->
         HtmlValidator.reserve_render_resource(
-          :max_aggregate_html_source_bytes,
+          :max_input_bytes,
           NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.source_charge(html),
           :html
         )
@@ -240,7 +242,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
   defp source_stream(html) do
     # Normalize the input stream before tokenization, not decoded references.
     # Keep the caller's bytes for diagnostics and resource accounting.
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 3 * byte_size(html), :html)
+    HtmlValidator.reserve_render_resource(:max_work, 3 * byte_size(html), :html)
     input = HtmlValidator.preprocess_html(html)
     crlf = :binary.matches(html, "\r\n")
 
@@ -325,12 +327,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
 
     case HtmlValidator.html_text_mode(context) != :data do
       true ->
-        HtmlValidator.reserve_render_resource(:max_html_nodes, 1, :html)
+        HtmlValidator.reserve_render_resource(:max_entries, 1, :html)
 
-        text =
-          if HtmlValidator.html_text_mode(context) != :rcdata,
-            do: html,
-            else: HtmlEntities.decode(html, :text)
+        text = character_data(html, context)
 
         tree =
           if text == "" do
@@ -396,7 +395,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         source: plan.source
       }
 
-      HtmlValidator.reserve_render_resource(:max_html_nodes, 1, :html)
+      HtmlValidator.reserve_render_resource(:max_entries, 1, :html)
       {original, host} = attach_node(tree, plan.original.parent, element, source_context)
 
       {original, fragment} =
@@ -439,7 +438,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
               tuple_size(source_context.crlf)
             )
 
-          HtmlValidator.reserve_render_resource(:max_html_tree_work, work, :html)
+          HtmlValidator.reserve_render_resource(:max_work, work, :html)
           finish = normalized_finish + crlf_offset
 
           with {:ok, provenance} <-
@@ -547,7 +546,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         :eof
 
       {:source, html} ->
-        HtmlValidator.reserve_render_resource(:max_html_nodes, 1, :html)
+        HtmlValidator.reserve_render_resource(:max_entries, 1, :html)
         read_token(html, context)
     end
   end
@@ -804,24 +803,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
             {:error, {:html_source, token, byte_size(stream_source(remaining))}}
 
           :text ->
-            text =
-              if HtmlValidator.html_text_mode(context) != :rcdata,
-                do: token,
-                else: HtmlEntities.decode(token, :text)
+            text = character_data(token, context)
 
-            {tree, id} =
-              attach_node(
-                tree,
-                parent,
-                %{
-                  type: :text,
-                  text: text,
-                  source: token_source(source_context, token, remaining)
-                },
-                source_context
-              )
-
-            {tree, _node} = HtmlTree.close(tree, id)
+            tree = attach_text(tree, parent, source_context, token, remaining, text)
 
             parse_children(
               remaining,
@@ -866,21 +850,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         parse_children(remaining, context, closing_tag, ancestors, source_context, tree, parent)
 
       is_tuple(context) and String.starts_with?(token, "<![CDATA[") ->
-        text = binary_part(token, 9, byte_size(token) - 12)
-
-        {tree, id} =
-          attach_node(
-            tree,
-            parent,
-            %{
-              type: :text,
-              text: text,
-              source: token_source(source_context, token, remaining)
-            },
-            source_context
-          )
-
-        {tree, _node} = HtmlTree.close(tree, id)
+        text = character_data(token, context)
+        tree = attach_text(tree, parent, source_context, token, remaining, text)
         parse_children(remaining, context, closing_tag, ancestors, source_context, tree, parent)
 
       Regex.match?(~r/^<!doctype(?=[ \t\n\f\r>])/i, token) ->
@@ -985,7 +956,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
                       tuple_size(source_context.crlf)
                     )
 
-                  HtmlValidator.reserve_render_resource(:max_html_tree_work, work, :html)
+                  HtmlValidator.reserve_render_resource(:max_work, work, :html)
 
                   {tree, parent,
                    %{
@@ -1011,7 +982,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
                  planning
                ) do
             {:replace, projected, finish} ->
-              HtmlValidator.reserve_render_resource(:max_html_tree_work, finish, :html)
+              HtmlValidator.reserve_render_resource(:max_work, finish, :html)
 
               normalized_finish =
                 byte_size(
@@ -1092,7 +1063,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
                      ) do
                 normalized =
                   HtmlValidator.normalize_html_element_children(
-                    tag,
+                    ForeignContentValidator.child_context(prepared),
                     element_children,
                     stream_source(remaining)
                   )
@@ -1151,8 +1122,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         end
 
       true ->
-        case HtmlValidator.html_text_action(context, token) do
+        text = character_data(token, context)
+
+        case HtmlValidator.html_text_action(context, text) do
           :ignore ->
+            tree =
+              if context in ~w(ul ol menu dir) do
+                prior =
+                  case tree.pending_list_space do
+                    {^parent, spaces} -> spaces
+                    _ -> []
+                  end
+
+                %{tree | pending_list_space: {parent, [text | prior]}}
+              else
+                tree
+              end
+
             parse_children(
               remaining,
               context,
@@ -1168,19 +1154,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
              {:html_source, String.trim_leading(token), byte_size(stream_source(remaining))}}
 
           :text ->
-            {tree, id} =
-              attach_node(
-                tree,
-                parent,
-                %{
-                  type: :text,
-                  text: HtmlEntities.decode(token, :text),
-                  source: token_source(source_context, token, remaining)
-                },
-                source_context
-              )
-
-            {tree, _node} = HtmlTree.close(tree, id)
+            tree = attach_text(tree, parent, source_context, token, remaining, text)
 
             parse_children(
               remaining,
@@ -1192,6 +1166,47 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
               parent
             )
         end
+    end
+  end
+
+  @doc false
+  @spec character_data(binary(), term()) :: binary()
+  def character_data(token, context) do
+    mode = HtmlValidator.html_text_mode(context)
+
+    # Decode first so ignoring a null cannot join two pieces of an entity name.
+    text =
+      cond do
+        is_tuple(context) and String.starts_with?(token, "<![CDATA[") ->
+          binary_part(token, 9, byte_size(token) - 12)
+
+        mode in [:data, :rcdata] ->
+          HtmlEntities.decode(token, :text)
+
+        true ->
+          token
+      end
+
+    if :binary.match(text, <<0>>) == :nomatch do
+      text
+    else
+      replacement =
+        if mode == :data and ForeignContentValidator.namespace(context, "") == :html,
+          do: "",
+          else: "�"
+
+      :binary.replace(text, <<0>>, replacement, [:global])
+    end
+  end
+
+  defp attach_text(tree, parent, source_context, token, remaining, text) do
+    if text == "" do
+      tree
+    else
+      node = %{type: :text, text: text, source: token_source(source_context, token, remaining)}
+      {tree, id} = attach_node(tree, parent, node, source_context)
+      {tree, _node} = HtmlTree.close(tree, id)
+      tree
     end
   end
 
@@ -1299,6 +1314,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         _ -> nil
       end
 
+    # Structural list whitespace is absent from public child lists. Retain its
+    # source spelling so an inline list item can share a line with its sibling.
+    node =
+      case tree.pending_list_space do
+        {^parent, spaces} ->
+          Map.put(node, :list_whitespace_before, IO.iodata_to_binary(Enum.reverse(spaces)))
+
+        _ ->
+          node
+      end
+
+    tree = %{tree | pending_list_space: nil}
+
     id =
       NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.original_node_id(
         node,
@@ -1358,7 +1386,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
           {first - line_start - first_extra + line_extra + 1, work}
       end
 
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, work, :html)
+    HtmlValidator.reserve_render_resource(:max_work, work, :html)
 
     {binary_part(context.original, first, last - first), line, column}
   end
@@ -1376,7 +1404,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParser do
         # to it. All other ASCII bytes can be skipped in one binary scan.
         skipped = max(index - 1, 0)
         relevant = binary_part(html, skipped, byte_size(html) - skipped)
-        {grapheme, remaining} = String.next_grapheme(relevant)
+        {grapheme, remaining} = UnicodeGrapheme.next(relevant)
         size = byte_size(grapheme)
         offset = offset + skipped + size
 

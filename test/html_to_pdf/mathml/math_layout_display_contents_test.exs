@@ -1,13 +1,7 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutDisplayContentsTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits, Text}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style}
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "every Core namespace element computes contents to none before schema layout" do
     for tag <-
@@ -73,14 +67,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutDisplayContentsTest do
     assert {:ok, "Visible"} = Text.extract(pdf, layout: false)
     refute pdf =~ "missing-math-contents"
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutDisplayContentsGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
 
   test "hidden Math content still consumes the ordinary document structure budget" do
-    Limits.install(%{Limits.effective() | max_html_nodes: 2})
+    Limits.install(%{Limits.effective() | max_entries: 2})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              HtmlToPdf.render("<math style='display:contents'><mn>1</mn><mn>2</mn></math>")
 
     assert is_atom(diagnostic.stage) and is_atom(diagnostic.operation)
-    assert diagnostic.message =~ "max_html_nodes"
+    assert diagnostic.message =~ "max_entries"
   end
 end

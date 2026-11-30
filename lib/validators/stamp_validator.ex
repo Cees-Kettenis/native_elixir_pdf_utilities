@@ -6,6 +6,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
+  alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.TransformValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
@@ -37,6 +38,37 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   ]
   @page_number_option_keys @text_option_keys ++ [:format, :numbering]
   @overlay_option_keys [:pages, :overlay_pages, :fit, :opacity]
+
+  @doc "Admits both source binaries against the same input allowance before either PDF is parsed."
+  @spec admit_overlay_inputs(term(), term()) :: :ok | {:error, {atom(), Diagnostics.diagnostic()}}
+  def admit_overlay_inputs(target, overlay) do
+    if is_binary(target) and is_binary(overlay) do
+      NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
+        :max_input_bytes,
+        byte_size(target) + byte_size(overlay),
+        :limits,
+        module: __MODULE__,
+        operation: :overlay_pdf
+      )
+    else
+      error(:input, :invalid_pdf_input, "PDF input must be a binary")
+    end
+  end
+
+  @doc false
+  @spec admit_text_inputs(term(), term()) :: :ok | {:error, {atom(), map()}}
+  def admit_text_inputs(pdf, text) do
+    with :ok <- PdfValidator.validate_input(pdf),
+         :ok <- validate_text_size(text) do
+      NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
+        :max_input_bytes,
+        byte_size(pdf) + byte_size(text),
+        :limits,
+        module: __MODULE__,
+        operation: :stamp
+      )
+    end
+  end
 
   @doc false
   @spec prepare_text(PdfValidator.context(), term(), term(), :text | :watermark) ::
@@ -105,6 +137,13 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              Map.get(options, :overlay_pages, {:repeat, 1}),
              length(overlay_context.pages),
              length(target_pages)
+           ),
+         :ok <-
+           PdfValidator.validate_artwork_import(
+             overlay_context,
+             overlay_page_numbers,
+             :overlay,
+             :preserve
            ) do
       prepare_overlay_pages(
         target_context,
@@ -147,21 +186,29 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   end
 
   defp validate_text(text) do
+    with :ok <- validate_text_size(text) do
+      if String.valid?(text) and String.trim(text) != "",
+        do: {:ok, text},
+        else: error(:stamp, :invalid_stamp, "stamp text must be a non-empty UTF-8 string")
+    end
+  end
+
+  defp validate_text_size(text) do
     cond do
-      not is_binary(text) or not String.valid?(text) or String.trim(text) == "" ->
+      not is_binary(text) ->
         error(:stamp, :invalid_stamp, "stamp text must be a non-empty UTF-8 string")
 
-      byte_size(text) > Limits.get(:max_stamp_text_bytes) ->
+      byte_size(text) > Limits.get(:max_input_bytes) ->
         error(:limits, :resource_limit_exceeded, "stamp text exceeds the byte limit")
 
       true ->
-        {:ok, text}
+        :ok
     end
   end
 
   defp validate_appearance_expansion(count, bytes) do
-    if count <= Limits.get(:max_appearance_widgets) and
-         bytes <= Limits.get(:max_appearance_text_bytes),
+    if count <= Limits.get(:max_entries) and
+         bytes <= Limits.get(:max_output_bytes),
        do: :ok,
        else:
          error(
@@ -284,7 +331,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
         error(
           :options,
           :invalid_options,
-          "#{label} must be a representable number within max_pdf_numeric_magnitude"
+          "#{label} must be a representable number within max_numeric_magnitude"
         )
     end
   end
@@ -315,7 +362,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
         with {:ok, registry} <-
                Font.load_registry(fonts: fonts, system_font_discovery: discovery),
              [font_face | _rest] <- Font.requested_faces(family, weight, style, registry),
-             true <- Enum.all?(texts, &Font.supports_text?(font_face, &1)) do
+             true <- Enum.all?(texts, &Font.covers_shaping_input?(font_face, &1)) do
           {:ok, font_face}
         else
           false ->
@@ -429,50 +476,52 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           page_error(page_number, "has invalid stamping geometry: #{diagnostic.message}", reason)
       end
     else
-      false -> page_error(page_number, "has an invalid effective page box")
-      _error -> page_error(page_number, "has malformed stamping geometry or resources")
+      false ->
+        page_error(page_number, "has an invalid effective page box")
+
+      {:error, {:resource_limit_exceeded, diagnostic}} ->
+        {:error,
+         {:resource_limit_exceeded,
+          Diagnostics.with_context(diagnostic, source: "page #{page_number}")}}
+
+      _error ->
+        page_error(page_number, "has malformed stamping geometry or resources")
     end
   rescue
     ArithmeticError -> page_error(page_number, "has unrepresentable stamping geometry")
   end
 
   defp resolved_rotation(document, value) do
-    case PdfValidator.resolve(document, value || 0) do
-      {:ok, rotation} when is_integer(rotation) and rem(rotation, 90) == 0 ->
+    with {:ok, rotation} <- PdfValidator.resolve(document, value || 0) do
+      if is_integer(rotation) and rem(rotation, 90) == 0 do
         {:ok, Integer.mod(rotation, 360)}
-
-      _ ->
+      else
         :error
+      end
     end
   end
 
   defp resolved_user_unit(document, dictionary) do
-    case PdfValidator.optional_entry(document, dictionary, "UserUnit", 1) do
-      {:ok, value} ->
-        with {:ok, value} <- PdfValidator.float_number(value), true <- value > 0 do
-          {:ok, value}
-        else
-          _ -> :error
-        end
-
-      _ ->
-        :error
+    with {:ok, raw_unit} <- PdfValidator.optional_entry(document, dictionary, "UserUnit", 1),
+         {:ok, unit} <- PdfValidator.float_number(raw_unit) do
+      if unit > 0, do: {:ok, unit}, else: :error
     end
   end
 
   defp resolved_resources(document, value) do
-    case PdfValidator.resolve(document, value) do
-      {:ok, nil} ->
-        {:ok, %{}}
+    with {:ok, resolved} <- PdfValidator.resolve(document, value) do
+      case resolved do
+        nil ->
+          {:ok, %{}}
 
-      {:ok, resources} when is_map(resources) ->
-        with {:ok, resources} <- materialize_resource_category(document, resources, "XObject"),
-             {:ok, resources} <- materialize_resource_category(document, resources, "ExtGState") do
-          {:ok, resources}
-        end
+        resources when is_map(resources) ->
+          with {:ok, resources} <- materialize_resource_category(document, resources, "XObject") do
+            materialize_resource_category(document, resources, "ExtGState")
+          end
 
-      _ ->
-        :error
+        _ ->
+          :error
+      end
     end
   end
 
@@ -482,9 +531,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
         {:ok, resources}
 
       value ->
-        case PdfValidator.dictionary(document, value) do
-          {:ok, dictionary} -> {:ok, Map.put(resources, category, dictionary)}
-          {:error, _error} -> :error
+        with {:ok, dictionary} <- PdfValidator.dictionary(document, value) do
+          {:ok, Map.put(resources, category, dictionary)}
         end
     end
   end
@@ -602,7 +650,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
         pages_tokens * byte_size(Integer.to_string(pages)) * count
 
     with :ok <- validate_appearance_expansion(count, total_bytes) do
-      if total_bytes > Limits.get(:max_stamp_text_bytes) do
+      if total_bytes > Limits.get(:max_input_bytes) do
         error(:limits, :resource_limit_exceeded, "stamp text exceeds the byte limit")
       else
         texts =
@@ -661,7 +709,10 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
        ) do
     with {:ok, source_pages} <- source_pages(overlay_context, overlay_page_numbers),
          :ok <- validate_fit(target_pages, source_pages, overlay_page_numbers, fit),
-         {:ok, copied_objects} <- copied_resource_objects(overlay_context, source_pages),
+         {:ok, layers} <- OptionalContentValidator.prepare(overlay_context),
+         {:ok, target_layers} <-
+           if(layers, do: OptionalContentValidator.prepare(target_context), else: {:ok, nil}),
+         {:ok, copied_objects} <- copied_resource_objects(overlay_context, source_pages, layers),
          :ok <-
            validate_object_capacity(
              target_context,
@@ -696,6 +747,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
            %{
              target_context: target_context,
              overlay_context: overlay_context,
+             source_layers: layers,
+             target_layers: target_layers,
              placements: Enum.reverse(placements),
              copied_objects: copied_objects,
              opacity: opacity
@@ -734,7 +787,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   end
 
   defp decode_page_contents(document, references, decoded_bytes) do
-    limit = Limits.get(:max_stamp_decoded_content_bytes)
+    limit = Limits.get(:max_decoded_bytes)
 
     references
     |> Enum.reduce_while({:ok, [], decoded_bytes}, fn reference, {:ok, parts, decoded_bytes} ->
@@ -785,7 +838,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     end
   end
 
-  defp copied_resource_objects(context, source_pages) do
+  defp copied_resource_objects(context, source_pages, layers) do
     PdfValidator.with_reader_budget(fn ->
       page_refs = Map.new(context.pages, &{&1.ref, true})
 
@@ -802,20 +855,21 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           end
         end)
 
-      case result do
-        {:ok, references} ->
-          objects =
-            references
-            |> Map.keys()
-            |> Enum.map(fn reference ->
-              {reference, Map.fetch!(context.document.objects, reference)}
-            end)
-            |> Enum.sort_by(fn {{object, generation}, _value} -> {object, generation} end)
+      with {:ok, seen} <- result,
+           {:ok, references} <-
+             if(layers,
+               do: collect_references(layers, context.document.objects, page_refs, seen),
+               else: {:ok, seen}
+             ) do
+        objects =
+          references
+          |> Map.keys()
+          |> Enum.map(fn reference ->
+            {reference, Map.fetch!(context.document.objects, reference)}
+          end)
+          |> Enum.sort_by(fn {{object, generation}, _value} -> {object, generation} end)
 
-          {:ok, objects}
-
-        {:error, _error} = reference_error ->
-          reference_error
+        {:ok, objects}
       end
     end)
   end
@@ -831,7 +885,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
            error(:overlay, :unsupported_pdf_feature, "overlay resources refer back to a PDF page")}
 
         true ->
-          PdfValidator.charge_reader_budget(:max_pdf_reference_resolution_work, 1)
+          PdfValidator.charge_reader_budget(:max_work, 1)
 
           case Map.fetch(objects, reference) do
             {:ok, object} ->
@@ -918,8 +972,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           {reason, diagnostic.message}
 
         nil ->
-          {:invalid_pdf_input,
-           "values must remain representable within max_pdf_numeric_magnitude"}
+          {:invalid_pdf_input, "values must remain representable within max_numeric_magnitude"}
       end
 
     context = "source page #{source.page_number} to target page #{target.page_number}"

@@ -100,10 +100,10 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
     requested_width = max(ceil(width * requested), 1)
     requested_height = max(ceil(height * requested), 1)
 
-    if requested_width <= Limits.get(:max_svg_raster_dimension) and
-         requested_height <= Limits.get(:max_svg_raster_dimension) and
-         requested_width * requested_height <= Limits.get(:max_svg_raster_pixels) and
-         requested_width * requested_height * 4 <= Limits.get(:max_decoded_image_bytes) and
+    if requested_width <= Limits.get(:max_raster_dimension) and
+         requested_height <= Limits.get(:max_raster_dimension) and
+         requested_width * requested_height <= Limits.get(:max_raster_pixels) and
+         requested_width * requested_height * 4 <= Limits.get(:max_decoded_bytes) and
          png_raster_budget(requested_width, requested_height) == :ok do
       [width: requested_width, height: requested_height]
     else
@@ -113,10 +113,10 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
   end
 
   defp bounded_sampling_scale(width, height, scale) do
-    maximum_axis_scale = div(Limits.get(:max_svg_raster_dimension), max(width, height))
+    maximum_axis_scale = div(Limits.get(:max_raster_dimension), max(width, height))
 
     maximum_pixels =
-      min(Limits.get(:max_svg_raster_pixels), div(Limits.get(:max_decoded_image_bytes), 4))
+      min(Limits.get(:max_raster_pixels), div(Limits.get(:max_decoded_bytes), 4))
 
     maximum_pixel_scale = trunc(:math.sqrt(div(maximum_pixels, width * height)))
     scale = max(1, min(scale, min(maximum_axis_scale, maximum_pixel_scale)))
@@ -146,7 +146,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
            :ok <- validate_svg_raster_budget(width, height),
            :ok <-
              HtmlValidator.reserve_render_resource(
-               :max_aggregate_svg_raster_pixels,
+               :max_raster_pixels,
                width * height,
                :style
              ) do
@@ -178,13 +178,13 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
   def conversion_result(result) do
     case result do
       {:ok, png} when is_binary(png) ->
-        if byte_size(png) <= Limits.get(:max_svg_output_bytes) do
+        if byte_size(png) <= Limits.get(:max_output_bytes) do
           {:ok, png}
         else
           Diagnostics.error(
             :limits,
             :resource_limit_exceeded,
-            "SVG conversion output exceeds max_svg_output_bytes",
+            "SVG conversion output exceeds max_output_bytes",
             source: "SVG"
           )
         end
@@ -289,7 +289,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
   end
 
   defp validate_source(svg) do
-    max_svg_bytes = Limits.get(:max_svg_bytes)
+    max_input_bytes = Limits.get(:max_input_bytes)
 
     cond do
       not is_binary(svg) ->
@@ -297,27 +297,28 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           source: "SVG"
         )
 
-      byte_size(svg) > max_svg_bytes ->
+      byte_size(svg) > max_input_bytes ->
         Diagnostics.error(
           :limits,
           :resource_limit_exceeded,
-          "SVG source exceeds the #{max_svg_bytes}-byte limit",
-          source: "SVG"
-        )
-
-      not String.valid?(svg) ->
-        Diagnostics.error(:style, :invalid_document, "SVG source must be valid UTF-8",
+          "SVG source exceeds max_input_bytes (#{max_input_bytes}-byte limit)",
           source: "SVG"
         )
 
       true ->
-        :ok
+        HtmlValidator.reserve_render_resource(:max_input_bytes, byte_size(svg), :style)
+
+        if String.valid?(svg) do
+          :ok
+        else
+          Diagnostics.error(:style, :invalid_document, "SVG source must be valid UTF-8",
+            source: "SVG"
+          )
+        end
     end
   end
 
   defp validate_structure(svg, context) do
-    HtmlValidator.reserve_render_resource(:max_aggregate_svg_source_bytes, byte_size(svg), :style)
-
     # Reject both DTD events because a bare DOCTYPE emits only endDTD in xmerl.
     state = %{
       depth: 0,
@@ -328,6 +329,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
       root: nil,
       source_root: nil,
       styles: [],
+      stylesheet_layers: false,
       converter_features: MapSet.new(),
       stack: [],
       context: context,
@@ -597,6 +599,8 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
                  "marker-start",
                  "marker-mid",
                  "marker-end",
+                 "marker-segment",
+                 "marker-pattern",
                  "cursor"
                ] do
             validate_css_references(to_string(value), line)
@@ -689,20 +693,30 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
         if id != nil and Map.has_key?(state.ids, id), do: reject("SVG IDs must be unique", line)
         graph = Map.put(state.graph, index, [])
         graph = if parent == nil, do: graph, else: Map.update!(graph, parent.index, &[index | &1])
-        HtmlValidator.reserve_render_resource(:max_aggregate_svg_nodes, 1, :style)
-        HtmlValidator.reserve_render_resource(:max_aggregate_svg_path_bytes, paths, :style)
+        HtmlValidator.reserve_render_resource(:max_entries, 1, :style)
+        HtmlValidator.reserve_render_resource(:max_input_bytes, paths, :style)
 
         HtmlValidator.reserve_render_resource(
-          :max_aggregate_svg_filter_primitives,
+          :max_entries,
           if(String.starts_with?(name, "fe"), do: 1, else: 0),
           :style
         )
 
         HtmlValidator.reserve_render_resource(
-          :max_aggregate_svg_references,
+          :max_entries,
           length(hrefs) + length(paint_hrefs),
           :style
         )
+
+        opacity_layer =
+          if namespace == :svg and Map.get(attrs, "clip-path", "none") == "none" and
+               Map.has_key?(attrs, "opacity") and
+               NativeElixirPdfUtilities.Validators.SvgStyleValidator.parse(
+                 "opacity",
+                 attrs["opacity"]
+               ) != {:ok, 1.0},
+             do: 1,
+             else: 0
 
         state = %{
           state
@@ -765,16 +779,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
               ),
             surface_costs:
               Map.put(state.surface_costs, index, %{
-                opacity:
-                  if(
-                    namespace == :svg and Map.get(attrs, "clip-path", "none") == "none" and
-                      case HtmlValidator.parse_css_number(Map.get(attrs, "opacity", "1")) do
-                        {v, ""} -> v > 0 and v < 1
-                        _ -> false
-                      end,
-                    do: 1,
-                    else: 0
-                  ),
+                opacity: opacity_layer,
                 clip:
                   if(namespace == :svg and Map.get(attrs, "clip-path", "none") != "none",
                     do: 1,
@@ -788,17 +793,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
                     else: 0
                   )
               }),
-            opacity_layers:
-              state.opacity_layers +
-                if(
-                  namespace == :svg and Map.get(attrs, "clip-path", "none") == "none" and
-                    case HtmlValidator.parse_css_number(Map.get(attrs, "opacity", "1")) do
-                      {value, ""} -> value > 0 and value < 1
-                      _ -> false
-                    end,
-                  do: 1,
-                  else: 0
-                ),
+            opacity_layers: state.opacity_layers + opacity_layer,
             clip_references:
               state.clip_references +
                 if(namespace == :svg and Map.get(attrs, "clip-path", "none") != "none",
@@ -830,11 +825,11 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
         }
 
         for {key, count} <- [
-              {:max_svg_nodes, state.nodes},
-              {:max_svg_depth, state.depth},
-              {:max_svg_path_bytes, state.paths},
-              {:max_svg_filter_primitives, state.filters},
-              {:max_svg_references, state.references}
+              {:max_entries, state.nodes},
+              {:max_depth, state.depth},
+              {:max_input_bytes, state.paths},
+              {:max_entries, state.filters},
+              {:max_entries, state.references}
             ] do
           if count > Limits.get(key) do
             throw(
@@ -864,13 +859,14 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
              },
              else: state
 
-        styles =
+        {styles, stylesheet_layers} =
           if to_string(local) == "style" do
             [chunks | rest] = state.styles
-            validate_css_references(chunks |> Enum.reverse() |> IO.iodata_to_binary(), line)
-            rest
+            css = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+            validate_css_references(css, line)
+            {rest, state.stylesheet_layers or css_layer?(css)}
           else
-            state.styles
+            {state.styles, state.stylesheet_layers}
           end
 
         {xml_tree, _node} = HtmlTree.close(state.xml_tree, hd(state.stack).xml_id)
@@ -879,6 +875,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           state
           | depth: state.depth - 1,
             styles: styles,
+            stylesheet_layers: stylesheet_layers,
             stack: tl(state.stack),
             xml_tree: xml_tree
         }
@@ -961,10 +958,34 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
         end
       end)
 
+    layer_nodes =
+      if summary.images > 0 do
+        for node <- summary.source_nodes,
+            node.namespace == :svg and
+              (node.tag in ~w(marker mask filter feImage symbol) or
+                 (node.tag == "svg" and node.parent != nil) or
+                 Map.fetch!(summary.surface_costs, node.index).opacity > 0 or
+                 Enum.any?(
+                   ~w(clip-path mask filter),
+                   &(Map.get(node.attributes, &1, "none") != "none")
+                 ) or
+                 Map.get(node.attributes, "mix-blend-mode", "normal") != "normal" or
+                 Map.get(node.attributes, "isolation") == "isolate" or
+                 String.contains?(Map.get(node.attributes, "preserveAspectRatio", ""), "slice") or
+                 css_layer?(Map.get(node.attributes, "style", ""))),
+            into: MapSet.new(),
+            do: node.index
+      else
+        MapSet.new()
+      end
+
     # Every authored node and every reused subtree charges the same outer scope.
     work =
       visit_expansion(
-        [{1, MapSet.new(), 1}],
+        [
+          {1, MapSet.new(), 1,
+           if(summary.images > 0 and summary.stylesheet_layers, do: :layer, else: :canvas)}
+        ],
         graph,
         summary.path_costs,
         summary.text_costs,
@@ -973,7 +994,14 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           nodes: 0,
           positions: 0,
           paths: 0,
-          counts: %{}
+          counts: %{},
+          layer_nodes: layer_nodes,
+          pattern_nodes:
+            MapSet.new(for n <- summary.source_nodes, n.tag == "pattern", do: n.index),
+          image_nodes:
+            MapSet.new(for n <- summary.source_nodes, n.tag in ~w(image feImage), do: n.index),
+          isolated_images: %{},
+          patterned_images: %{}
         }
       )
 
@@ -987,7 +1015,10 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
      Map.merge(summary, %{
        expanded_work: work.nodes,
        expanded_position_work: work.positions,
+       expanded_path_bytes: work.paths,
        expansion_counts: work.counts,
+       isolated_images: work.isolated_images,
+       patterned_images: work.patterned_images,
        opacity_layers: costs.opacity,
        clip_references: costs.clip,
        nested_viewports: costs.viewport
@@ -996,12 +1027,22 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
     {:svg_validation, error} -> error
   end
 
+  # Escapes and comments can obscure CSS property names. Keep uncertain
+  # declarations within the native isolated-layer bound.
+  defp css_layer?(css) do
+    css != "" and
+      Regex.match?(
+        ~r/(?:^|[;{\s])(?:opacity|clip-path|mask|filter|mix-blend-mode|isolation|overflow|all)\s*:|\\|\/\*/iu,
+        css
+      )
+  end
+
   defp visit_expansion(pending, graph, path_costs, text_costs, position_costs, work) do
     case pending do
       [] ->
         work
 
-      [{index, ancestors, depth} | rest] ->
+      [{index, ancestors, depth, target} | rest] ->
         paths = Map.fetch!(path_costs, index)
         node_work = 1 + Map.fetch!(text_costs, index)
         positions = Map.fetch!(position_costs, index)
@@ -1010,48 +1051,68 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           MapSet.member?(ancestors, index) ->
             reject("SVG reference cycle is not supported", 1)
 
-          depth > Limits.get(:max_svg_depth) ->
-            reject("SVG reference expansion exceeds max_svg_depth", 1)
+          depth > Limits.get(:max_depth) ->
+            reject("SVG reference expansion exceeds max_depth", 1)
 
           work.nodes + node_work + work.positions + positions >
-              Limits.get(:max_svg_expansion_work) ->
+              Limits.get(:max_work) ->
             throw(
               {:svg_validation,
                Diagnostics.error(
                  :limits,
                  :resource_limit_exceeded,
-                 "SVG exceeds max_svg_expansion_work",
+                 "SVG exceeds max_work",
                  source: "SVG"
                )}
             )
 
-          work.paths + paths > Limits.get(:max_svg_expanded_path_bytes) ->
+          work.paths + paths > Limits.get(:max_decoded_bytes) ->
             throw(
               {:svg_validation,
                Diagnostics.error(
                  :limits,
                  :resource_limit_exceeded,
-                 "SVG exceeds max_svg_expanded_path_bytes",
+                 "SVG exceeds max_decoded_bytes",
                  source: "SVG"
                )}
             )
 
           true ->
             HtmlValidator.reserve_render_resource(
-              :max_svg_expansion_work,
+              :max_work,
               node_work + if(Map.has_key?(work.counts, index), do: positions, else: 0),
               :style
             )
 
-            HtmlValidator.reserve_render_resource(:max_svg_expanded_path_bytes, paths, :style)
+            HtmlValidator.reserve_render_resource(:max_decoded_bytes, paths, :style)
             ancestors = MapSet.put(ancestors, index)
-            children = Enum.map(Map.fetch!(graph, index), &{&1, ancestors, depth + 1})
+
+            target =
+              cond do
+                target == :pattern or MapSet.member?(work.pattern_nodes, index) -> :pattern
+                target == :layer or MapSet.member?(work.layer_nodes, index) -> :layer
+                true -> :canvas
+              end
+
+            image? = MapSet.member?(work.image_nodes, index)
+            children = Enum.map(Map.fetch!(graph, index), &{&1, ancestors, depth + 1, target})
 
             visit_expansion(children ++ rest, graph, path_costs, text_costs, position_costs, %{
-              nodes: work.nodes + node_work,
-              positions: work.positions + positions,
-              paths: work.paths + paths,
-              counts: Map.update(work.counts, index, 1, &(&1 + 1))
+              work
+              | nodes: work.nodes + node_work,
+                positions: work.positions + positions,
+                paths: work.paths + paths,
+                counts: Map.update(work.counts, index, 1, &(&1 + 1)),
+                isolated_images:
+                  if(image? and target != :canvas,
+                    do: Map.update(work.isolated_images, index, 1, &(&1 + 1)),
+                    else: work.isolated_images
+                  ),
+                patterned_images:
+                  if(image? and target == :pattern,
+                    do: Map.update(work.patterned_images, index, 1, &(&1 + 1)),
+                    else: work.patterned_images
+                  )
             })
         end
     end
@@ -1240,22 +1301,28 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
   end
 
   defp validate_svg_raster_budget(width, height) do
-    max_dimension = Limits.get(:max_svg_raster_dimension)
-    max_pixels = Limits.get(:max_svg_raster_pixels)
+    max_dimension = Limits.get(:max_raster_dimension)
+    max_pixels = Limits.get(:max_raster_pixels)
 
     cond do
       width > max_dimension or height > max_dimension ->
         Diagnostics.error(
           :limits,
           :resource_limit_exceeded,
-          "SVG raster dimensions #{width}x#{height} exceed the #{max_dimension}-pixel per-axis limit"
+          "SVG raster dimensions #{width}x#{height} exceed max_raster_dimension (#{max_dimension}-pixel per-axis limit)",
+          source: "SVG",
+          module: __MODULE__,
+          operation: :rasterize
         )
 
       width * height > max_pixels ->
         Diagnostics.error(
           :limits,
           :resource_limit_exceeded,
-          "SVG raster dimensions #{width}x#{height} exceed the #{max_pixels}-pixel limit"
+          "SVG raster dimensions #{width}x#{height} exceed max_raster_pixels (#{max_pixels}-pixel limit)",
+          source: "SVG",
+          module: __MODULE__,
+          operation: :rasterize
         )
 
       width > 0x7FFFFFFF or height > 0x7FFFFFFF ->

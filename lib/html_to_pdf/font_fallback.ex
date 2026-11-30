@@ -1,4 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
+  alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
+
   @moduledoc """
   Resolves styled text graphemes to fonts before layout and PDF writing.
 
@@ -10,6 +12,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.HtmlToPdf.Font
+  alias NativeElixirPdfUtilities.Validators.FontRenderingValidator
   alias NativeElixirPdfUtilities.Validators.FontValidator
   alias NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
@@ -20,6 +23,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
           :invalid_document
           | :invalid_encoding
           | :invalid_options
+          | :unsupported_font
           | :unsupported_glyph
           | :resource_limit_exceeded
   @replacement_character "\uFFFD"
@@ -36,8 +40,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
     FontValidator.with_budget(fn ->
       with :ok <- HtmlValidator.validate_font_fallback_input(styled_tree, unsupported_glyphs),
            prepared <- prepare_candidates(styled_tree),
-           :ok <-
-             HtmlValidator.validate_font_coverage(
+           {:ok, prepared} <-
+             HtmlValidator.prepare_font_coverage(
                prepared,
                unsupported_glyphs,
                @replacement_character
@@ -45,7 +49,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
         {:ok,
          %{
            prepared
-           | children: resolve_prepared_nodes(prepared.children, unsupported_glyphs)
+           | children: resolve_prepared_nodes(prepared.children)
          }}
       else
         {:error, {reason, diagnostic}} ->
@@ -54,6 +58,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
             Diagnostics.with_context(diagnostic, operation: :resolve_fonts, module: __MODULE__)}}
       end
     end)
+  catch
+    {:font_selection_error, error} -> error
   end
 
   defp prepare_candidates(%{type: :document, children: children} = document) do
@@ -61,7 +67,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
     %{document | children: children}
   end
 
-  defp prepare_candidate_node(node, {cached_registry, cached_candidates} = cache) do
+  defp prepare_candidate_node(node, {cached_context, cached_candidates} = cache) do
     case node do
       %{type: :text, style: style} ->
         registry = Map.fetch!(style, :_font_registry)
@@ -70,10 +76,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
         weight = Map.fetch!(style, :font_weight)
         font_style = Map.fetch!(style, :font_style)
 
-        # Keep the registry out of map keys: hashing its font payloads per node
-        # would cost more than the candidate lookup being cached.
-        cached_candidates = if registry == cached_registry, do: cached_candidates, else: %{}
-        key = {families, weight, font_style}
+        # Compare shared font data and scoped definitions outside the hashed key.
+        context = {registry, Map.get(style, :_font_definitions)}
+        cached_candidates = if context == cached_context, do: cached_candidates, else: %{}
+
+        key =
+          {families, FontRenderingValidator.rendering_request(style),
+           Map.get(style, :_text_language, "und"), Map.get(style, :writing_mode, :horizontal_tb),
+           Map.get(style, :text_orientation, :mixed),
+           Map.get(style, :text_combine_upright, :none)}
 
         {candidates, cached_candidates} =
           case Map.fetch(cached_candidates, key) do
@@ -84,8 +95,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
               requested = Font.requested_faces(families, weight, font_style, registry)
 
               candidates =
-                [selected | requested ++ Font.fallback_faces(registry, weight, font_style)]
-                |> Enum.uniq_by(&Font.pdf_name/1)
+                [selected | requested ++ Font.css_fallback_faces(registry, weight, font_style)]
+                |> then(fn fonts ->
+                  case FontRenderingValidator.prepare_candidates(
+                         fonts,
+                         style
+                       ) do
+                    {:ok, fonts} -> fonts
+                    error -> throw({:font_selection_error, error})
+                  end
+                end)
+                |> Enum.uniq_by(&{Font.pdf_name(&1), Map.get(&1, :unicode_range)})
 
               {candidates, Map.put(cached_candidates, key, {selected, candidates})}
           end
@@ -95,12 +115,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
         # A fully covered run needs no font-boundary segmentation. Source
         # provenance still follows individual graphemes through normalization.
         graphemes =
-          if text != "" and not Map.has_key?(style, :_source_glyph_characters) and
-               Font.supports_text?(selected, text) do
+          if text != "" and
+               not Map.has_key?(selected, :synthetic_variants) and
+               not NativeElixirPdfUtilities.Validators.EmojiPresentationValidator.matching_required?(
+                 text,
+                 selected
+               ) and
+               Font.covers_shaping_input?(selected, text) and
+               (not NativeElixirPdfUtilities.Validators.TextShapingValidator.required?(
+                  selected,
+                  text
+                ) or
+                  FontRenderingValidator.supports_text?(
+                    selected,
+                    text
+                  )) do
             [%{text: text, layout_whitespace?: false}]
           else
             text
-            |> String.graphemes()
+            |> UnicodeGrapheme.graphemes()
             |> Enum.map(fn grapheme ->
               %{
                 text: grapheme,
@@ -132,12 +165,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
               graphemes
           end
 
+        graphemes =
+          if Map.has_key?(node, :publishing_text_id) do
+            {graphemes, _} =
+              Enum.map_reduce(graphemes, Map.get(node, :publishing_offset, 0), fn grapheme,
+                                                                                  offset ->
+                {Map.put(grapheme, :publishing_offset, offset),
+                 offset + length(String.codepoints(grapheme.text))}
+              end)
+
+            graphemes
+          else
+            graphemes
+          end
+
         prepared =
           node
           |> Map.put(:_font_candidates, candidates)
           |> Map.put(:_font_graphemes, graphemes)
 
-        {prepared, {registry, cached_candidates}}
+        {prepared, {context, cached_candidates}}
 
       %{type: :element, children: children} = element ->
         {children, cache} = Enum.map_reduce(children, cache, &prepare_candidate_node/2)
@@ -155,40 +202,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
     end
   end
 
-  defp resolve_prepared_nodes(nodes, unsupported_glyphs) do
-    Enum.flat_map(nodes, &resolve_prepared_node(&1, unsupported_glyphs))
+  defp resolve_prepared_nodes(nodes) do
+    Enum.flat_map(nodes, &resolve_prepared_node/1)
   end
 
-  defp resolve_prepared_node(node, unsupported_glyphs) do
+  defp resolve_prepared_node(node) do
     case node do
       %{
         type: :text,
         style: style,
-        _font_candidates: candidates,
         _font_graphemes: graphemes
       } ->
-        node = Map.drop(node, [:_font_candidates, :_font_graphemes])
+        node = Map.delete(node, :_font_graphemes)
 
         resolved =
           Enum.reduce(graphemes, [], fn grapheme, runs ->
-            {font_face, text} =
-              case grapheme.layout_whitespace? do
-                true ->
-                  {List.first(candidates), grapheme.text}
-
-                false ->
-                  case Enum.find(candidates, &Font.supports_text?(&1, grapheme.text)) do
-                    nil when unsupported_glyphs == :replace ->
-                      replacement_face =
-                        Enum.find(candidates, &Font.supports_text?(&1, @replacement_character))
-
-                      {replacement_face, @replacement_character}
-
-                    font_face ->
-                      {font_face, grapheme.text}
-                  end
-              end
-
+            text = grapheme.displayed
             source = Map.get(grapheme, :source_characters)
 
             source =
@@ -196,27 +225,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
                 do: [%{displayed: text, fragments: Enum.flat_map(source, & &1.fragments)}],
                 else: source
 
-            append_run(runs, node, style, font_face, text, source)
+            append_run(
+              runs,
+              node,
+              style,
+              grapheme.font_face,
+              text,
+              source,
+              Map.get(grapheme, :publishing_offset)
+            )
           end)
 
-        Enum.reverse(resolved)
+        if resolved == [] and Map.has_key?(node, :publishing_content),
+          do: [node],
+          else: Enum.reverse(resolved)
 
       %{type: :element, children: children} = element when is_list(children) ->
         element =
           case element do
             %{style: %{_list_marker: markers} = style} ->
-              markers = resolve_prepared_nodes(markers, unsupported_glyphs)
+              markers = resolve_prepared_nodes(markers)
               %{element | style: Map.put(style, :_list_marker, markers)}
 
             _ ->
               element
           end
 
-        [%{element | children: resolve_prepared_nodes(children, unsupported_glyphs)}]
+        [%{element | children: resolve_prepared_nodes(children)}]
     end
   end
 
-  defp append_run(runs, node, style, font_face, grapheme, source) do
+  defp append_run(runs, node, style, font_face, grapheme, source, publishing_offset) do
     case runs do
       [%{style: %{font_face: previous_face}} = previous | remaining]
       when previous_face == font_face ->
@@ -237,6 +276,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontFallback do
           if source,
             do: Map.put(resolved_style, :_source_glyph_characters, source),
             else: resolved_style
+
+        resolved_style =
+          if runs != [] and Map.has_key?(resolved_style, :_generated_alternative),
+            do: Map.put(resolved_style, :_generated_alternative, ""),
+            else: resolved_style
+
+        node =
+          if publishing_offset == nil,
+            do: node,
+            else: Map.put(node, :publishing_offset, publishing_offset)
 
         [%{node | text: grapheme, style: resolved_style} | runs]
     end

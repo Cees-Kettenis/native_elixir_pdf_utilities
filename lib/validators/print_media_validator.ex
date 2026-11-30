@@ -10,18 +10,26 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
   alias NativeElixirPdfUtilities.HtmlToPdf.PageGeometry
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
 
-  @forward_range ~r/\A(width|height|resolution|aspect-ratio)\s*(<=|>=|<|>|=)\s*(.+)\z/s
-  @reverse_range ~r/\A(.+?)\s*(<=|>=|<|>|=)\s*(width|height|resolution|aspect-ratio)(?:\s*(<=|>=|<|>)\s*(.+))?\z/s
+  @forward_range ~r/\A(width|height|inline-size|block-size|resolution|aspect-ratio|color|color-index|monochrome)\s*(<=|>=|<|>|=)\s*(.+)\z/s
+  @reverse_range ~r/\A(.+?)\s*(<=|>=|<|>|=)\s*(width|height|inline-size|block-size|resolution|aspect-ratio|color|color-index|monochrome)(?:\s*(<=|>=|<|>)\s*(.+))?\z/s
 
-  @media_start Regex.compile!(
-                 "#{HtmlValidator.css_opaque_pattern()}(*SKIP)(*F)|@media\\b[ \\t\\r\\n\\f]*(?<query>[^{};]*)\\{",
-                 "ui"
-               )
-  @media_candidate Regex.compile!(
-                     "#{HtmlValidator.css_opaque_pattern()}(*SKIP)(*F)|@media\\b",
-                     "ui"
-                   )
-  @brace_token Regex.compile!("#{HtmlValidator.css_opaque_pattern()}(*SKIP)(*F)|[{}]", "u")
+  # Static print output uses sRGB, eight bits per component, no device session.
+  @numeric_features %{"color" => 8, "color-index" => 0, "monochrome" => 0}
+  @discrete_features %{
+    "prefers-color-scheme" => {"light", ~w(light dark)},
+    "prefers-contrast" => {"no-preference", ~w(no-preference more less custom)},
+    "prefers-reduced-motion" => {"no-preference", ~w(no-preference reduce)},
+    "prefers-reduced-transparency" => {"no-preference", ~w(no-preference reduce)},
+    "prefers-reduced-data" => {"no-preference", ~w(no-preference reduce)},
+    "forced-colors" => {"none", ~w(none active)},
+    "inverted-colors" => {"none", ~w(none inverted)},
+    "dynamic-range" => {"standard", ~w(standard high)},
+    "color-gamut" => {"srgb", ~w(srgb p3 rec2020)},
+    "update" => {"none", ~w(none slow fast)},
+    "overflow-block" => {"paged", ~w(none scroll paged)},
+    "overflow-inline" => {"none", ~w(none scroll)},
+    "scripting" => {"none", ~w(none initial-only enabled)}
+  }
 
   @page_candidate Regex.compile!(
                     "#{HtmlValidator.css_opaque_pattern()}(*SKIP)(*F)|@page\\b",
@@ -47,7 +55,7 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
       if is_tuple(viewport) and tuple_size(viewport) == 2, do: Tuple.to_list(viewport), else: []
 
     for value <- [density | dimensions], is_number(value) and value > 0 do
-      HtmlValidator.check_render_resource(:max_css_numeric_magnitude, value, :options)
+      HtmlValidator.check_render_resource(:max_numeric_magnitude, value, :options)
     end
 
     valid_viewport? =
@@ -165,13 +173,47 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
     end
   end
 
+  alias NativeElixirPdfUtilities.Validators.{
+    CssAliasValidator,
+    CssConditionalValueValidator,
+    MediaConditionValidator
+  }
+
   @doc "Returns the environment part of a stylesheet cache key, omitting invariant media types."
   @spec cache_context(String.t(), context() | nil | :unpositioned) ::
           context() | nil | :unpositioned | :print
   def cache_context(css, context) do
-    if Enum.any?(Regex.scan(@media_start, css, capture: ["query"]), fn [query] ->
-         String.contains?(query, "(")
-       end), do: context, else: :print
+    if String.contains?(css, "@") and
+         NativeElixirPdfUtilities.HtmlToPdf.RenderCache.fetch_stylesheet(
+           {:media_context_required, css},
+           fn -> media_context_required?(css) end
+         ), do: context, else: :print
+  end
+
+  defp media_context_required?(css) do
+    css
+    |> NativeElixirPdfUtilities.Validators.CssSyntaxValidator.block_items(true)
+    |> Enum.any?(fn rule ->
+      if rule.kind == :rule and Map.get(rule, :block, false) do
+        case HtmlValidator.trim_css_whitespace(rule.selectors) do
+          <<"@", name::binary>> ->
+            case HtmlValidator.parse_css_identifier(name) do
+              {:ok, name, query} ->
+                (String.downcase(name, :ascii) in ["media", "when", "else"] and
+                   String.contains?(query, "(")) or
+                  media_context_required?(rule.declarations)
+
+              _ ->
+                false
+            end
+
+          _ ->
+            media_context_required?(rule.declarations)
+        end
+      else
+        false
+      end
+    end)
   end
 
   @doc "Checks stylesheet applicability and diagnoses viewport-qualified page defaults during page preparation."
@@ -180,7 +222,9 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
           String.t(),
           context() | nil | :unpositioned
         ) :: boolean()
-  def matches_stylesheet?(query, css, context) do
+  def matches_stylesheet?(query, css, context), do: matches_stylesheet?(query, css, context, %{})
+
+  defp matches_stylesheet?(query, css, context, aliases) do
     if String.contains?(query, "(") and
          Regex.match?(@page_candidate, css) do
       throw(
@@ -195,94 +239,249 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
       )
     end
 
-    matches?(query, context)
+    matches?(query, context, aliases)
   end
 
   @doc "Selects bounded nested media blocks without changing their source order. Nil retains the legacy media-type-only API."
-  @spec select_rules(String.t(), context() | nil | :unpositioned) ::
-          {:ok, String.t()} | {:error, :invalid_css}
-  def select_rules(css, context) do
-    with {:ok, selected, _records} <- select_media(css, context, 0, :active, 0),
+  @spec select_rules(String.t(), context() | nil | :unpositioned, map() | nil, map() | nil) ::
+          {:ok, String.t()}
+  def select_rules(css, context, aliases \\ nil, namespaces \\ nil) do
+    aliases = aliases || CssAliasValidator.definitions(css, :media)
+
+    with {:ok, selected, _records} <-
+           select_media(css, context, 0, :active, 0, aliases, namespaces),
          do: {:ok, selected}
   end
 
-  @doc false
-  @spec project_source_rules(String.t(), context() | nil | :unpositioned) ::
-          {:ok, String.t(), [map()]} | {:error, :invalid_css}
-  def project_source_rules(css, context) do
-    select_media(css, context, 0, :source, 0)
+  @doc "Selects active CSS and retains the original byte ranges removed by conditional rules."
+  @spec select_rule_spans(String.t(), context() | nil | :unpositioned, map()) ::
+          {:ok, String.t(), [{non_neg_integer(), non_neg_integer()}]}
+  def select_rule_spans(css, context, namespaces) do
+    aliases = CssAliasValidator.definitions(css, :media)
+    select_media(css, context, 0, :spans, 0, aliases, namespaces)
   end
 
-  defp select_media(css, context, depth, mode, origin) do
-    HtmlValidator.check_render_resource(:max_media_query_depth, depth, :css)
-    HtmlValidator.reserve_render_resource(:max_css_work, byte_size(css), :css)
+  @doc false
+  @spec project_source_rules(
+          String.t(),
+          context() | nil | :unpositioned,
+          map() | nil,
+          map() | nil
+        ) ::
+          {:ok, String.t(), [map()]}
+  def project_source_rules(css, context, aliases \\ nil, namespaces \\ nil) do
+    aliases = aliases || CssAliasValidator.definitions(css, :media)
+    select_media(css, context, 0, :source, 0, aliases, namespaces)
+  end
 
-    case Regex.run(@media_start, css, return: :index) do
-      [{offset, size}, {query_offset, query_size}] ->
-        prefix = binary_part(css, 0, offset)
-        query = binary_part(css, query_offset, query_size)
-        tail = binary_part(css, offset + size, byte_size(css) - offset - size)
+  defp select_media(css, context, depth, mode, origin, aliases, namespaces) do
+    alias NativeElixirPdfUtilities.Validators.CssSyntaxValidator
+    HtmlValidator.check_render_resource(:max_depth, depth, :css)
+    HtmlValidator.reserve_render_resource(:max_work, byte_size(css), :css)
 
-        closing =
-          @brace_token
-          |> Regex.scan(tail, return: :index)
-          |> Enum.reduce_while(1, fn [{index, _}], level ->
-            next = if binary_part(tail, index, 1) == "{", do: level + 1, else: level - 1
-            if next == 0, do: {:halt, {:closed, index}}, else: {:cont, next}
-          end)
+    # Projected callers supply the original bindings. Standalone stylesheet
+    # callers retain their source offsets and only need bindings for qualified names.
+    namespaces =
+      namespaces ||
+        if(String.contains?(css, "|"),
+          do: elem(CssSyntaxValidator.stylesheet_projection(css), 1),
+          else: %{}
+        )
 
-        case closing do
-          {:closed, index} ->
-            body = binary_part(tail, 0, index)
-            rest = binary_part(tail, index + 1, byte_size(tail) - index - 1)
-            active = matches_stylesheet?(query, body, context)
+    {output, records, cursor, _chain} =
+      css
+      |> CssSyntaxValidator.block_items(origin == 0)
+      |> Enum.reduce({[], [], 0, nil}, fn rule, {output, records, cursor, chain} ->
+        selector =
+          if rule.kind == :rule, do: HtmlValidator.trim_css_whitespace(rule.selectors), else: ""
 
-            with true <- HtmlValidator.trim_css_whitespace(query) != "",
-                 false <- Regex.match?(@media_candidate, prefix),
-                 {:ok, selected, children} <-
-                   if(active or mode == :source,
-                     do: select_media(body, context, depth + 1, mode, origin + offset + size),
-                     else: {:ok, "", []}
-                   ),
-                 {:ok, remaining, siblings} <-
-                   select_media(rest, context, depth, mode, origin + offset + size + index + 1) do
-              if mode == :source do
-                record = %{
-                  offset: origin + offset,
-                  length: size + index + 1,
-                  query: query,
-                  active: active,
-                  body_offset: origin + offset + size,
-                  body_length: index
-                }
+        media =
+          case selector do
+            <<"@", name::binary>> ->
+              case HtmlValidator.parse_css_identifier(name) do
+                {:ok, name, query} ->
+                  name = String.downcase(name, :ascii)
+                  if name in ["media", "supports", "when", "else"], do: {name, query}
 
-                projected = prefix <> String.duplicate(" ", size) <> selected <> " " <> remaining
-                {:ok, projected, [record | children] ++ siblings}
-              else
-                {:ok, prefix <> selected <> remaining, []}
+                _ ->
+                  nil
               end
-            else
-              _ -> {:error, :invalid_css}
-            end
 
-          _ ->
-            {:error, :invalid_css}
+            _ ->
+              nil
+          end
+
+        {replacement, new_records, next_chain} =
+          if is_tuple(media) do
+            {kind, query} = media
+            body_at = rule.offset + byte_size(rule.selectors) + 1
+
+            trimmed = HtmlValidator.trim_css_whitespace(query)
+
+            active =
+              rule.block and
+                case kind do
+                  "media" ->
+                    trimmed != "" and
+                      matches_stylesheet?(query, rule.declarations, context, aliases)
+
+                  "supports" ->
+                    trimmed != "" and
+                      NativeElixirPdfUtilities.Validators.CssSupportsValidator.matches?(
+                        query,
+                        namespaces
+                      )
+
+                  "when" ->
+                    CssConditionalValueValidator.matches?(
+                      trimmed,
+                      context,
+                      aliases,
+                      %{},
+                      namespaces
+                    )
+
+                  "else" ->
+                    chain == false and
+                      (trimmed == "" or
+                         CssConditionalValueValidator.matches?(
+                           trimmed,
+                           context,
+                           aliases,
+                           %{},
+                           namespaces
+                         ))
+                end
+
+            next_chain =
+              if kind == "else" and is_nil(chain),
+                do: nil,
+                else: active or (kind == "else" and chain)
+
+            {:ok, selected, children} =
+              if rule.block and (active or mode == :source),
+                do:
+                  select_media(
+                    rule.declarations,
+                    context,
+                    depth + if(kind == "media", do: 1, else: 0),
+                    mode,
+                    origin + body_at,
+                    aliases,
+                    namespaces
+                  ),
+                else: {:ok, "", []}
+
+            if mode == :source do
+              leading = byte_size(rule.selectors) - byte_size(String.trim_leading(rule.selectors))
+
+              record = %{
+                offset: origin + rule.offset + leading,
+                length: byte_size(rule.source) - leading,
+                query: query,
+                active: active,
+                body_offset: origin + body_at,
+                body_length: byte_size(rule.declarations)
+              }
+
+              record = if kind == "supports", do: Map.put(record, :kind, :supports), else: record
+
+              projected =
+                if rule.block,
+                  do:
+                    String.duplicate(" ", byte_size(rule.selectors) + 1) <>
+                      selected <> if(rule.closed, do: " ", else: ""),
+                  else: String.duplicate(" ", byte_size(rule.source))
+
+              {projected, [record | children], next_chain}
+            else
+              cuts =
+                cond do
+                  mode != :spans ->
+                    []
+
+                  not (rule.block and active) ->
+                    [{origin + rule.offset, byte_size(rule.source)}]
+
+                  true ->
+                    closing =
+                      if rule.closed,
+                        do: [{origin + body_at + byte_size(rule.declarations), 1}],
+                        else: []
+
+                    [{origin + rule.offset, body_at - rule.offset} | children] ++ closing
+                end
+
+              {selected, cuts, next_chain}
+            end
+          else
+            if rule.kind == :rule and rule.block and not definition_rule?(selector) do
+              body_at = rule.offset + byte_size(rule.selectors) + 1
+
+              {:ok, body, children} =
+                select_media(
+                  rule.declarations,
+                  context,
+                  depth,
+                  mode,
+                  origin + body_at,
+                  aliases,
+                  namespaces
+                )
+
+              {rule.selectors <> "{" <> body <> if(rule.closed, do: "}", else: ""), children, nil}
+            else
+              {rule.source, [], nil}
+            end
+          end
+
+        before = binary_part(css, cursor, rule.offset - cursor)
+
+        {[replacement, before | output], [new_records | records],
+         rule.offset + byte_size(rule.source), next_chain}
+      end)
+
+    tail = binary_part(css, cursor, byte_size(css) - cursor)
+
+    {:ok, IO.iodata_to_binary(Enum.reverse([tail | output])),
+     records |> Enum.reverse() |> List.flatten()}
+  end
+
+  defp definition_rule?(selector) do
+    case selector do
+      <<"@", tail::binary>> ->
+        case HtmlValidator.parse_css_identifier(tail) do
+          {:ok, name, _} -> String.downcase(name, :ascii) in ["function", "mixin"]
+          _ -> false
         end
 
-      nil ->
-        if Regex.match?(@media_candidate, css), do: {:error, :invalid_css}, else: {:ok, css, []}
+      _ ->
+        false
     end
   end
 
   @doc "Evaluates a media query list against a validated print context. Unknown features do not match."
   @spec matches?(String.t(), context() | nil | :unpositioned) :: boolean()
-  def matches?(query, context) do
+  def matches?(query, context), do: matches?(query, context, %{})
+
+  @doc "Matches media queries with the active stylesheet's custom media aliases."
+  @spec matches?(String.t(), context() | nil | :unpositioned, map()) :: boolean()
+  def matches?(query, context, aliases) do
     query =
       query
       |> NativeElixirPdfUtilities.HtmlToPdf.CssParser.strip_comments()
       |> HtmlValidator.trim_css_whitespace()
-      |> String.downcase(:ascii)
 
+    query = if map_size(aliases) == 0, do: String.downcase(query, :ascii), else: query
+
+    if map_size(aliases) > 0 and String.contains?(query, "--") do
+      alias_truth(query, context, aliases, []) == true
+    else
+      ordinary_match?(String.downcase(query, :ascii), context)
+    end
+  end
+
+  defp ordinary_match?(query, context) do
     if context in [nil, :unpositioned] do
       if context == :unpositioned and String.contains?(query, "(") do
         throw(
@@ -300,6 +499,50 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
       query in ["", "print", "only print", "all", "only all"]
     else
       query == "" or Enum.any?(HtmlValidator.split_css_comma(query), &condition(&1, context, 0))
+    end
+  end
+
+  defp alias_truth(query, context, aliases, stack) do
+    HtmlValidator.check_render_resource(:max_depth, length(stack), :css)
+    HtmlValidator.reserve_render_resource(:max_work, byte_size(query), :css)
+
+    case String.downcase(String.trim(query), :ascii) do
+      "true" when stack != [] ->
+        true
+
+      "false" when stack != [] ->
+        false
+
+      _ ->
+        HtmlValidator.split_css_comma(query)
+        |> Enum.reduce(false, fn condition, previous ->
+          truth =
+            MediaConditionValidator.truth(
+              condition,
+              context,
+              fn value, context ->
+                case HtmlValidator.parse_css_identifier(value) do
+                  {:ok, "--" <> _ = name, ""} ->
+                    with {:ok, alias_query} <- Map.fetch(aliases, name),
+                         false <- name in stack do
+                      alias_truth(alias_query, context, aliases, [name | stack])
+                    else
+                      _ -> :unknown
+                    end
+
+                  _ ->
+                    if is_map(context), do: feature(value, context), else: :unknown
+                end
+              end,
+              true
+            )
+
+          cond do
+            previous == true or truth == true -> true
+            previous == :unknown or truth == :unknown -> :unknown
+            true -> false
+          end
+        end)
     end
   end
 
@@ -359,7 +602,7 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
 
     case parsed do
       {:ok, value} when value >= 0 or sign_policy == :signed ->
-        HtmlValidator.check_render_resource(:max_css_numeric_magnitude, abs(value), :style)
+        HtmlValidator.check_render_resource(:max_numeric_magnitude, abs(value), :style)
         HtmlValidator.normalize_geometry_number(value)
 
       _ ->
@@ -382,6 +625,10 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
     )
   end
 
+  @doc "Evaluates the shared range grammar against a selected query container."
+  @spec container_feature(String.t(), map()) :: boolean() | :unknown
+  def container_feature(value, context), do: feature(value, context)
+
   defp feature(value, context) do
     value = HtmlValidator.trim_css_whitespace(value)
 
@@ -397,11 +644,35 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
       end)
 
     case Regex.run(~r/\A([a-z-]+)\s*:\s*(.+)\z/s, value) do
+      [_, "grid", expected] ->
+        case NativeElixirPdfUtilities.Validators.CssMathValidator.scalar(expected, :integer) do
+          {:ok, value} when value in [0, 1] -> value == 0
+          _ -> :unknown
+        end
+
       [_, "orientation", orientation] ->
         if orientation in ~w(landscape portrait),
           do:
-            orientation == if(context.width > context.height, do: "landscape", else: "portrait"),
+            orientation ==
+              if(
+                Map.get(context, :query_width, context.width) >
+                  Map.get(context, :query_height, context.height),
+                do: "landscape",
+                else: "portrait"
+              ),
           else: :unknown
+
+      [_, name, expected] when is_map_key(@discrete_features, name) ->
+        {actual, allowed} = Map.fetch!(@discrete_features, name)
+
+        case HtmlValidator.parse_css_identifier(HtmlValidator.trim_css_whitespace(expected)) do
+          {:ok, expected, ""} ->
+            expected = String.downcase(expected, :ascii)
+            if expected in allowed, do: actual == expected, else: :unknown
+
+          _ ->
+            :unknown
+        end
 
       [_, name, expected] ->
         {comparison, name} =
@@ -453,11 +724,36 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
 
           _ ->
             case value do
-              "width" -> context.width > 0
-              "height" -> context.height > 0
-              "aspect-ratio" -> context.width > 0 and context.height > 0
-              name when name in ~w(resolution color) -> true
-              _ -> :unknown
+              "width" ->
+                Map.get(context, :query_width, context.width) > 0
+
+              "height" ->
+                Map.get(context, :query_height, context.height) > 0
+
+              "inline-size" when is_map_key(context, :query_inline_size) ->
+                context.query_inline_size > 0
+
+              "block-size" when is_map_key(context, :query_block_size) ->
+                context.query_block_size > 0
+
+              "aspect-ratio" ->
+                Map.get(context, :query_width, context.width) > 0 and
+                  Map.get(context, :query_height, context.height) > 0
+
+              "grid" ->
+                false
+
+              name when name in ["resolution", "orientation"] ->
+                true
+
+              name when is_map_key(@numeric_features, name) ->
+                Map.fetch!(@numeric_features, name) > 0
+
+              name when is_map_key(@discrete_features, name) ->
+                elem(Map.fetch!(@discrete_features, name), 0) not in ["none", "no-preference"]
+
+              _ ->
+                :unknown
             end
         end
     end
@@ -465,13 +761,31 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
 
   defp feature_values(name, expected, context) do
     case name do
+      name when is_map_key(@numeric_features, name) ->
+        with {:ok, expected} <-
+               NativeElixirPdfUtilities.Validators.CssMathValidator.scalar(expected, :integer),
+             do: {:ok, Map.fetch!(@numeric_features, name), expected}
+
       name when name in ~w(width height) ->
         with {:ok, expected} <- evaluated_length(expected, context, :signed),
-             do: {:ok, Map.fetch!(context, String.to_existing_atom(name)), expected}
+             do:
+               {:ok,
+                if(name == "width",
+                  do: Map.get(context, :query_width, context.width),
+                  else: Map.get(context, :query_height, context.height)
+                ), expected}
+
+      "inline-size" when is_map_key(context, :query_inline_size) ->
+        with {:ok, expected} <- evaluated_length(expected, context, :signed),
+             do: {:ok, context.query_inline_size, expected}
+
+      "block-size" when is_map_key(context, :query_block_size) ->
+        with {:ok, expected} <- evaluated_length(expected, context, :signed),
+             do: {:ok, context.query_block_size, expected}
 
       "resolution" ->
         case HtmlValidator.parse_css_number(expected) do
-          {value, unit} when value >= 0 and unit in ~w(dppx dpi dpcm x) ->
+          {value, unit} when unit in ~w(dppx dpi dpcm x) ->
             scale =
               case unit do
                 "dpi" -> 1 / 96
@@ -485,11 +799,18 @@ defmodule NativeElixirPdfUtilities.Validators.PrintMediaValidator do
             :error
         end
 
-      "aspect-ratio" when context.height > 0 ->
+      "aspect-ratio" ->
+        width = Map.get(context, :query_width, context.width)
+        height = Map.get(context, :query_height, context.height)
+
         case String.split(expected, "/")
              |> Enum.map(&HtmlValidator.parse_css_number(String.trim(&1))) do
-          [{numerator, ""}, {denominator, ""}] when numerator >= 0 and denominator > 0 ->
-            {:ok, context.width / context.height, numerator / denominator}
+          [{numerator, ""}, {denominator, ""}]
+          when numerator >= 0 and denominator > 0 and height > 0 ->
+            {:ok, width / height, numerator / denominator}
+
+          [{ratio, ""}] when ratio >= 0 and height > 0 ->
+            {:ok, width / height, ratio}
 
           _ ->
             :error

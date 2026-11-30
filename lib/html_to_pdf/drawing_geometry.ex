@@ -13,6 +13,137 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
 
   alias NativeElixirPdfUtilities.HtmlToPdf.PageGeometry
 
+  @doc "Returns the admitted glyph basis with selected synthetic oblique shear applied."
+  @spec glyph_basis(map()) :: {number(), number(), number(), number()}
+  def glyph_basis(box) do
+    basis = Map.get(box, :glyph_basis, {1, 0, 0, 1})
+
+    case box do
+      %{font_face: %{type: :embedded, synthesis: %{shear: shear}}} ->
+        {a, b, c, d} = basis
+        {a, b, c + a * shear, d + b * shear}
+
+      _ ->
+        basis
+    end
+  end
+
+  @doc "Measures selected outline and artwork rectangles through local affine contexts and clips."
+  @spec ink_rectangles([map()]) :: {:ok, [tuple()]} | {:error, term()}
+  def ink_rectangles(boxes) do
+    Enum.reduce_while(boxes, {:ok, []}, fn box, {:ok, extents} ->
+      NativeElixirPdfUtilities.Validators.HtmlValidator.reserve_render_resource(
+        :max_work,
+        1,
+        :layout
+      )
+
+      result =
+        case box do
+          %{type: :text} ->
+            case NativeElixirPdfUtilities.Validators.FontValidator.prepare_text_ink_rectangle(box) do
+              {:ok, nil} -> {:ok, []}
+              {:ok, bounds} -> {:ok, [bounds]}
+              error -> error
+            end
+
+          %{type: :glyph_group, boxes: children} ->
+            ink_rectangles(children)
+
+          %{type: :drawing_group, boxes: children} ->
+            with {:ok, rectangles} <- ink_rectangles(children) do
+              clip = box_clip_bounds(local_clip(box))
+
+              rectangles =
+                rectangles
+                |> Enum.flat_map(fn rectangle ->
+                  {left, bottom, right, top} = intersect_clip(rectangle, clip)
+
+                  if left < right and bottom < top do
+                    points =
+                      Enum.map(
+                        [{left, bottom}, {right, bottom}, {right, top}, {left, top}],
+                        fn {x, y} -> transform_point(x, y, box.transform) end
+                      )
+
+                    [NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry.bounds([points])]
+                  else
+                    []
+                  end
+                end)
+
+              {:ok, rectangles}
+            end
+
+          %{type: type} when type in [:image, :rect] ->
+            bounds = {box.x, box.y, box.x + box.width, box.y + box.height}
+            {:ok, [intersect_clip(bounds, box_clip_bounds(Map.get(box, :clip)))]}
+
+          _ ->
+            {:ok, []}
+        end
+
+      case result do
+        {:ok, bounds} -> {:cont, {:ok, bounds ++ extents}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc "Measures normalized paint with its actual paired affine groups and clip bounds for intermediate effect canvases."
+  @spec placed_ink_rectangles([map()]) :: {:ok, [tuple()]} | {:error, term()}
+  def placed_ink_rectangles(boxes) do
+    alias NativeElixirPdfUtilities.HtmlToPdf.AffineGeometry
+
+    Enum.reduce_while(boxes, {:ok, [], {1, 0, 0, 1, 0, 0}, nil, []}, fn box,
+                                                                        {:ok, rectangles, matrix,
+                                                                         clip, stack} ->
+      NativeElixirPdfUtilities.Validators.HtmlValidator.reserve_render_resource(
+        :max_work,
+        1,
+        :layout
+      )
+
+      case box do
+        %{type: :drawing_group_start, transform: local} ->
+          own = AffineGeometry.multiply(matrix, local)
+          bound = transform_box_clip(Map.get(box, :clip), own) |> clip_bounds()
+          {:cont, {:ok, rectangles, own, intersect_clip(clip, bound), [{matrix, clip} | stack]}}
+
+        %{type: :drawing_group_end} ->
+          [{matrix, clip} | stack] = stack
+          {:cont, {:ok, rectangles, matrix, clip, stack}}
+
+        _ ->
+          case ink_rectangles([box]) do
+            {:ok, bounds} ->
+              bounds =
+                Enum.flat_map(bounds, fn {left, bottom, right, top} ->
+                  bounds =
+                    transform_clip(
+                      %{x: left, y: bottom, width: right - left, height: top - bottom},
+                      matrix
+                    )
+                    |> clip_bounds()
+                    |> intersect_clip(clip)
+
+                  {left, bottom, right, top} = bounds
+                  if right > left and top > bottom, do: [bounds], else: []
+                end)
+
+              {:cont, {:ok, bounds ++ rectangles, matrix, clip, stack}}
+
+            error ->
+              {:halt, error}
+          end
+      end
+    end)
+    |> case do
+      {:ok, rectangles, _, _, _} -> {:ok, rectangles}
+      error -> error
+    end
+  end
+
   @doc "Translates validated native boxes, including glyph-group children in the parent coordinate space."
   @spec translate_boxes([map()], number(), number()) :: [map()]
   def translate_boxes(boxes, delta_x, delta_y) do
@@ -46,12 +177,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
       end
 
     box =
-      Enum.reduce([{:x, delta_x}, {:y, delta_y}], box, fn {key, delta}, shifted ->
-        case Map.get(shifted, key) do
-          value when is_number(value) -> Map.put(shifted, key, value + delta)
-          _ -> shifted
-        end
-      end)
+      case box do
+        %{x: x} when is_number(x) -> %{box | x: x + delta_x}
+        _ -> box
+      end
+
+    box =
+      case box do
+        %{y: y} when is_number(y) -> %{box | y: y + delta_y}
+        _ -> box
+      end
 
     box =
       case Map.get(box, :clip) do
@@ -140,12 +275,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
                   :empty ->
                     :empty
 
+                  matrix when tuple_size(matrix) == 16 ->
+                    alias NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry
+                    ProjectionGeometry.around(matrix, delta_x, delta_y, 0.0)
+
                   {a, b, c, d, e, f} ->
                     {a, b, c, d, e + delta_x - a * delta_x - c * delta_y,
                      f + delta_y - b * delta_x - d * delta_y}
                 end
 
-              %{scope | matrix: matrix, border_box: bounds}
+              style =
+                case Map.get(scope.style, :_offset_reference) do
+                  nil ->
+                    scope.style
+
+                  reference ->
+                    if Map.get(scope.style, :_offset_reference_pending, false) do
+                      Map.delete(scope.style, :_offset_reference_pending)
+                    else
+                      Map.put(scope.style, :_offset_reference, %{
+                        reference
+                        | x: reference.x + delta_x,
+                          top: reference.top + delta_y
+                      })
+                    end
+                end
+
+              %{scope | matrix: matrix, border_box: bounds, style: style}
             end)
           )
       end
@@ -159,6 +315,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
           Map.put(box, :inline_positioned_anchor, %{anchor | source_y: anchor.source_y + delta_y})
       end
 
+    box =
+      case Map.get(box, :parallel_item_bounds) do
+        {top, bottom} -> Map.put(box, :parallel_item_bounds, {top + delta_y, bottom + delta_y})
+        nil -> box
+      end
+
     case Map.get(box, :link_rect) do
       %{x: x, y: y} = region ->
         Map.put(box, :link_rect, %{region | x: x + delta_x, y: y + delta_y})
@@ -170,6 +332,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
 
   defp translate_clip(clip, delta_x, delta_y) do
     translated = %{clip | x: clip.x + delta_x, y: clip.y + delta_y}
+
+    translated =
+      if is_map_key(clip, :path_commands),
+        do: %{
+          translated
+          | path_commands:
+              NativeElixirPdfUtilities.HtmlToPdf.PathGeometry.transform(
+                clip.path_commands,
+                {1, 0, 0, 1, delta_x, delta_y}
+              )
+        },
+        else: translated
 
     case Map.get(clip, :inner_clip) do
       nil -> translated
@@ -194,6 +368,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
           [Map.update(box, :css_parent_clips, [{scope.id, clip}], &[{scope.id, clip} | &1])]
 
         %{type: type} when type in [:drawing_group, :glyph_group] ->
+          [overflow_group(box, clip)]
+
+        %{clip: %{path_commands: _}} ->
+          [overflow_group(box, clip)]
+
+        _ when is_map_key(clip, :path_commands) ->
           [overflow_group(box, clip)]
 
         _ ->
@@ -304,10 +484,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
   def text_position(box, height) do
     case Map.get(box, :snap_to_css_pixel_grid, false) do
       true ->
+        offset = Map.get(box, :text_baseline_offset, 0.0)
+
         baseline =
           case box do
-            %{baseline_snap_depth: depth} -> text_baseline(box.y, height, depth)
-            _ -> height - snap_css_pixel(height - box.y)
+            %{baseline_snap_depth: depth} -> text_baseline(box.y - offset, height, depth) + offset
+            _ -> height - snap_css_pixel(height - box.y + offset) + offset
           end
 
         case Map.get(box, :font_face) do
@@ -434,6 +616,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
     {a, b, c, d, Float.round(e * 1.0, 4), Float.round(f * 1.0, 4)}
   end
 
+  @doc "Rebases admitted writing canvases onto the final physical CSS grid without moving source geometry."
+  @spec rebase_writing_canvas(map(), tuple() | map() | nil, number()) :: map()
+  def rebase_writing_canvas(group, parent, page_height) do
+    if Map.get(group, :role) == :writing_mode do
+      composition = compose_group(group, parent)
+      {matrix, _, _} = composition_parts(composition)
+      {a, b, c, d, e, f} = affine_matrix(matrix)
+      determinant = a * d - b * c
+
+      if abs(determinant) == 1 and Enum.all?([a, b, c, d], &(&1 in [-1, 0, 1])) do
+        dx = e - snap_css_pixel(e)
+        dy = f - (page_height - snap_css_pixel(page_height - f))
+        local_x = (d * dx - c * dy) / determinant
+        local_y = (a * dy - b * dx) / determinant
+        {ga, gb, gc, gd, ge, gf} = group.transform
+
+        %{
+          group
+          | boxes: translate_boxes(group.boxes, local_x, local_y),
+            transform:
+              {ga, gb, gc, gd, ge - ga * local_x - gc * local_y, gf - gb * local_x - gd * local_y}
+        }
+      else
+        group
+      end
+    else
+      group
+    end
+  end
+
   defp rounded_viewport_origin(x, y, height, parent_height) do
     {snap_css_pixel(x), parent_height - snap_css_pixel(parent_height - y - height) - height}
   end
@@ -471,9 +683,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
         do: parent_height,
         else: group.height
 
-    case transform do
-      {sx, sy, tx, ty} -> {sx, sy, tx, ty, clip, height}
-      affine -> %{transform: affine, clip: clip, height: height}
+    if is_map(clip) do
+      %{transform: affine_matrix(transform), clip: clip, height: height}
+    else
+      case transform do
+        {sx, sy, tx, ty} -> {sx, sy, tx, ty, clip, height}
+        affine -> %{transform: affine, clip: clip, height: height}
+      end
     end
   end
 
@@ -509,6 +725,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
     case clip do
       nil ->
         nil
+
+      %{path_commands: _} ->
+        bounds =
+          transform_clip(Map.drop(clip, [:path_commands, :fill_rule]), transform) |> clip_bounds()
+
+        %{bounds: bounds, expression: box_clip_expression(clip, transform)}
 
       %{x: x, y: y, width: width, height: height} ->
         [x, y, width, height] = Enum.map([x, y, width, height], &Float.round(&1 * 1.0, 4))
@@ -546,6 +768,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
       {{left, bottom, right, top}, {x1, y1, x2, y2}} ->
         {max(left, x1), max(bottom, y1), min(right, x2), min(top, y2)}
 
+      {first, second} when is_map(first) or is_map(second) ->
+        %{
+          bounds: intersect_clip(clip_bounds(first), clip_bounds(second)),
+          expression: {:intersection, [clip_expression(first), clip_expression(second)]}
+        }
+
       {first, second} ->
         {:polygon, clip_polygon(clip_polygon_points(first), second)}
     end
@@ -555,6 +783,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
   @spec clip_bounds(term()) :: tuple() | nil
   def clip_bounds(clip) do
     case clip do
+      %{bounds: bounds} ->
+        bounds
+
       nil ->
         nil
 
@@ -574,6 +805,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
   @spec clip_expression(term()) :: tuple() | nil
   def clip_expression(clip) do
     case clip do
+      %{expression: expression} ->
+        expression
+
       nil ->
         nil
 
@@ -583,6 +817,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
           points -> NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry.polygon(points)
         end
     end
+  end
+
+  @doc "Returns the shared native path of an admitted arrow, triangle or diagonal paint marker."
+  @spec marker_commands(map()) :: list()
+  def marker_commands(box) do
+    left = box.x
+    right = box.x + box.width
+    bottom = box.y
+    top = box.y + box.height
+
+    {points, closed} =
+      case box.shape do
+        {:diagonal, :up} ->
+          {[{left, bottom}, {right, top}], false}
+
+        {:chevron, :down} ->
+          {[{left, top}, {(left + right) / 2, bottom}, {right, top}], false}
+
+        {:triangle, direction} ->
+          {case direction do
+             :up -> [{left, bottom}, {right, bottom}, {(left + right) / 2, top}]
+             :down -> [{left, top}, {right, top}, {(left + right) / 2, bottom}]
+             :left -> [{right, bottom}, {right, top}, {left, (bottom + top) / 2}]
+             :right -> [{left, bottom}, {left, top}, {right, (bottom + top) / 2}]
+           end, true}
+      end
+
+    [{x, y} | rest] = points
+
+    [{0, [x, y]}] ++
+      Enum.map(rest, fn {x, y} -> {1, [x, y]} end) ++ if(closed, do: [{4, []}], else: [])
   end
 
   @doc "Returns the actual cubic commands shared by rounded rectangle paint and clip projection."
@@ -620,20 +885,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
           [clip, Map.get(clip, :inner_clip)]
           |> Enum.reject(&is_nil/1)
           |> Enum.map(fn clip ->
-            if Map.get(clip, :border_radius, 0) > 0 or Map.has_key?(clip, :border_radii) do
+            if Map.has_key?(clip, :path_commands) or Map.get(clip, :border_radius, 0) > 0 or
+                 Map.has_key?(clip, :border_radii) do
               commands =
-                case Map.get(clip, :border_radii) do
-                  nil ->
-                    rounded_rect_commands(
-                      clip.x,
-                      clip.y,
-                      clip.width,
-                      clip.height,
-                      clip.border_radius
-                    )
+                case clip do
+                  %{path_commands: commands} ->
+                    commands
 
-                  radii ->
-                    elliptical_rect_commands(clip.x, clip.y, clip.width, clip.height, radii, 4)
+                  clip ->
+                    case Map.get(clip, :border_radii) do
+                      nil ->
+                        rounded_rect_commands(
+                          clip.x,
+                          clip.y,
+                          clip.width,
+                          clip.height,
+                          clip.border_radius
+                        )
+
+                      radii ->
+                        elliptical_rect_commands(
+                          clip.x,
+                          clip.y,
+                          clip.width,
+                          clip.height,
+                          radii,
+                          4
+                        )
+                    end
                 end
                 |> Enum.map(fn {operation, coordinates} ->
                   coordinates =
@@ -647,10 +926,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
                   {operation, coordinates}
                 end)
 
-              NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry.flatten_box(
-                commands,
-                1 / NativeElixirPdfUtilities.Limits.get(:clip_curve_precision)
-              )
+              {:contour, edges} =
+                NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry.flatten_box(
+                  commands,
+                  1 / NativeElixirPdfUtilities.Limits.get(:clip_curve_precision)
+                )
+
+              {if(Map.get(clip, :fill_rule) == :evenodd, do: :evenodd, else: :contour), edges}
             else
               clip_expression(transform_clip(clip, transform))
             end
@@ -690,7 +972,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry do
     boundary = clip_polygon_points(clip)
 
     NativeElixirPdfUtilities.Validators.HtmlValidator.reserve_render_resource(
-      :max_clip_projection_work,
+      :max_work,
       length(points) * length(boundary),
       :writer
     )

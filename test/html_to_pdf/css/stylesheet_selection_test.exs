@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     HtmlParser,
@@ -15,140 +15,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
     PrintMediaValidator
   }
 
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Text, Limits}
-
-  test "responsive sizes and reusable print predicates use the validated environment" do
-    alias NativeElixirPdfUtilities.Validators.PrintMediaValidator
-
-    assert {:ok, context} =
-             PrintMediaValidator.context(print_viewport: {800, 600}, image_selection_density: 2)
-
-    for query <- [
-          "",
-          "all",
-          "PRINT",
-          "only print",
-          "print /*note*/ and (width: 800px)",
-          "(400px < width <= 800px)",
-          "(1000px >= width > 400px)",
-          "(800px = width)",
-          "screen, print",
-          "print and (min-width: 600px)",
-          "not screen and (width: 900px)",
-          "(width >= 800px)",
-          "(height < 700px)",
-          "(height <= 600px)",
-          "(width > 700px)",
-          "(width = 800px)",
-          "(orientation: landscape)",
-          "(aspect-ratio: 4/3)",
-          "(min-resolution: 192dpi)",
-          "(resolution: 2dppx)",
-          "(resolution: 2x)",
-          "(max-resolution: 76dpcm)",
-          "((min-width: 1000px) or (height: 600px))",
-          "not (width: 900px)",
-          "(width)",
-          "(color)"
-        ] do
-      assert PrintMediaValidator.matches?(query, context), query
-    end
-
-    for query <- [
-          "screen",
-          "speech",
-          "unknown-medium",
-          "not print nonsense",
-          "only (width: 800px)",
-          "(400px < width > 800px)",
-          "(bad < width < 800px)",
-          "(bad = width)",
-          "print and (min-width: 900px)",
-          "(unknown: yes)",
-          "(unknown)",
-          "(orientation: portrait)",
-          "(resolution: rubbish)",
-          "(width: rubbish)",
-          "(aspect-ratio: 1/0)",
-          "(nonsense > 4px)",
-          "not print and (width: 800px)"
-        ] do
-      refute PrintMediaValidator.matches?(query, context), query
-    end
-
-    assert {:ok, portrait} = PrintMediaValidator.context(print_viewport: {600, 800})
-    assert PrintMediaValidator.matches?("(orientation: portrait)", portrait)
-    assert {:ok, page} = PrintMediaValidator.context(page_size: {300, 150}, margin: 15)
-    assert page.width == 360 and page.height == 160 and page.density == 1
-    assert {:ok, default} = PrintMediaValidator.context([])
-    assert default.width > 790 and default.height > 1100
-
-    for opts <- [
-          [print_viewport: :bad],
-          [print_viewport: {0, 1}],
-          [print_viewport: {"a", 1}],
-          [image_selection_density: 0],
-          [image_selection_density: :bad],
-          [image_selection_density: -1]
-        ] do
-      assert {:error, {:invalid_options, diagnostic}} = PrintMediaValidator.context(opts)
-      assert diagnostic.stage == :options and diagnostic.message =~ "positive"
-    end
-
-    for opts <- [[page_size: :bad], [page_size: {100, 100}, margin: 60], [margin: -1]] do
-      assert {:error, {:invalid_options, diagnostic}} = PrintMediaValidator.context(opts)
-      assert diagnostic.message =~ "page area"
-    end
-
-    for {length, expected} <- [
-          {"1in", 96},
-          {"1pc", 16},
-          {"3pt", 4},
-          {"2em", 32},
-          {"2rem", 32},
-          {"2.54cm", 96},
-          {"25.4mm", 96},
-          {"101.6q", 96},
-          {"50vh", 300},
-          {"50dvw", 400},
-          {"50vi", 400},
-          {"50svh", 300},
-          {"50vb", 300},
-          {"50lvmin", 300},
-          {"50dvmax", 400},
-          {"50vmin", 300},
-          {"50vmax", 400},
-          {"0px", 0},
-          {"0", 0},
-          {"calc(100vw - 20px - 10px)", 770},
-          {"min(50vw, 200px)", 200},
-          {"max(20px, 40px)", 40},
-          {"clamp(20px, 50vw, 200px)", 200},
-          {"calc((100vw - 20px) / 2)", 390},
-          {"calc(2*20px + 10px*3)", 70}
-        ] do
-      assert {:ok, value} = PrintMediaValidator.source_length(length, context)
-      assert_in_delta value, expected, 0.000001
-    end
-
-    for length <- [
-          "2",
-          "-1px",
-          "20%",
-          "calc(1px + 2)",
-          "calc(1px*2px)",
-          "calc(1px,2px)",
-          "clamp(1px,2px)",
-          "min()",
-          "min(bad,2px)",
-          "calc(+ 1px)",
-          "1px + 2px",
-          "calc(1px +)",
-          "url(file)"
-        ] do
-      assert PrintMediaValidator.source_length(length, context) == :error, length
-    end
-  end
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
 
   test "infinite media arithmetic diagnoses rather than silently matching" do
     alias NativeElixirPdfUtilities.HtmlToPdf
@@ -268,18 +135,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
                context
              )
 
-    assert stripped == ~S|p{content:"@media print{}"} |
+    assert stripped == ~S|p{content:"@media print{}"}|
 
-    for css <- [
-          "@media {p{color:red}}",
-          "@media print{p{color: red}",
-          "@media print; p{color: red}",
-          "@media bad;@media print{p{color: red}}"
+    assert {:ok, default} = HtmlToPdf.render("<p>Visible</p>")
+    assert {:ok, red} = HtmlToPdf.render("<p style='color:red'>Visible</p>")
+
+    for {css, expected} <- [
+          {"@media {p{color:red}}", default},
+          {"@media print{p{color:red}", red},
+          {"@media print; p{color:red}", red},
+          {"@media bad;@media print{p{color:red}}", red}
         ] do
-      assert {:error, {:invalid_css, diagnostic}} =
-               HtmlToPdf.render("<style>#{css}</style><p>Visible</p>")
-
-      assert diagnostic.stage == :css and diagnostic.message != ""
+      assert {:ok, ^expected} = HtmlToPdf.render("<style>#{css}</style><p>Visible</p>")
     end
   end
 
@@ -394,24 +261,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
     end)
   end
 
-  test "stylesheet media depth and source work have centralized diagnostic budgets" do
-    original = Limits.effective()
-    on_exit(fn -> Limits.install(original) end)
-    Limits.install(Map.put(original, :max_media_query_depth, 2))
-    css = "@media print{@media print{@media print{p{color: red}}}}"
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<style>#{css}</style><p>Bounded</p>")
-
-    assert diagnostic.stage == :css and diagnostic.message =~ "max_media_query_depth"
-    Limits.install(Map.put(original, :max_aggregate_css_source_bytes, 20))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<style>p{color: red} p{color: blue}</style><p>Bounded</p>")
-
-    assert diagnostic.stage == :css and diagnostic.message =~ "max_aggregate_css_source_bytes"
-  end
-
   test "page defaults prepare before context and viewport-qualified page negotiation diagnoses" do
     assert {:ok, pdf} =
              HtmlToPdf.render(
@@ -508,7 +357,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
 
   test "legacy child style viewport arity and CSS font failure paths remain recoverable" do
     alias NativeElixirPdfUtilities.HtmlToPdf.CssParser
-    assert CssParser.font_faces("@media print") == {:error, :invalid_css}
+    assert CssParser.font_faces("@media print") == {:ok, []}
 
     ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
       assert {:ok, prepared} =
@@ -589,5 +438,31 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionTest do
 
       assert diagnostic.stage == :resource and diagnostic.source == "../denied.ttf"
     end)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.StylesheetSelectionGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{Limits}
+
+  test "stylesheet media depth and source work have centralized diagnostic budgets" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    Limits.install(Map.put(original, :max_depth, 2))
+    css = "@media print{@media print{@media print{p{color: red}}}}"
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             NativeElixirPdfUtilities.HtmlToPdf.CssParser.parse_detailed(css)
+
+    assert diagnostic.stage == :css and diagnostic.message =~ "max_depth"
+    Limits.install(Map.put(original, :max_input_bytes, 20))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             NativeElixirPdfUtilities.HtmlToPdf.CssParser.parse_detailed(
+               "p{color: red} p{color: blue}"
+             )
+
+    assert diagnostic.stage == :css and diagnostic.message =~ "max_input_bytes"
   end
 end

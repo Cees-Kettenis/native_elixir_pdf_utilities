@@ -7,7 +7,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
   alias NativeElixirPdfUtilities.HtmlToPdf.CounterStyle
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
 
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   import NativeElixirPdfUtilities.HtmlTreeHelpers
 
@@ -316,7 +316,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
 
     assert diagnostic.reason == :unsupported_html and diagnostic.source == "progress"
 
-    for css <- ["appearance:button", "accent-color:invalid", "vertical-align:invalid"] do
+    for css <- ["appearance:unknown", "accent-color:invalid", "vertical-align:invalid"] do
       assert {:ok, dom} = HtmlParser.parse_detailed("<meter style='#{css}'></meter>")
       assert {:error, _} = Style.compute_detailed(dom)
     end
@@ -1333,11 +1333,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert {:ok, dom} = HtmlParser.parse_detailed("<p>Text</p>")
 
     for css <- ["p:lang(){color:red}", "p:lang(en,){color:red}"] do
-      assert {:error, {:invalid_css, diagnostic}} =
-               Style.compute_detailed(dom, stylesheets: [{:css, css}])
-
-      assert diagnostic.stage == :css and diagnostic.reason == :invalid_css
-      assert is_binary(diagnostic.message) and diagnostic.message != ""
+      assert {:ok, %{children: [node]}} = Style.compute_detailed(dom, stylesheets: [{:css, css}])
+      assert node.style.color == {0, 0, 0}
     end
   end
 
@@ -2286,8 +2283,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
           {"list-style-type", "inside"},
           {"list-style-position", "square"},
           {"list-style", "inside outside"},
-          {"list-style", "url(marker.png) url(other.png)"},
-          {"list-style-type", ""}
+          {"list-style", "url(marker.png) url(other.png)"}
         ] do
       assert :error =
                NativeElixirPdfUtilities.Validators.HtmlValidator.parse_css_list_style(
@@ -2383,8 +2379,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
           "line-height: #{number}",
           "aspect-ratio: #{number} / 1",
           # Representable as a float, but not as a usable CSS length.
-          "margin-left: #{String.duplicate("9", 308)}in",
-          "--distance: #{number}pt; margin-left: var(--distance)"
+          "margin-left: #{String.duplicate("9", 308)}in"
         ] do
       assert {:error, {reason, diagnostic}} = HtmlToPdf.render("<p style='#{declaration}'>A</p>")
       assert reason in [:invalid_css, :invalid_document]
@@ -2393,6 +2388,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       assert is_binary(diagnostic.message)
       assert diagnostic.module == HtmlToPdf
     end
+
+    assert {:ok, computed} =
+             style_for("p", "--distance: #{number}pt; margin-left: var(--distance)")
+
+    assert computed.margin.left == 0.0
 
     assert {:ok, _pdf} =
              HtmlToPdf.render("<p style='margin-left: 1in; letter-spacing: 0.5pt'>A</p>")
@@ -2462,7 +2462,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                "<div style='--alias:var(--missing)'><p style='--missing:red;color:var(--alias)'>Invalid</p></div>"
              )
 
-    assert {:error, _} = Style.compute_detailed(dom)
+    assert {:ok, %{children: [parent]}} = Style.compute_detailed(dom)
+    [child] = parent.children
+    assert child.style._custom_properties["--alias"] == nil
+    assert child.style.color == parent.style.color
   end
 
   test "variable functions inside quoted strings remain literal" do
@@ -2742,10 +2745,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
 
     assert {:ok, invalid} = HtmlParser.parse("<p style='not valid CSS'>Invalid</p>")
 
-    assert {:error, {:invalid_css, %{stage: :css, reason: :invalid_css, message: message}}} =
-             Style.compute_detailed(invalid)
-
-    assert is_binary(message)
+    assert {:ok, %{children: [node]}} = Style.compute_detailed(invalid)
+    assert node.style.color == {0, 0, 0}
   end
 
   test "compute applies default paragraph styles" do
@@ -3188,7 +3189,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert label.style.border_widths == %{top: 0.75, right: 0.75, bottom: 0.75, left: 0.75}
     assert label.style.break_after == :auto
     assert label.style.word_break == :break_word
-    assert label.style.width == {:min, [{:percent, 1.0}, 270.0]}
+
+    assert NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size(
+             label.style,
+             :width,
+             200,
+             nil
+           ) == 198.5
+
+    assert NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size(
+             label.style,
+             :width,
+             300,
+             nil
+           ) == 268.5
+
     assert first_text.text == "ONE"
     assert second.style.display == :block
     assert second.style.margin_after == 1.5
@@ -3291,8 +3306,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
              {:minmax, :auto, {:length, 120.0}}
            ]
 
-    assert style_for!("div", "width: min(100%, min(10px, 20px))").width ==
-             {:min, [{:percent, 1.0}, {:min, [7.5, 15.0]}]}
+    minimum = style_for!("div", "width: min(100%, min(10px, 20px))")
+
+    assert NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size(
+             minimum,
+             :width,
+             100,
+             nil
+           ) == 7.5
+
+    assert NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size(minimum, :width, 5, nil) ==
+             5
 
     lowercase = text_for_style("text-transform: lowercase", "MiXeD")
     capitalized = text_for_style("text-transform: capitalize", "hello world")
@@ -3308,7 +3332,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       "letter-spacing: wide",
       "white-space: invalid",
       "page-break-inside: always",
-      "float: left",
+      "float: center",
       "display: grid; grid-template-columns: minmax()",
       "display: grid; grid-template-columns: minmax(1fr, 2fr)",
       "display: grid; grid-template-columns: minmax(minmax(0, 1fr), 2fr)",
@@ -3316,11 +3340,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       "width: min(100%, nope)",
       "width: min()",
       "width: min",
-      "background: linear-gradient(red, blue)"
+      "background: linear-gradient(red)"
     ]
 
     for style <- invalid_styles do
-      assert style_for("div", style) == {:error, :invalid_document}
+      assert style_for("div", style) == {:error, :invalid_document}, style
     end
   end
 
@@ -3897,7 +3921,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                  %{
                    type: :element,
                    tag: "p",
-                   attributes: %{"style" => "break-before: left"},
+                   attributes: %{"style" => "break-before: sideways"},
                    children: [%{type: :text, text: "Bad"}]
                  }
                ]
@@ -5039,7 +5063,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert inline.style.background_color == {0, 0, 1}
   end
 
-  test "compute recursively resolves custom properties and rejects cycles" do
+  test "compute recursively resolves custom properties and defaults cyclic values" do
     nested =
       style_for!(
         "p",
@@ -5053,10 +5077,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
 
     assert nested.color == {1, 0, 0}
 
-    assert style_for(
-             "p",
-             "--first: var(--second); --second: var(--first); color: var(--first)"
-           ) == {:error, :invalid_document}
+    cyclic = style_for!("p", "--first:var(--second);--second:var(--first);color:var(--first)")
+    assert cyclic.color == {0, 0, 0}
+    assert cyclic._custom_properties["--first"] == nil
+    assert cyclic._custom_properties["--second"] == nil
   end
 
   test "compute cascades custom properties before resolving ordinary declarations" do
@@ -5164,79 +5188,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert second.style.color == {0.2, 0.4, 0.6}
   end
 
-  test "compute gives inline style declarations the highest priority" do
-    dom = %{
-      type: :document,
-      children: [
-        %{
-          type: :element,
-          tag: "style",
-          attributes: %{},
-          children: [%{type: :text, text: "#intro { color: blue; }"}]
-        },
+  test "cascade resolves normal and important inline colors against ID selectors" do
+    cases = [
+      {"normal", "blue", "red", {1, 0, 0}},
+      {"sheet_important", "blue !important", "red", {0, 0, 1}},
+      {"both_important", "blue !important", "red !important", {1, 0, 0}}
+    ]
+
+    css = Enum.map_join(cases, "\n", fn {id, color, _, _} -> "##{id} {color: #{color}}" end)
+
+    style = %{
+      type: :element,
+      tag: "style",
+      attributes: %{},
+      children: [%{type: :text, text: css}]
+    }
+
+    paragraphs =
+      Enum.map(cases, fn {id, _, color, _} ->
         %{
           type: :element,
           tag: "p",
-          attributes: %{"id" => "intro", "style" => "color: red"},
-          children: [%{type: :text, text: "Inline"}]
+          attributes: %{"id" => id, "style" => "color: " <> color},
+          children: [%{type: :text, text: id}]
         }
-      ]
-    }
+      end)
 
-    assert {:ok, styled_tree} = Style.compute(dom, [])
-    [paragraph] = styled_tree.children
+    assert {:ok, styled_tree} =
+             Style.compute(%{type: :document, children: [style | paragraphs]}, [])
 
-    assert paragraph.style.color == {1, 0, 0}
-  end
-
-  test "compute gives important stylesheet declarations priority over normal inline declarations" do
-    dom = %{
-      type: :document,
-      children: [
-        %{
-          type: :element,
-          tag: "style",
-          attributes: %{},
-          children: [%{type: :text, text: "#intro { color: blue !important; }"}]
-        },
-        %{
-          type: :element,
-          tag: "p",
-          attributes: %{"id" => "intro", "style" => "color: red"},
-          children: [%{type: :text, text: "Stylesheet important"}]
-        }
-      ]
-    }
-
-    assert {:ok, styled_tree} = Style.compute(dom, [])
-    [paragraph] = styled_tree.children
-
-    assert paragraph.style.color == {0, 0, 1}
-  end
-
-  test "compute gives important inline declarations priority over important stylesheet declarations" do
-    dom = %{
-      type: :document,
-      children: [
-        %{
-          type: :element,
-          tag: "style",
-          attributes: %{},
-          children: [%{type: :text, text: "#intro { color: blue !important; }"}]
-        },
-        %{
-          type: :element,
-          tag: "p",
-          attributes: %{"id" => "intro", "style" => "color: red !important"},
-          children: [%{type: :text, text: "Inline important"}]
-        }
-      ]
-    }
-
-    assert {:ok, styled_tree} = Style.compute(dom, [])
-    [paragraph] = styled_tree.children
-
-    assert paragraph.style.color == {1, 0, 0}
+    assert Enum.map(styled_tree.children, &{&1.attributes["id"], &1.style.color}) ==
+             Enum.map(cases, fn {id, _, _, expected} -> {id, expected} end)
   end
 
   test "compute applies flex container and item declarations" do
@@ -5297,13 +5279,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
 
   test "flex shorthand resets respect declaration order specificity and importance" do
     for {rules, inline, expected} <- [
-          {".item{flex-basis:80pt;flex-shrink:0;flex:1}", "", {1.0, 1.0, 0.0}},
-          {".item{flex:0 0 80pt;flex:1}", "", {1.0, 1.0, 0.0}},
-          {".item{flex-basis:80pt;flex:1 1}", "", {1.0, 1.0, 0.0}},
-          {".item{flex:0 0 80pt}.item{flex:1}", "", {1.0, 1.0, 0.0}},
-          {"#target{flex:1}.item{flex-basis:80pt;flex-shrink:0}", "", {1.0, 1.0, 0.0}},
-          {".item{flex-basis:80pt;flex-shrink:0}", "flex:1", {1.0, 1.0, 0.0}},
-          {".item{flex:1!important}", "flex-basis:80pt;flex-shrink:0", {1.0, 1.0, 0.0}},
+          {".item{flex-basis:80pt;flex-shrink:0;flex:1}", "", {1.0, 1.0, {:percent, 0.0}}},
+          {".item{flex:0 0 80pt;flex:1}", "", {1.0, 1.0, {:percent, 0.0}}},
+          {".item{flex-basis:80pt;flex:1 1}", "", {1.0, 1.0, {:percent, 0.0}}},
+          {".item{flex:0 0 80pt}.item{flex:1}", "", {1.0, 1.0, {:percent, 0.0}}},
+          {"#target{flex:1}.item{flex-basis:80pt;flex-shrink:0}", "",
+           {1.0, 1.0, {:percent, 0.0}}},
+          {".item{flex-basis:80pt;flex-shrink:0}", "flex:1", {1.0, 1.0, {:percent, 0.0}}},
+          {".item{flex:1!important}", "flex-basis:80pt;flex-shrink:0",
+           {1.0, 1.0, {:percent, 0.0}}},
           {".item{flex-basis:80pt!important;flex-shrink:0!important;flex:1}", "",
            {1.0, 0.0, 80.0}},
           {"#target{flex-basis:80pt;flex-shrink:0}.item{flex:1}", "", {1.0, 0.0, 80.0}},
@@ -5363,7 +5347,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert container.style.row_gap == 4.0
     assert container.style.column_gap == 6.0
     assert container.style.justify_items == :center
-    assert container.style.align_items == :flex_end
+    assert container.style.align_items == :end
     assert container.style.justify_content == :space_between
     assert container.style.align_content == :center
 
@@ -5376,7 +5360,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert second.style.grid_column_start == 1
     assert second.style.grid_row_end == 3
     assert second.style.grid_column_end == 2
-    assert second.style.align_self == :flex_start
+    assert second.style.align_self == :start
   end
 
   test "compute loads data URI PNG and base_url relative JPEG images" do
@@ -5535,7 +5519,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                  %{
                    type: :element,
                    tag: "p",
-                   attributes: %{"style" => "background: linear-gradient(red, blue)"},
+                   attributes: %{"style" => "background: linear-gradient(red)"},
                    children: [%{type: :text, text: "Hello"}]
                  }
                ]
@@ -5552,7 +5536,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                    tag: "style",
                    attributes: %{},
                    children: [
-                     %{type: :text, text: "p { background: linear-gradient(red, blue); }"}
+                     %{type: :text, text: "p { background: linear-gradient(red); }"}
                    ]
                  },
                  %{
@@ -5648,7 +5632,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
              %{
                stage: :css,
                reason: :invalid_css,
-               source: "display: table-row-group"
+               source: "display: invalid-table-role"
              }}} =
              Style.compute_detailed(%{
                type: :document,
@@ -5657,7 +5641,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                    type: :element,
                    tag: "style",
                    attributes: %{},
-                   children: [%{type: :text, text: "body { display: table-row-group; }"}]
+                   children: [%{type: :text, text: "body { display: invalid-table-role; }"}]
                  },
                  %{
                    type: :element,
@@ -5671,7 +5655,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
 
   test "compute_detailed preserves semicolons inside URLs when locating invalid declarations" do
     data_url = "data:image/png;base64,AAAA"
-    invalid_declaration = "display: table-row-group"
+    invalid_declaration = "display: invalid-table-role"
 
     for html <- [
           ~s|<p style="background-image: url(#{data_url}); #{invalid_declaration}">Inline</p>|,
@@ -5687,7 +5671,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
                  line: 1,
                  source: ^invalid_declaration,
                  message:
-                   ~s(line 1: declaration "display: table-row-group" is invalid or unsupported)
+                   ~s(line 1: declaration "display: invalid-table-role" is invalid or unsupported)
                }}} = Style.compute_detailed(dom)
     end
   end
@@ -6100,11 +6084,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       {"display: flex; justify-content: space-around", :justify_content, :space_around},
       {"display: flex; justify-content: space-evenly", :justify_content, :space_evenly},
       {"display: flex; align-items: stretch", :align_items, :stretch},
-      {"display: flex; align-items: start", :align_items, :flex_start},
+      {"display: flex; align-items: start", :align_items, :start},
       {"display: flex; align-self: auto", :align_self, :auto},
       {"display: flex; align-self: stretch", :align_self, :stretch},
-      {"display: flex; align-self: start", :align_self, :flex_start},
-      {"display: flex; align-self: end", :align_self, :flex_end},
+      {"display: flex; align-self: start", :align_self, :start},
+      {"display: flex; align-self: end", :align_self, :end},
       {"display: flex; flex-basis: auto", :flex_basis, :auto},
       {"display: flex; flex: none", :flex_grow, 0.0},
       {"display: flex; flex: auto", :flex_grow, 1.0},
@@ -6120,8 +6104,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       {"display: grid; grid-row-end: 3", :grid_row_end, 3},
       {"display: grid; grid-column: 2", :grid_column_start, 2},
       {"display: grid; justify-items: stretch", :justify_items, :stretch},
-      {"display: grid; justify-items: start", :justify_items, :flex_start},
-      {"display: grid; justify-items: end", :justify_items, :flex_end}
+      {"display: grid; justify-items: start", :justify_items, :start},
+      {"display: grid; justify-items: end", :justify_items, :end}
     ]
 
     Enum.each(assertions, fn {style, key, expected} ->
@@ -6135,30 +6119,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       "display: unknown",
       "flex-direction: sideways",
       "flex-wrap: reverse",
-      "align-items: baseline",
-      "align-self: baseline",
-      "justify-items: baseline",
+      "align-items: second baseline",
+      "align-self: second baseline",
+      "justify-items: second baseline",
       "order: first",
       "flex-grow: -1",
       "flex: 1 1 1pt extra",
       "grid-template-columns: bad",
       "grid-column: 1 / 2 / 3",
-      "grid-area: 1 / 2 / 3",
-      "text-align: justify",
-      "font-weight: 1000",
+      "grid-area: 1 / 2 / 3 / 4 / 5",
+      "text-align: stretch",
+      "font-weight: 1001",
       "font-weight: heavy",
-      "font-style: oblique",
+      "font-style: oblique 100deg",
       "gap: 1pt 2pt 3pt",
       "padding: 1pt 2pt 3pt 4pt 5pt",
       "padding-top: -1pt",
       "width: 2em",
       "width: -10%",
       "height: -1pt",
-      "height: var(--missing)",
       "max-width: nope",
-      "min-height: var(--missing)",
       "min-height: nope",
-      "overflow: scroll",
+      "overflow: drifting",
       "border-top-color: nope",
       "border-color: red nope",
       "border-style: solid nope",
@@ -6170,7 +6152,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
       "vertical-align: sideways",
       "line-break: strict",
       "color: #0000007",
-      "aspect-ratio: 0 / 1",
+      "aspect-ratio: -1 / 1",
       "aspect-ratio: 1 / 2 / 3",
       "border-collapse: maybe",
       "border-spacing: -1pt",
@@ -6185,8 +6167,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
           assert {:ok, computed} = style_for("div", style)
           assert computed.width == 2 * computed.font_size
 
+        "line-break: strict" ->
+          assert {:ok, computed} = style_for("div", style)
+          assert computed.line_break == :strict
+
         _ ->
-          assert style_for("div", style) == {:error, :invalid_document}
+          assert style_for("div", style) == {:error, :invalid_document}, style
       end
     end)
 
@@ -6194,8 +6180,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
              {:ok, style_for!("div", "break-before: auto")}
 
     assert style_for("div", "flex: 1 1 auto") == {:ok, style_for!("div", "flex: 1 1 auto")}
-    assert style_for("div", "grid-template-columns: ") == {:error, :invalid_document}
-    assert style_for("div", "grid-column: x") == {:error, :invalid_document}
+    assert {:ok, recovered} = style_for("div", "grid-template-columns: ")
+    assert Map.get(recovered, :grid_template_columns) == nil
+    assert style_for("div", "grid-column: span -1") == {:error, :invalid_document}
     assert {:ok, missing_font_style} = style_for("div", "font-family: Missing")
     assert missing_font_style.font_family == "DejaVu Sans"
     assert style_for("div", "background-color: nope") == {:error, :invalid_document}
@@ -6337,11 +6324,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     assert style_for!("div", "background-size: 25% 8pt").background_size ==
              {{:percent, 0.25}, 8.0}
 
-    assert style_for!("div", "background-size: min(10pt, 50%)").background_size ==
-             {{:min, [10.0, {:percent, 0.5}]}, :auto}
+    {width, :auto} = style_for!("div", "background-size: min(10pt, 50%)").background_size
 
-    assert style_for!("div", "background-size: min(10pt, 50%) min(8pt, 50%)").background_size ==
-             {{:min, [10.0, {:percent, 0.5}]}, {:min, [8.0, {:percent, 0.5}]}}
+    assert {:ok, 10.0} =
+             NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(width, 100, %{})
+
+    assert {:ok, 5.0} =
+             NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(width, 10, %{})
+
+    {width, height} =
+      style_for!("div", "background-size: min(10pt, 50%) min(8pt, 50%)").background_size
+
+    assert {:ok, 10.0} =
+             NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(width, 100, %{})
+
+    assert {:ok, 8.0} =
+             NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(height, 100, %{})
 
     assert style_for!("div", "background-repeat: repeat").background_repeat == :repeat
     assert style_for!("div", "background-repeat: repeat-x").background_repeat == :repeat_x
@@ -6374,8 +6372,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyleTest do
     for invalid <- [
           "background-image: gradient(red, blue)",
           "background-size: auto auto auto",
-          "background-repeat: space",
-          "position: fixed",
+          "background-repeat: space invalid",
+          "position: floating",
           "z-index: front",
           "object-fit: invalid",
           "object-position: nowhere",

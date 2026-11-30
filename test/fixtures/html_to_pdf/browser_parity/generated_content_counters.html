@@ -2,7 +2,10 @@
 <html>
   <head>
     <meta charset="utf-8">
+    <title>Printed metadata title</title>
     <style>
+      head, title { display:block; }
+      title { position:absolute; left:30pt; top:590pt; font:10pt/13pt "DejaVu Sans"; }
       html, body { margin: 0; padding: 0; }
       body {
         font-family: "DejaVu Sans", Arial, sans-serif;
@@ -36,6 +39,17 @@
         content: "A/*B*/C } { , \"quoted\"; tail ";
         color: #7c3aed;
       }
+      @counter-style binary { system:numeric; symbols:'0' '1'; suffix:') '; range:-8 8; negative:'(' ')'; }
+      @counter-style bracket { system:fixed; symbols:'A'; prefix:'['; suffix:']'; }
+      @counter-style padded { system:extends decimal-leading-zero; suffix:')'; }
+      @counter-style repeated { system:symbolic; symbols:'a' 'b'; }
+      @counter-style zero-fixed { system:FIXED; symbols:'X'; pad:'0' 3; suffix:' '; }
+      .publishing { counter-reset:chapter 2; margin:6pt 0; }
+      .publishing::before { content:counter(chapter,binary) ' / ' counter(chapter,repeated) ' '; }
+      .nested { counter-reset:chapter 3; }
+      .nested::before { content:counters(chapter,'.') ' '; }
+      .marker::marker { content:'Item: '; color:#1d4ed8; }
+      .missing::before { content:attr(data-title raw-string,'Fallback') ' '; }
     </style>
   </head>
   <body>
@@ -55,6 +69,12 @@
         <p class="counter-item">outer item resumes</p>
       </section>
       <p title='a b,c"d'>quoted CSS syntax</p>
+      <div class="publishing">Custom counter styles <div class="nested">Nested scope</div></div>
+      <ol><li class="marker">Authored marker</li></ol>
+      <div class="missing">Attribute content</div>
+      <ol style="list-style:bracket inside"><li>First bracket</li><li>Fallback bracket</li></ol>
+      <ol style="list-style:padded inside"><li>Inherited pad</li></ol>
+      <ol style="list-style:zero-fixed inside"><li>Zero padded</li></ol>
     </main>
   </body>
 </html>

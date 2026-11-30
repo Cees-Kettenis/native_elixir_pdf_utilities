@@ -81,14 +81,14 @@ defmodule ManualWeb.OpenApi do
             upload_operation(
               "Merge two or more uploaded PDFs",
               %{
-                "pdfs" => %{
+                "pdfs[]" => %{
                   "type" => "array",
                   "minItems" => 2,
                   "items" => %{"type" => "string", "format" => "binary"}
                 },
                 "disposition" => disposition_schema()
               },
-              ["pdfs"],
+              ["pdfs[]"],
               "application/pdf"
             )
         },
@@ -249,7 +249,7 @@ defmodule ManualWeb.OpenApi do
         "/html-to-pdf" => %{
           "post" =>
             upload_operation(
-              "Render uploaded or pasted HTML as PDF",
+              "Render uploaded or pasted HTML as PDF. An uploaded file takes precedence.",
               %{
                 "html_file" => %{"type" => "string", "format" => "binary"},
                 "html" => %{"type" => "string"},
@@ -272,6 +272,15 @@ defmodule ManualWeb.OpenApi do
               ["page_size", "orientation"],
               "application/pdf"
             )
+            |> put_in(["requestBody", "content", "multipart/form-data", "schema", "anyOf"], [
+              %{"required" => ["html_file"]},
+              %{"required" => ["html"], "properties" => %{"html" => %{"pattern" => "\\S"}}}
+            ])
+            |> put_in(["responses", "422"], %{
+              "description" =>
+                "Missing HTML source, invalid form options, or rendering diagnostic",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
         },
         "/outlines" => %{
           "post" =>
@@ -356,6 +365,14 @@ defmodule ManualWeb.OpenApi do
               [],
               "text/html"
             )
+            |> put_in(["requestBody", "content", "multipart/form-data", "schema", "anyOf"], [
+              %{"required" => ["pdf"]},
+              %{"required" => ["source"], "properties" => %{"source" => %{"pattern" => "\\S"}}}
+            ])
+            |> put_in(["responses", "422"], %{
+              "description" => "Missing tokenizer input or a tokenization diagnostic",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
         }
       }
     }

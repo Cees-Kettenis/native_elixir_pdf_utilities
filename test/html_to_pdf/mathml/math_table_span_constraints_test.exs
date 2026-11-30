@@ -1,6 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
-  use ExUnit.Case
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits, Text}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     Font,
@@ -18,8 +18,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
   }
 
   setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
     {:ok, registry} = Font.load_registry(system_font_discovery: false)
     {:ok, _, font} = Font.resolve("math", 400, :normal, registry)
 
@@ -34,139 +32,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
     }
 
     {:ok, style: style}
-  end
-
-  defp node(tag, children, style, attributes \\ %{}) do
-    %{
-      type: :element,
-      namespace: :mathml,
-      tag: tag,
-      attributes: attributes,
-      children: children,
-      style: style
-    }
-  end
-
-  defp cell(text, style, attributes \\ %{}, dimensions \\ %{}) do
-    content = node("mn", [%{type: :text, text: text, style: style}], %{style | display: :inline})
-
-    node(
-      "mtd",
-      [content],
-      Map.merge(style, %{display: :table_cell, text_align: :center}) |> Map.merge(dimensions),
-      attributes
-    )
-  end
-
-  defp table(rows, style),
-    do: node("mtable", Enum.map(rows, &node("mtr", &1, %{style | display: :table_row})), style)
-
-  defp geometry(table) do
-    assert {:ok, prepared} = MathLayoutValidator.prepare_element(table, %{})
-    # Use complete real measured content from the same selected-font preparation.
-    measured =
-      Enum.map(table.children, fn row ->
-        Enum.map(row.children, fn cell ->
-          anonymous = %{
-            cell
-            | tag: "mrow",
-              style: MathLayoutValidator.anonymous_box_style(cell.style)
-          }
-
-          assert {:ok, measured} = MathLayout.measure(anonymous)
-          measured
-        end)
-      end)
-
-    assert {:ok, geometry} = MathTableValidator.prepare_geometry(prepared, measured)
-    {prepared, measured, geometry}
-  end
-
-  test "spanning-only columns allocate preferred widths without duplicating content", %{
-    style: style
-  } do
-    source = table([[cell("123456", style, %{"columnspan" => "2"})]], style)
-    {_prepared, _measured, result} = geometry(source)
-    assert length(result.columns) == 2
-    assert_in_delta Enum.sum(Enum.map(result.columns, & &1.width)), result.width, 1.0e-9
-    assert {:ok, measured} = MathLayout.measure(source)
-    assert measured.actual_text == "123456"
-    assert length(measured.glyphs) == 6
-  end
-
-  test "row spans use shared baseline allocation and preserve authored row order", %{style: style} do
-    source =
-      table(
-        [
-          [cell("1", style, %{"rowspan" => "2"}, %{height: 80.0}), cell("2", style)],
-          [cell("3", style)]
-        ],
-        style
-      )
-
-    {prepared, _measured, result} = geometry(source)
-    assert Enum.map(hd(prepared.rows), & &1.column) == [0, 1]
-    assert hd(List.last(prepared.rows)).column == 1
-    assert hd(hd(prepared.rows)).rowspan == 2
-    assert result.ascent + result.descent >= 80
-    assert hd(result.cells).content_ascent + hd(result.cells).content_descent >= 80
-    assert {:ok, measured} = MathLayout.measure(source)
-    assert measured.actual_text == "123"
-    assert length(measured.glyphs) == 3
-  end
-
-  test "explicit table and cell constraints allocate geometry before decoration", %{style: style} do
-    source =
-      table(
-        [[cell("1", style, %{}, %{width: 60.0, height: 30.0}), cell("2", style)]],
-        Map.merge(style, %{width: 120.0, height: 60.0})
-      )
-
-    {_prepared, _measured, result} = geometry(source)
-    assert_in_delta result.width, 120, 1.0e-9
-    assert_in_delta result.ascent + result.descent, 60, 1.0e-9
-    assert_in_delta hd(result.cells).content_width, 60, 1.0e-9
-    assert_in_delta List.last(result.cells).content_width, 60, 1.0e-9
-    assert {:ok, measured} = MathLayout.measure(source)
-    assert_in_delta measured.width, 120, 1.0e-9
-    assert measured.actual_text == "12"
-  end
-
-  test "cell border-box constraints and min expressions use shared CSS sizing", %{style: style} do
-    edges = %{top: 2.0, right: 2.0, bottom: 2.0, left: 2.0}
-
-    source =
-      table(
-        [[cell("1", style, %{}, %{width: 40.0, padding: edges, box_sizing: :border_box})]],
-        Map.merge(style, %{width: {:min, [80.0, 100.0]}, min_width: 50.0, max_width: 90.0})
-      )
-
-    {_prepared, _measured, result} = geometry(source)
-    assert_in_delta result.width, 80, 1.0e-9
-    assert_in_delta hd(result.cells).content_width, 76, 1.0e-9
-  end
-
-  test "definite matrix percentage basis resolves table and cell constraints", %{style: style} do
-    source =
-      table(
-        [[cell("1", style, %{}, %{width: {:percent, 0.25}}), cell("2", style)]],
-        Map.put(style, :width, {:percent, 1.0})
-      )
-
-    assert {:ok, intrinsic} = MathLayout.measure(source)
-    assert intrinsic.width < 200
-    assert {:ok, definite} = MathLayout.measure(source, %{available_inline_size: 200.0})
-    assert_in_delta definite.width, 200, 1.0e-9
-    assert definite.actual_text == "12"
-
-    for invalid <- [-1, :auto, {:percent, 1.0}, "200", Limits.get(:max_css_numeric_magnitude) + 1] do
-      assert {:error, {reason, diagnostic}} =
-               MathLayout.measure(source, %{available_inline_size: invalid})
-
-      assert diagnostic.reason == reason and diagnostic.stage == :layout
-      assert diagnostic.operation in [:measure_math, :validate_css_size]
-      assert diagnostic.message != ""
-    end
   end
 
   test "block percentage matrices remeasure at nested container width and preserve source" do
@@ -202,64 +67,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
 
     assert {:error, {_, diagnostic}} = MathLayout.resolve_block_flow([atom], nil)
     assert diagnostic.message =~ "definite"
-  end
-
-  test "block width dependency excludes independently sized equations and diagnoses bad source",
-       %{style: style} do
-    assert {:ok, false} =
-             MathTableValidator.prepare_block_flow_dependency(table([[cell("1", style)]], style))
-
-    assert {:ok, true} =
-             MathTableValidator.prepare_block_flow_dependency(
-               table(
-                 [[cell("1", style)]],
-                 Map.put(style, :min_width, {:min, [100.0, {:percent, 0.5}]})
-               )
-             )
-
-    for source <- [
-          %{},
-          %{type: :element, children: [%{}]},
-          %{type: :element, children: [cell("1", style) | :bad]}
-        ] do
-      assert {:error, {reason, diagnostic}} =
-               MathTableValidator.prepare_block_flow_dependency(source)
-
-      assert diagnostic.reason == reason and diagnostic.source == "math"
-    end
-
-    html = "<math display='block'><mn>1</mn></math>"
-    assert {:ok, dom} = HtmlParser.parse_detailed(html)
-
-    assert {:ok, %{children: [math]}} =
-             ResourceContext.run([], HtmlValidator.new_image_budget(), fn _ ->
-               Style.compute_detailed(dom, system_font_discovery: false)
-             end)
-
-    assert math.style._math_flow_requires_inline_size == false
-    refute Map.has_key?(hd(math.children), :_math_layout_source)
-  end
-
-  test "invalid prepared sizes and forged span placements diagnose in validators", %{style: style} do
-    for invalid <- [-1, {:percent, -1}, {:min, [10 | :bad]}, {:min, [:auto]}, {:min, [nil]}] do
-      assert {:error, {reason, diagnostic}} =
-               MathLayout.measure(table([[cell("1", style)]], Map.put(style, :width, invalid)))
-
-      assert reason == diagnostic.reason and diagnostic.stage == :layout
-      assert diagnostic.source == "mtable"
-    end
-
-    source = table([[cell("1", style, %{"columnspan" => "2"})]], style)
-    {prepared, measured, _} = geometry(source)
-    cell = hd(hd(prepared.rows))
-
-    assert {:error, {_, diagnostic}} =
-             MathTableValidator.prepare_geometry(
-               %{prepared | rows: [[%{cell | column: 1}]]},
-               measured
-             )
-
-    assert diagnostic.source == "mtd" and diagnostic.message =~ "nonoverlapping"
   end
 
   test "nested percentage matrices keep an indefinite anonymous Math row basis" do
@@ -342,14 +149,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
     assert diagnostic.operation == :measure_math and diagnostic.stage == :layout
   end
 
-  test "wide spans reserve redistribution work before allocation", %{style: style} do
-    source = table([[cell("1", style, %{"columnspan" => "100"})]], style)
-    Limits.install(Map.put(Limits.effective(), :max_table_grid_work, 400))
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = MathLayout.measure(source)
-    assert diagnostic.reason == :resource_limit_exceeded and diagnostic.stage == :layout
-    assert diagnostic.message =~ "max_table_grid_work"
-  end
-
   test "authored cell identity survives span preparation and decorated paint" do
     html =
       "<math><mtable><mtr id='row'><mtd id='wide' columnspan='2' style='background:lightblue'><mn>123</mn></mtd></mtr></mtable></math>"
@@ -417,5 +216,246 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsTest do
 
     assert {:ok, pdf} = HtmlToPdf.render(html, system_font_discovery: false)
     assert {:ok, "123456"} = Text.extract(pdf, layout: false)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.MathTableSpanConstraintsGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Limits}
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.{
+    Font,
+    HtmlParser,
+    MathLayout,
+    ResourceContext,
+    Style
+  }
+
+  alias NativeElixirPdfUtilities.Validators.{
+    HtmlValidator,
+    MathLayoutValidator,
+    MathTableValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    {:ok, registry} = Font.load_registry(system_font_discovery: false)
+    {:ok, _, font} = Font.resolve("math", 400, :normal, registry)
+
+    style = %{
+      display: :inline_table,
+      font_size: 20.0,
+      font_face: font,
+      color: {0, 0, 0},
+      line_height: 24.0,
+      math_style: :compact,
+      text_transform: :none
+    }
+
+    {:ok, style: style}
+  end
+
+  test "spanning-only columns allocate preferred widths without duplicating content", %{
+    style: style
+  } do
+    source = table([[cell("123456", style, %{"columnspan" => "2"})]], style)
+    {_prepared, _measured, result} = geometry(source)
+    assert length(result.columns) == 2
+    assert_in_delta Enum.sum(Enum.map(result.columns, & &1.width)), result.width, 1.0e-9
+    assert {:ok, measured} = MathLayout.measure(source)
+    assert measured.actual_text == "123456"
+    assert length(measured.glyphs) == 6
+  end
+
+  test "row spans use shared baseline allocation and preserve authored row order", %{style: style} do
+    source =
+      table(
+        [
+          [cell("1", style, %{"rowspan" => "2"}, %{height: 80.0}), cell("2", style)],
+          [cell("3", style)]
+        ],
+        style
+      )
+
+    {prepared, _measured, result} = geometry(source)
+    assert Enum.map(hd(prepared.rows), & &1.column) == [0, 1]
+    assert hd(List.last(prepared.rows)).column == 1
+    assert hd(hd(prepared.rows)).rowspan == 2
+    assert result.ascent + result.descent >= 80
+    assert hd(result.cells).content_ascent + hd(result.cells).content_descent >= 80
+    assert {:ok, measured} = MathLayout.measure(source)
+    assert measured.actual_text == "123"
+    assert length(measured.glyphs) == 3
+  end
+
+  test "explicit table and cell constraints allocate geometry before decoration", %{style: style} do
+    source =
+      table(
+        [[cell("1", style, %{}, %{width: 60.0, height: 30.0}), cell("2", style)]],
+        Map.merge(style, %{width: 120.0, height: 60.0})
+      )
+
+    {_prepared, _measured, result} = geometry(source)
+    assert_in_delta result.width, 120, 1.0e-9
+    assert_in_delta result.ascent + result.descent, 60, 1.0e-9
+    assert_in_delta hd(result.cells).content_width, 60, 1.0e-9
+    assert_in_delta List.last(result.cells).content_width, 60, 1.0e-9
+    assert {:ok, measured} = MathLayout.measure(source)
+    assert_in_delta measured.width, 120, 1.0e-9
+    assert measured.actual_text == "12"
+  end
+
+  test "cell border-box constraints and min expressions use shared CSS sizing", %{style: style} do
+    edges = %{top: 2.0, right: 2.0, bottom: 2.0, left: 2.0}
+
+    source =
+      table(
+        [[cell("1", style, %{}, %{width: 40.0, padding: edges, box_sizing: :border_box})]],
+        Map.merge(style, %{width: {:min, [80.0, 100.0]}, min_width: 50.0, max_width: 90.0})
+      )
+
+    {_prepared, _measured, result} = geometry(source)
+    assert_in_delta result.width, 80, 1.0e-9
+    assert_in_delta hd(result.cells).content_width, 76, 1.0e-9
+  end
+
+  test "definite matrix percentage basis resolves table and cell constraints", %{style: style} do
+    source =
+      table(
+        [[cell("1", style, %{}, %{width: {:percent, 0.25}}), cell("2", style)]],
+        Map.put(style, :width, {:percent, 1.0})
+      )
+
+    assert {:ok, intrinsic} = MathLayout.measure(source)
+    assert intrinsic.width < 200
+    assert {:ok, definite} = MathLayout.measure(source, %{available_inline_size: 200.0})
+    assert_in_delta definite.width, 200, 1.0e-9
+    assert definite.actual_text == "12"
+
+    for invalid <- [-1, :auto, {:percent, 1.0}, "200", Limits.get(:max_numeric_magnitude) + 1] do
+      assert {:error, {reason, diagnostic}} =
+               MathLayout.measure(source, %{available_inline_size: invalid})
+
+      assert diagnostic.reason == reason and diagnostic.stage == :layout
+      assert diagnostic.operation in [:measure_math, :validate_css_size]
+      assert diagnostic.message != ""
+    end
+  end
+
+  test "block width dependency excludes independently sized equations and diagnoses bad source",
+       %{style: style} do
+    assert {:ok, false} =
+             MathTableValidator.prepare_block_flow_dependency(table([[cell("1", style)]], style))
+
+    assert {:ok, true} =
+             MathTableValidator.prepare_block_flow_dependency(
+               table(
+                 [[cell("1", style)]],
+                 Map.put(style, :min_width, {:min, [100.0, {:percent, 0.5}]})
+               )
+             )
+
+    for source <- [
+          %{},
+          %{type: :element, children: [%{}]},
+          %{type: :element, children: [cell("1", style) | :bad]}
+        ] do
+      assert {:error, {reason, diagnostic}} =
+               MathTableValidator.prepare_block_flow_dependency(source)
+
+      assert diagnostic.reason == reason and diagnostic.source == "math"
+    end
+
+    html = "<math display='block'><mn>1</mn></math>"
+    assert {:ok, dom} = HtmlParser.parse_detailed(html)
+
+    assert {:ok, %{children: [math]}} =
+             ResourceContext.run([], HtmlValidator.new_image_budget(), fn _ ->
+               Style.compute_detailed(dom, system_font_discovery: false)
+             end)
+
+    assert math.style._math_flow_requires_inline_size == false
+    refute Map.has_key?(hd(math.children), :_math_layout_source)
+  end
+
+  test "invalid prepared sizes and forged span placements diagnose in validators", %{style: style} do
+    for invalid <- [-1, {:percent, -1}, {:min, [10 | :bad]}, {:min, [:auto]}, {:min, [nil]}] do
+      assert {:error, {reason, diagnostic}} =
+               MathLayout.measure(table([[cell("1", style)]], Map.put(style, :width, invalid)))
+
+      assert reason == diagnostic.reason and diagnostic.stage == :layout
+      assert diagnostic.source == "mtable"
+    end
+
+    source = table([[cell("1", style, %{"columnspan" => "2"})]], style)
+    {prepared, measured, _} = geometry(source)
+    cell = hd(hd(prepared.rows))
+
+    assert {:error, {_, diagnostic}} =
+             MathTableValidator.prepare_geometry(
+               %{prepared | rows: [[%{cell | column: 1}]]},
+               measured
+             )
+
+    assert diagnostic.source == "mtd" and diagnostic.message =~ "nonoverlapping"
+  end
+
+  test "wide spans reserve redistribution work before allocation", %{style: style} do
+    source = table([[cell("1", style, %{"columnspan" => "100"})]], style)
+    {prepared, measured, _} = geometry(source)
+    Limits.install(Map.put(Limits.effective(), :max_work, 400))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             MathTableValidator.prepare_geometry(prepared, measured)
+
+    assert diagnostic.reason == :resource_limit_exceeded and diagnostic.stage == :layout
+    assert diagnostic.message =~ "max_work"
+  end
+
+  defp node(tag, children, style, attributes \\ %{}) do
+    %{
+      type: :element,
+      namespace: :mathml,
+      tag: tag,
+      attributes: attributes,
+      children: children,
+      style: style
+    }
+  end
+
+  defp cell(text, style, attributes \\ %{}, dimensions \\ %{}) do
+    content = node("mn", [%{type: :text, text: text, style: style}], %{style | display: :inline})
+
+    node(
+      "mtd",
+      [content],
+      Map.merge(style, %{display: :table_cell, text_align: :center}) |> Map.merge(dimensions),
+      attributes
+    )
+  end
+
+  defp table(rows, style),
+    do: node("mtable", Enum.map(rows, &node("mtr", &1, %{style | display: :table_row})), style)
+
+  defp geometry(table) do
+    assert {:ok, prepared} = MathLayoutValidator.prepare_element(table, %{})
+    # Use complete real measured content from the same selected-font preparation.
+    measured =
+      Enum.map(table.children, fn row ->
+        Enum.map(row.children, fn cell ->
+          anonymous = %{
+            cell
+            | tag: "mrow",
+              style: MathLayoutValidator.anonymous_box_style(cell.style)
+          }
+
+          assert {:ok, measured} = MathLayout.measure(anonymous)
+          measured
+        end)
+      end)
+
+    assert {:ok, geometry} = MathTableValidator.prepare_geometry(prepared, measured)
+    {prepared, measured, geometry}
   end
 end

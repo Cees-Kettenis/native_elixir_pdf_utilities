@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.MathCssTableCompositionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, ResourceContext, Style}
@@ -137,7 +137,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathCssTableCompositionTest do
       <mtd><mn>34</mn></mtd></mtr></mtable></math>
       """
 
-      assert {:ok, pdf} = HtmlToPdf.render(html, system_font_discovery: false)
+      assert {:ok, pdf} =
+               HtmlToPdf.render(html, system_font_discovery: false, compress_streams: false)
+
       assert {:ok, text} = Text.extract(pdf, layout: false)
       assert text == "3412"
       assert {:ok, document} = Text.extract_spans(pdf)
@@ -244,6 +246,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathCssTableCompositionTest do
   test "fixed clipped cells constrain actual URI annotation geometry" do
     html =
       "<style>html,body{margin:0}</style><math><mtable style='table-layout:fixed;width:30pt;border-spacing:0'><mtr><mtd style='padding:0;overflow:hidden'><mtext><a href='https://matrix.test/clip'>123456789</a></mtext></mtd></mtr></mtable></math>"
+
+    assert {:ok, box} = measured(html)
+
+    native =
+      for %{kind: :native, box: %{type: :drawing_group} = group} <- box.drawing_items, do: group
+
+    assert [group] = native
+
+    assert [
+             %{
+               type: :glyph_group,
+               x: group_x,
+               boxes: [%{type: :text, x: text_x, text: "123456789"}]
+             }
+           ] = group.boxes
+
+    assert group_x == 0.0 and text_x == 0.0
 
     assert {:ok, pdf} = HtmlToPdf.render(html, system_font_discovery: false)
     assert {:ok, document} = Reader.read_validated(pdf)

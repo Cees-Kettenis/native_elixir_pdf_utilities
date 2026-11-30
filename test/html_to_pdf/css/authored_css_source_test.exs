@@ -1,7 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.HtmlToPdf.{CssParser, HtmlParser, Style}
 
   alias NativeElixirPdfUtilities.Validators.{
@@ -10,12 +9,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
     CssReferenceValidator,
     HtmlValidator
   }
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "all media rules retain repeated original declaration spans across comments" do
     css =
@@ -64,7 +57,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
 
   test "matched cross-rule inherited failures identify the declaration without replay" do
     css =
-      "/* untouched */html { --bad:bananas }\np {width:3pt}\n@media print { p.target { width/**/:var(--bad); } }"
+      "/* untouched */html { --bad:inline math }\np {width:3pt}\n@media print { p.target { display/**/:var(--bad); } }"
 
     assert {:ok, dom} = HtmlParser.parse_document_detailed("<p class='target'>Text</p>")
     budget = HtmlValidator.new_css_budget()
@@ -73,12 +66,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
              Style.with_source_style_contexts(dom, [css], budget, fn _, _, _ -> :ok end)
 
     assert diagnostic.stage == :css and diagnostic.reason == :invalid_css
-    assert diagnostic.source == "width/**/:var(--bad)"
+    assert diagnostic.source == "display/**/:var(--bad)"
     assert diagnostic.line == 3 and diagnostic.column == 27
     assert diagnostic.operation == :source_style_contexts
     # Existing original html/head/body/p custom contexts plus the two p values.
     # Mapping the failure does not resolve the failed value a second time.
-    assert :atomics.get(budget, 1) == 45
+    assert :atomics.get(budget, 1) == 80
   end
 
   test "unmatched and inactive inherited values remain explicit without invented context" do
@@ -113,12 +106,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
     assert prepared.font_faces == []
     assert [font] = prepared.authored_fonts
     refute font.active
-    assert font.face.sources == ["first.ttf", ~S|a\2c b.otf|]
+    assert font.face.sources == ["skip.woff2", "first.ttf", ~S|a\2c b.otf|]
 
     assert Enum.map(font.candidates, & &1.role) == [
              :superseded,
              :unsupported,
-             :unsupported,
+             :fallback_candidate,
              :fallback_candidate,
              :fallback_candidate
            ]
@@ -189,20 +182,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
 
     assert {:error, {:invalid_css, font_error}} =
              CssParser.prepare_source_stylesheet(
-               "@media screen{@font-face{font-family:X;src:url(x.woff2)}}"
+               "@media screen{@font-face{font-family:X;src:url(x.woff3)}}"
              )
 
-    assert font_error.source == "src:url(x.woff2)"
+    assert font_error.source == "src:url(x.woff3)"
 
     assert {:error, {:invalid_css, page_error}} =
              CssParser.prepare_source_stylesheet("@media screen{@page{margin:bananas}}")
 
     assert page_error.source == "margin:bananas"
 
-    assert {:error, {:invalid_css, syntax_error}} =
-             CssParser.prepare_source_stylesheet("@media screen{p{broken}}")
-
-    assert syntax_error.stage == :css
+    assert {:ok, recovered} = CssParser.prepare_source_stylesheet("@media screen{p{broken}}")
+    assert hd(recovered.authored_rules).declarations == []
 
     assert {:ok, nested} =
              CssParser.prepare_source_stylesheet("@media print{@media print{p{color:red}}}")
@@ -213,8 +204,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
 
   test "original grammar and reference failures retain precise source details" do
     for {css, source, line, column} <- [
-          {"/* first */\n@media screen{@font-face{font-family X;src:url(x.ttf)}}",
-           "font-family X", 2, 26},
+          {"/* first */\n@media screen{@font-face{font-family:X;font-style:wrong;src:url(x.ttf)}}",
+           "font-style:wrong", 2, 40},
           {"/* first */\n@font-face{font-family:X}", "@font-face{font-family:X}", 2, 1},
           {"/* first */\np{background-image:url()}", "url()", 2, 20}
         ] do
@@ -263,46 +254,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
     for {css, snippet, column} <- [
           {"@font-face{font-family:X;font-style:italic!important;font-style:normal;src:url(x.ttf)}",
            "font-style:italic!important", 26},
-          {"@font-face{font-family:X;src:url(x.ttf);src:url(x.woff2)}", "src:url(x.woff2)", 41}
+          {"@font-face{font-family:X;src:url(x.ttf);src:url(x.woff3)}", "src:url(x.woff3)", 41}
         ] do
       assert {:error, {:invalid_css, diagnostic}} = CssParser.prepare_source_stylesheet(css)
       assert diagnostic.source == snippet and diagnostic.line == 1 and diagnostic.column == column
     end
   end
 
-  test "authored source work stays in the enclosing invocation budget" do
-    css = "p{color:red}"
-    assert {:ok, _} = CssParser.prepare_source_stylesheet(css)
-
-    Limits.install(
-      Map.put(
-        Limits.effective(),
-        :max_aggregate_css_source_bytes,
-        byte_size(css) + byte_size("color:red")
-      )
-    )
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.with_render_budget(fn ->
-               assert {:ok, _} = CssParser.prepare_source_stylesheet(css)
-               CssParser.prepare_source_stylesheet(css)
-             end)
-
-    assert diagnostic.message =~ "max_aggregate_css_source_bytes"
-    assert diagnostic.stage == :css
-    Limits.install(Map.put(Limits.effective(), :max_css_work, 1))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             CssParser.prepare_source_stylesheet(css)
-
-    assert diagnostic.message =~ "max_css_work"
-  end
-
   test "superseded supported font values use the existing responsible descriptor rules" do
     for {property, bad, good} <- [
           {"font-family", "''", "X"},
-          {"font-weight", "950", "400"},
-          {"font-style", "oblique", "normal"}
+          {"font-weight", "1001", "400"},
+          {"font-style", "oblique 100deg", "normal"}
         ] do
       declarations = [
         {"font-family", "X"},
@@ -414,9 +377,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
              diagnostic.column == 3
 
     assert {:error, {:invalid_css, diagnostic}} =
-             CssParser.prepare_source_stylesheet("@media screen{@page{margin:1pt;\n  margin}}")
+             CssParser.prepare_source_stylesheet(
+               "@media screen{@page{margin:1pt;\n  margin:bananas}}"
+             )
 
-    assert diagnostic.source == "margin" and diagnostic.line == 2 and diagnostic.column == 3
+    assert diagnostic.source == "margin:bananas" and diagnostic.line == 2 and
+             diagnostic.column == 3
   end
 
   test "escaped URL function names and inline fallbacks cannot hide executable original references" do
@@ -507,6 +473,52 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
     assert hd(record.references).source.text == ~S|u\72l(&quot;/missing.png&quot;)|
     assert hd(result.source_obligations.declaration_contexts).status == :unresolved
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.HtmlToPdf.{CssParser}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    CssReferenceValidator,
+    HtmlValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "authored source work stays in the enclosing invocation budget" do
+    css = "p{color:red}"
+    assert {:ok, _} = CssParser.prepare_source_stylesheet(css)
+
+    Limits.install(
+      Map.put(
+        Limits.effective(),
+        :max_input_bytes,
+        byte_size(css) + byte_size("color:red")
+      )
+    )
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.with_render_budget(fn ->
+               assert {:ok, _} = CssParser.prepare_source_stylesheet(css)
+               CssParser.prepare_source_stylesheet(css)
+             end)
+
+    assert diagnostic.message =~ "max_input_bytes"
+    assert diagnostic.stage == :css
+    Limits.install(Map.put(Limits.effective(), :max_work, 1))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             CssParser.prepare_source_stylesheet(css)
+
+    assert diagnostic.message =~ "max_work"
+  end
 
   test "source reference failures use grapheme columns and share cumulative pre-scan limits" do
     source = "--x:'é🙂';\r\n  --y:u\\72l('javascript:run()')"
@@ -523,10 +535,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AuthoredCssSourceTest do
     assert {:error, {:invalid_css, _}} = CssReferenceValidator.scan("url ('x.png')")
     limits = Limits.effective()
     good = "url('safe.png')"
-    Limits.install(Map.put(limits, :max_css_work, 4 * byte_size(good) - 1))
+    Limits.install(Map.put(limits, :max_work, 4 * byte_size(good) - 1))
     assert {:error, {:resource_limit_exceeded, diagnostic}} = CssReferenceValidator.scan(good)
-    assert diagnostic.message =~ "max_css_work" and diagnostic.stage == :css
-    Limits.install(Map.put(limits, :max_css_work, 4 * byte_size(good) + 1))
+    assert diagnostic.message =~ "max_work" and diagnostic.stage == :css
+    Limits.install(Map.put(limits, :max_work, 4 * byte_size(good) + 1))
 
     assert {:error, {:resource_limit_exceeded, _}} =
              HtmlValidator.with_render_budget(fn ->

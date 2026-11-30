@@ -50,7 +50,9 @@ Operation labels can differ from function names, such as `:stamp_text` or `:read
 ## Forms and attachments
 
 Form and attachment operations use the same error tuple. Diagnostics identify
-the module and operation. Field write errors include the field name in `:source`.
+the module and operation. A write error for a recognized field can include its
+name in `:source`. For `:unknown_form_field`, compare the requested names with
+the names returned by `Forms.fields/1`.
 
 | Reason | Action |
 | --- | --- |
@@ -78,7 +80,7 @@ Use these modules for application work and untrusted input:
 | Render HTML | `HtmlToPdf` |
 | Inspect PDFs | `Info`, `Text` |
 | Edit PDFs | `Merge`, `Transform`, `Split`, `Stamp`, `Outlines`, `Forms`, `Attachments` |
-| Check resource policy | `Limits.defaults/0`, `Limits.effective/0` |
+| Check resource policy | `Limits.defaults/0`, `Limits.effective/0`, `Limits.fetch/1`, `Limits.fetch/2` |
 
 Document operations validate their inputs. Ordinary file I/O failures also return
 diagnostics. Successful processing does not mean a PDF is safe to open.
@@ -93,8 +95,8 @@ Breaking changes require a new major version.
 | --- | --- |
 | `Pdf.Reader` | Reads validated PDF objects and resolves references |
 | HTML/CSS, style, layout, pagination, font and writer stages | Use validated output from the preceding stage |
-| `PdfWriter.render/2` | Validates pages, drawings and font fields. Supply approved, parsed TrueType fonts; it does not decode font files |
-| Writer font bounds | Metrics must fit TrueType integer fields. PDF permits at most 65,535 nonzero CIDs |
+| `PdfWriter.render/2` | Validates pages, drawings and font fields. Supply prepared font faces, including TrueType and OpenType CFF. Decode font files during font preparation |
+| Writer font bounds | TrueType metrics must fit the encoded integer fields. PDF permits at most 65,535 nonzero CIDs |
 | `Tokenizer.new/1` | Takes a binary and returns state directly. Token-reading functions return lexical diagnostics |
 | Font measurement/encoding helpers | Require valid inputs. Invalid constructor/helper arguments are programming errors |
 
@@ -107,8 +109,19 @@ For detailed errors, use:
 | CSS declarations | `CssParser.parse_declarations_detailed/1` |
 | Style | `Style.compute_detailed/2` |
 
-Convenience parser and style functions return reason atoms. `Layout.layout/2`
-does too. `HtmlToPdf.render/2` converts pipeline failures to diagnostics.
+Convenience parser and style functions return reason atoms. With
+`Layout.layout/2`, match both error shapes. For example:
+
+```elixir
+case Layout.layout(styled, options) do
+  {:ok, layout} -> {:ok, layout}
+  {:error, {_reason, %{message: message}}} -> {:error, message}
+  {:error, reason} when is_atom(reason) -> {:error, Atom.to_string(reason)}
+end
+```
+
+Invalid layout arguments can return a reason atom. Resource-limit failures
+include a diagnostic. `HtmlToPdf.render/2` converts pipeline failures to diagnostics.
 
 ### Internal modules
 

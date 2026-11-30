@@ -86,6 +86,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewportTest do
              [authorization_root: "/tmp", base_url: "/tmp"]
   end
 
+  test "literal text wrapper fits the remaining input capacity before escaping" do
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator, as: Budget
+    size = byte_size("<pre>\n&amp;&lt;&gt;&quot;</pre>")
+
+    ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
+      Budget.with_budget(fn ->
+        assert :ok =
+                 Budget.reserve(
+                   :max_input_bytes,
+                   Budget.remaining(:max_input_bytes) - size + 1,
+                   :html
+                 )
+
+        assert {:error, {:resource_limit_exceeded, %{message: message}}} =
+                 EmbeddedViewport.prepare_text(~s(&<>"), parent)
+
+        assert message =~ "escaped text"
+      end)
+    end)
+  end
+
   test "plain text preserves literal markup and rejects invalid UTF-8" do
     ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
       assert {:ok, surface} = EmbeddedViewport.prepare_text("<tag> & \"literal\"\nNext", parent)
@@ -321,44 +342,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewportTest do
     html =
       "<iframe src='children/child.html'></iframe><iframe src='children/child.html'></iframe>"
 
-    Limits.install(Map.put(Limits.defaults(), :max_embedded_documents, 1))
-
-    assert {:error, {:resource_limit_exceeded, %{stage: :resource, message: message}}} =
-             HtmlToPdf.render(html, base_url: root)
-
-    assert message =~ "max_embedded_documents"
-
-    Limits.install(
-      Map.put(Limits.defaults(), :max_aggregate_html_source_bytes, byte_size(html) + 1)
-    )
+    Limits.install(Map.put(Limits.defaults(), :max_entries, 1))
 
     assert {:error, {:resource_limit_exceeded, %{stage: :html, message: message}}} =
              HtmlToPdf.render(html, base_url: root)
 
-    assert message =~ "max_aggregate_html_source_bytes"
+    assert message =~ "max_entries"
+
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, byte_size(html) + 1))
+
+    assert {:error, {:resource_limit_exceeded, %{stage: :font, message: message}}} =
+             HtmlToPdf.render(html, base_url: root)
+
+    assert message =~ "max_input_bytes"
     File.write!(Path.join(root, "children/child.html"), "<img src='image.png'>")
 
-    for {limit, bound} <- [max_image_count: 1, max_aggregate_decoded_image_bytes: 5] do
+    for {limit, bound} <- [max_entries: 1, max_decoded_bytes: 5] do
       Limits.install(Map.put(Limits.defaults(), limit, bound))
 
       assert {:error, {:resource_limit_exceeded, %{message: message}}} =
                HtmlToPdf.render(html, base_url: root)
 
-      assert message =~
-               if(limit == :max_image_count,
-                 do: "image count",
-                 else: "aggregate decoded image bytes"
-               )
+      assert message =~ Atom.to_string(limit)
     end
 
     css = "p{color:red}"
     File.write!(Path.join(root, "children/child.html"), "<style>#{css}</style><p>Styled</p>")
-    Limits.install(Map.put(Limits.defaults(), :max_aggregate_css_source_bytes, byte_size(css)))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, byte_size(css)))
 
     assert {:error, {:resource_limit_exceeded, %{message: message}}} =
              HtmlToPdf.render(html, base_url: root)
 
-    assert message =~ "max_aggregate_css_source_bytes"
+    assert message =~ "max_input_bytes"
   end
 
   defp iframe(child, attrs \\ "style='border:0;width:90pt;height:45pt'") do

@@ -1,12 +1,11 @@
 defmodule NativeElixirPdfUtilities.CollectionBoundaryTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.{
     Attachments,
     Forms,
     HtmlToPdf,
     Info,
-    Limits,
     Merge,
     Outlines,
     Split,
@@ -16,8 +15,6 @@ defmodule NativeElixirPdfUtilities.CollectionBoundaryTest do
   alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
 
   setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
     assert {:ok, pdf} = PdfWriter.render(List.duplicate(%{size: {100, 100}, boxes: []}, 2))
     %{pdf: pdf}
   end
@@ -44,37 +41,33 @@ defmodule NativeElixirPdfUtilities.CollectionBoundaryTest do
     end
   end
 
-  test "collection ceilings apply before preparing oversized requests", %{pdf: pdf} do
-    limits = Limits.effective()
+  test "direct writer reports improper page and box lists before preparing effects" do
+    page = %{size: {100, 60}, boxes: []}
+    box = %{type: :flow_marker, x: 0, y: 0, width: 0, height: 0}
 
-    for {key, run} <- [
-          {:max_merge_inputs, fn -> Merge.merge([pdf, pdf]) end},
-          {:max_split_outputs, fn -> Split.by_ranges(pdf, [1..1, 2..2]) end},
-          {:max_pdf_attachments,
-           fn ->
-             Attachments.embed(pdf, [
-               %{filename: "a", bytes: "a"},
-               %{filename: "b", bytes: "b"}
-             ])
-           end},
-          {:max_pdf_outline_items, fn -> Outlines.put(pdf, [{"Parent", 1, [{"Child", 2}]}]) end}
+    group = %{
+      type: :drawing_group,
+      x: 0,
+      y: 0,
+      width: 20,
+      height: 20,
+      transform: {1, 0, 0, 1, 0, 0},
+      boxes: [box | :bad]
+    }
+
+    for {pages, kind} <- [
+          {[page | :bad], :pages},
+          {[%{page | boxes: [box | :bad]}], :boxes},
+          {[%{page | boxes: [group]}], :boxes},
+          {[%{page | boxes: [Map.put(group, :css_effect, %{})]}], :boxes}
         ] do
-      Limits.install(Map.put(limits, key, 1))
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = run.()
-      assert is_binary(diagnostic.message) and is_atom(diagnostic.operation)
+      assert {:error, {:invalid_pdf_input, diagnostic}} = PdfWriter.render(pages)
+
+      assert %{reason: :invalid_pdf_input, module: PdfWriter, stage: :pdf, operation: :write_pdf} =
+               diagnostic
+
+      assert diagnostic.message =~ "#{kind} must be a proper list"
     end
-
-    Limits.install(%{limits | max_pdf_outline_items: 2})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Outlines.put(pdf, [{"Parent", 1, [{"Child", 2}]}, {"Sibling", 1}])
-
-    assert diagnostic.operation == :put_outlines and diagnostic.message =~ "item count"
-    Limits.install(limits)
-    assert {:ok, single} = PdfWriter.render([%{size: {100, 100}, boxes: []}])
-    Limits.install(%{limits | max_pdf_pages: 1})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = Transform.pick_pages(single, [1, 1])
-    assert diagnostic.operation == :pick_pages and diagnostic.message =~ "max_pdf_pages"
   end
 
   test "nested field names, keywords and choice values return public diagnostics" do
@@ -103,19 +96,76 @@ defmodule NativeElixirPdfUtilities.CollectionBoundaryTest do
     assert {:ok, fields} = Forms.fields(filled)
     assert Enum.find(fields, &(&1.name == "c")).value == ["a", "b"]
   end
+end
+
+defmodule NativeElixirPdfUtilities.CollectionBoundaryGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{
+    Attachments,
+    Forms,
+    Info,
+    Limits,
+    Merge,
+    Outlines,
+    Split,
+    Transform
+  }
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    assert {:ok, pdf} = PdfWriter.render(List.duplicate(%{size: {100, 100}, boxes: []}, 2))
+    %{pdf: pdf}
+  end
+
+  test "collection ceilings apply before preparing oversized requests", %{pdf: pdf} do
+    limits = Limits.effective()
+
+    for {key, run} <- [
+          {:max_entries, fn -> Merge.merge([pdf, pdf]) end},
+          {:max_entries, fn -> Split.by_ranges(pdf, [1..1, 2..2]) end},
+          {:max_entries,
+           fn ->
+             Attachments.embed(pdf, [
+               %{filename: "a", bytes: "a"},
+               %{filename: "b", bytes: "b"}
+             ])
+           end},
+          {:max_entries, fn -> Outlines.put(pdf, [{"Parent", 1, [{"Child", 2}]}]) end}
+        ] do
+      Limits.install(Map.put(limits, key, 1))
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = run.()
+      assert is_binary(diagnostic.message) and is_atom(diagnostic.operation)
+    end
+
+    Limits.install(%{limits | max_entries: 2})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             Outlines.put(pdf, [{"Parent", 1, [{"Child", 2}]}, {"Sibling", 1}])
+
+    assert diagnostic.operation == :put_outlines and diagnostic.message =~ "max_entries"
+    Limits.install(limits)
+    assert {:ok, single} = PdfWriter.render([%{size: {100, 100}, boxes: []}])
+    Limits.install(%{limits | max_pages: 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Transform.pick_pages(single, [1, 1])
+    assert diagnostic.operation == :pick_pages and diagnostic.message =~ "max_pages"
+  end
 
   test "nested lists respect field counts and the minimum keyword separator bytes", %{pdf: pdf} do
     original = Limits.effective()
-    Limits.install(%{original | max_pdf_form_fields: 1})
+    Limits.install(%{original | max_entries: 1})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              Forms.flatten(pdf, fields: ["a", "b"])
 
     assert diagnostic.operation == :flatten and diagnostic.module == Forms
     assert diagnostic.stage == :forms and diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.message =~ "max_pdf_form_fields"
+    assert diagnostic.message =~ "max_entries"
 
-    Limits.install(%{original | max_pdf_info_value_bytes: 4})
+    Limits.install(%{original | max_decoded_bytes: 4})
     assert {:ok, updated} = Info.put(pdf, keywords: ["", "", ""])
     assert {:ok, %{keywords: ", , "}} = Info.get(updated)
 

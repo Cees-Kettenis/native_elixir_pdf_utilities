@@ -1,9 +1,17 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   import NativeElixirPdfUtilities.HtmlTreeHelpers
 
   alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
+
+  test "quoted attributes preserve Unicode adjacent to the delimiters" do
+    value = "\u0301choice\u0600"
+    html = ~s(<input name="#{value}" value='&#x301;choice&#x600;'>)
+    assert {:ok, %{children: [input]}} = HtmlParser.parse_detailed(html)
+    assert input.attributes["name"] == value
+    assert input.attributes["value"] == value
+  end
 
   test "original CSS token spans are independent of decoded declaration provenance" do
     html = "\uFEFF<style>/*é🙂*/\r\np{width:3pt}</style>\r<p STYLE='width&colon;3pt'>Good</p>"
@@ -153,6 +161,32 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
     end
   end
 
+  test "literal nulls follow the HTML text mode and foreign integration point" do
+    source = "A\0B&#0;&am\0p;"
+
+    for {context, expected} <- [
+          {"p", "AB�&amp;"},
+          {"title", "A�B�&am�p;"},
+          {"textarea", "A�B�&am�p;"},
+          {"style", "A�B&#0;&am�p;"},
+          {"plaintext", "A�B&#0;&am�p;"},
+          {"svg", "A�B�&am�p;"},
+          {%{namespace: :svg, tag: "foreignObject"}, "AB�&amp;"},
+          {%{namespace: :mathml, tag: "mi"}, "AB�&amp;"}
+        ] do
+      assert {:ok, %{children: [%{text: ^expected, source: %{text: ^source}}]}} =
+               HtmlParser.parse_fragment_detailed(source, context)
+    end
+
+    html = "<p>\0<!-- boundary -->A\0B&#0;</p><svg><text><![CDATA[A\0B]]></text></svg>"
+    assert {:ok, %{children: [paragraph, svg]}} = HtmlParser.parse_detailed(html)
+    assert [%{text: "AB�", source: %{text: "A\0B&#0;"}}] = paragraph.children
+    assert [%{children: [%{text: "A�B", source: %{text: "<![CDATA[A\0B]]>"}}]}] = svg.children
+
+    assert {:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render("<p>A\0B&#0;C</p>")
+    assert {:ok, "AB�C"} = NativeElixirPdfUtilities.Text.extract(pdf)
+  end
+
   test "raw text and RCDATA never tokenize processing instructions" do
     for tag <- ~w(style title textarea script xmp noembed plaintext) do
       attrs = if tag == "script", do: " type=text/plain", else: ""
@@ -202,40 +236,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
              )
 
     assert diagnostic.source == "<p onclick='run()'>"
-  end
-
-  test "processing instructions consume shared node, source, depth and tree work budgets" do
-    alias NativeElixirPdfUtilities.Limits
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    html = "<template><?marker><?end></template>"
-    Limits.install(%{limits | max_html_tree_work: 3 * byte_size(html)})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-    assert diagnostic.stage == :html and diagnostic.message =~ "max_html_tree_work"
-
-    Limits.install(%{limits | max_html_nodes: 2})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlParser.parse_detailed("<?marker><?end><?marker>")
-
-    assert diagnostic.message =~ "max_html_nodes"
-
-    Limits.install(%{limits | max_html_source_bytes: 8})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlParser.parse_detailed("<?marker>")
-
-    assert diagnostic.message =~ "max_html_source_bytes"
-
-    Limits.install(%{limits | max_aggregate_html_source_bytes: 8})
-    assert {:error, {:resource_limit_exceeded, _}} = HtmlParser.parse_detailed("<?marker>")
-
-    Limits.install(%{limits | max_html_depth: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlParser.parse_detailed("<template><div><?marker></div></template>")
-
-    assert diagnostic.message =~ "max_html_depth"
   end
 
   test "legacy raw text preserves markup, entities and initial newlines after preprocessing" do
@@ -429,44 +429,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
     end
   end
 
-  test "raw text retains source, node and depth budgets without treating literal tags as nodes" do
-    alias NativeElixirPdfUtilities.Limits
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-
-    for tag <- ~w(xmp noembed plaintext) do
-      html = "<#{tag}>é\r\n" <> String.duplicate("<img src=denied.png>&amp;", 20)
-      html = if tag == "plaintext", do: html, else: html <> "</#{tag}>"
-
-      Limits.install(%{limits | max_html_source_bytes: byte_size(html) - 1})
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-      assert diagnostic.stage == :html and diagnostic.message =~ "max_html_source_bytes"
-
-      Limits.install(%{limits | max_aggregate_html_source_bytes: byte_size(html) - 1})
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-      assert diagnostic.stage == :html and diagnostic.message =~ "max_aggregate_html_source_bytes"
-
-      Limits.install(%{limits | max_html_nodes: if(tag == "plaintext", do: 2, else: 3)})
-      assert {:ok, %{children: [%{children: [%{type: :text}]}]}} = HtmlParser.parse_detailed(html)
-
-      Limits.install(%{limits | max_html_nodes: 1})
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-
-      assert diagnostic.stage == :html and
-               diagnostic.module == NativeElixirPdfUtilities.Validators.HtmlValidator
-
-      assert diagnostic.message =~ "max_html_nodes"
-
-      assert {:ok, _} = HtmlParser.parse_fragment(html, tag)
-      Limits.install(%{limits | max_html_depth: 1})
-
-      assert {:error, {:resource_limit_exceeded, diagnostic}} =
-               HtmlParser.parse_detailed("<div>" <> html <> "</div>")
-
-      assert diagnostic.stage == :html and diagnostic.message =~ "max_html_depth"
-    end
-  end
-
   test "contenteditable retains authored keywords across HTML foreign and inert content" do
     for value <- ["", "TRUE", "false", "plaintext-only", "invalid", " true ", " false ", "truſ"] do
       assert {:ok, %{children: [node]}} =
@@ -496,6 +458,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
       assert diagnostic.stage == :html and is_integer(diagnostic.line) and
                is_integer(diagnostic.column)
     end
+  end
+
+  test "preformatted elements suppress only an immediately following LF token" do
+    for tag <- ~w(pre listing textarea),
+        {prefix, expected} <- [
+          {"&#13;", "\r"},
+          {"&#13;&#10;", "\r\n"},
+          {"&#10;", ""},
+          {"&NewLine;", ""},
+          {"\r\n", ""},
+          {"\n\n", "\n"}
+        ] do
+      source = prefix <> "First"
+
+      assert {:ok, %{children: [%{children: [%{text: text, source: %{text: ^source}}]}]}} =
+               HtmlParser.parse_detailed("<#{tag}>#{source}</#{tag}>")
+
+      assert text == expected <> "First"
+    end
+
+    for tag <- ~w(pre listing), prefix <- ["<!--boundary-->", "\0"] do
+      assert {:ok, %{children: [%{children: [%{text: "\nFirst"}]}]}} =
+               HtmlParser.parse_detailed("<#{tag}>#{prefix}&#10;First</#{tag}>")
+    end
+
+    assert {:ok, %{children: [%{children: [%{text: "<!--boundary-->\nFirst"}]}]}} =
+             HtmlParser.parse_detailed("<textarea><!--boundary-->&#10;First</textarea>")
   end
 
   test "preprocesses literal newlines in every tokenizer context before decoding references" do
@@ -637,28 +626,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
         end
       end
     )
-  end
-
-  test "newline preprocessing accounts for caller bytes before normalization" do
-    alias NativeElixirPdfUtilities.Limits
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    html = "<p>A\r\nB</p>"
-    bytes = byte_size(html)
-    Limits.install(%{limits | max_html_source_bytes: bytes - 1})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-    assert diagnostic.stage == :html and diagnostic.message =~ "max_html_source_bytes"
-    Limits.install(%{limits | max_aggregate_html_source_bytes: bytes - 1})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
-    assert diagnostic.stage == :html and diagnostic.message =~ "max_aggregate_html_source_bytes"
-
-    Limits.install(%{
-      limits
-      | max_html_source_bytes: bytes,
-        max_aggregate_html_source_bytes: bytes
-    })
-
-    assert {:ok, _} = HtmlParser.parse_detailed(html)
   end
 
   test "anchor and button fragment contexts reject interactive descendants" do
@@ -1076,7 +1043,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
           "<select><x-box></x-box></select>",
           "<figure><x-box><figcaption>Invalid</figcaption></x-box></figure>",
           "<x-box onclick='run()'>Text</x-box>",
-          "<x-box dir=rtl>Direction</x-box>",
           "<template><x-box onclick='run()'>Text</x-box></template>",
           "<x-box><marquee>Excluded</marquee></x-box>"
         ] do
@@ -1486,213 +1452,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
           "<math><script type='application/json'/></math>"
         ] do
       assert {:error, {:unsupported_html, %{stage: :html}}} = HtmlParser.parse_detailed(html)
-    end
-  end
-
-  describe "HTML, SVG, and MathML namespaces" do
-    test "foreign elements and fragment contexts consume shared source and depth budgets" do
-      alias NativeElixirPdfUtilities.Limits
-      limits = Limits.effective()
-      on_exit(fn -> Limits.install(limits) end)
-      Limits.install(%{limits | max_html_depth: 2})
-
-      assert {:error, {:resource_limit_exceeded, %{stage: :html, message: message}}} =
-               HtmlParser.parse_detailed("<math><mrow><mi>x</mi></mrow></math>")
-
-      assert message =~ "max_html_depth"
-      Limits.install(%{limits | max_aggregate_html_source_bytes: 18})
-
-      assert {:error, {:resource_limit_exceeded, %{stage: :html}}} =
-               HtmlParser.parse_fragment("<span>text</span>", %{
-                 namespace: :mathml,
-                 tag: "annotation-xml",
-                 attributes: %{"encoding" => "text/html"}
-               })
-    end
-
-    test "keeps nested foreign elements, self-closing flags, and adjusted SVG names" do
-      assert {:ok, %{children: [svg, math]}} =
-               HtmlParser.parse_detailed(
-                 "<svg viewBox='0 0 10 20'><lineargradient gradientUnits='userSpaceOnUse'/><clipPath><path d='M0 0'/></clipPath></svg><math><mrow><mi>x</mi><mspace width='1em'/></mrow></math>"
-               )
-
-      assert svg.namespace == :svg
-      assert svg.attributes == %{"viewBox" => "0 0 10 20"}
-
-      assert [
-               %{
-                 tag: "linearGradient",
-                 namespace: :svg,
-                 attributes: %{"gradientUnits" => "userSpaceOnUse"}
-               },
-               %{tag: "clipPath", children: [%{tag: "path", namespace: :svg}]}
-             ] = svg.children
-
-      assert math.namespace == :mathml
-
-      assert [
-               %{
-                 tag: "mrow",
-                 namespace: :mathml,
-                 children: [%{tag: "mi"}, %{tag: "mspace", children: []}]
-               }
-             ] = math.children
-    end
-
-    test "retains MathML adjustments and foreign attribute namespace identities" do
-      assert {:ok, %{children: [math, svg]}} =
-               HtmlParser.parse_detailed(
-                 "<math definitionURL='local-definition' xmlns='http://www.w3.org/1998/Math/MathML'><mi xml:lang='en'>x</mi></math><svg xmlns:xlink='http://www.w3.org/1999/xlink'><use xlink:href='#shape' xml:space='preserve'/></svg>"
-               )
-
-      assert math.attributes["definitionURL"] == "local-definition"
-
-      assert math.attribute_namespaces["xmlns"] == %{
-               prefix: nil,
-               local_name: "xmlns",
-               namespace: "http://www.w3.org/2000/xmlns/"
-             }
-
-      assert svg.attribute_namespaces["xmlns:xlink"].prefix == "xmlns"
-      assert [use] = svg.children
-
-      assert use.attribute_namespaces["xlink:href"] == %{
-               prefix: "xlink",
-               local_name: "href",
-               namespace: "http://www.w3.org/1999/xlink"
-             }
-
-      assert use.attribute_namespaces["xml:space"].namespace ==
-               "http://www.w3.org/XML/1998/namespace"
-    end
-
-    test "uses HTML integration points without treating SVG title as RCDATA" do
-      assert {:ok, %{children: [svg]}} =
-               HtmlParser.parse_detailed(
-                 "<svg><title>A &amp; <b>bold</b></title><desc><p>Description</p></desc><foreignObject><div><svg><path/></svg></div></foreignObject></svg>"
-               )
-
-      assert [title, desc, foreign] = svg.children
-
-      assert tree_content(title.children) == [
-               %{type: :text, text: "A & "},
-               %{
-                 type: :element,
-                 tag: "b",
-                 attributes: %{},
-                 children: [%{type: :text, text: "bold"}],
-                 namespace: :html,
-                 attribute_namespaces: %{}
-               }
-             ]
-
-      assert [%{tag: "p", namespace: :html}] = desc.children
-
-      assert [%{tag: "div", namespace: :html, children: [%{tag: "svg", namespace: :svg}]}] =
-               foreign.children
-    end
-
-    test "uses MathML text and annotation integration points with their exceptions" do
-      NativeElixirPdfUtilities.Validators.HtmlRecoveryValidator.with_options(
-        [html_recovery: true],
-        fn ->
-          for token <- ~w(mi mo mn ms mtext) do
-            assert {:ok, %{children: [%{children: [point]}]}} =
-                     HtmlParser.parse_detailed(
-                       "<math><#{token}><span>HTML</span><mglyph/><malignmark/></#{token}></math>"
-                     )
-
-            assert [
-                     %{tag: "span", namespace: :html},
-                     %{tag: "mglyph", namespace: :mathml},
-                     %{tag: "malignmark", namespace: :mathml}
-                   ] = point.children
-          end
-
-          for encoding <- ["text/html", "APPLICATION/XHTML+XML"] do
-            assert {:ok,
-                    %{children: [%{children: [%{children: [%{tag: "p", namespace: :html}]}]}]}} =
-                     HtmlParser.parse_detailed(
-                       "<math><annotation-xml encoding='#{encoding}'><p>HTML</annotation-xml></math>"
-                     )
-          end
-
-          assert {:ok, %{children: [%{children: [annotation]}]}} =
-                   HtmlParser.parse_detailed(
-                     "<math><annotation-xml encoding='application/custom'><svg><path/></svg><unknown-math/></annotation-xml></math>"
-                   )
-
-          assert [%{tag: "svg", namespace: :svg}, %{tag: "unknown-math", namespace: :mathml}] =
-                   annotation.children
-        end
-      )
-    end
-
-    test "CDATA stays literal only in foreign content and raw text remains context dependent" do
-      assert {:ok, %{children: [svg, math]}} =
-               HtmlParser.parse_detailed(
-                 "<svg><![CDATA[<path>&amp;]]></svg><math><mtext>&amp;</mtext></math>"
-               )
-
-      assert tree_content(svg.children) == [%{type: :text, text: "<path>&amp;"}]
-      assert [%{children: [%{text: "&"}]}] = math.children
-
-      for source <- ["<![CDATA[text]]>", "<svg><![CDATA[missing</svg>", "<svg><path></svg>"] do
-        assert {:error, {:unsupported_html, %{stage: :html, line: 1}}} =
-                 HtmlParser.parse_detailed(source)
-      end
-    end
-
-    test "foreign fragments use the supplied namespace and integration attributes" do
-      assert {:ok, %{children: [%{tag: "mfrac", namespace: :mathml}]}} =
-               HtmlParser.parse_fragment("<mfrac><mi>x</mi><mn>2</mn></mfrac>", "math")
-
-      assert {:ok, %{children: [%{tag: "linearGradient", namespace: :svg}]}} =
-               HtmlParser.parse_fragment("<linearGradient/>", "SVG")
-
-      assert {:ok, %{children: [%{tag: "span", namespace: :html}]}} =
-               HtmlParser.parse_fragment("<span>HTML</span>", %{
-                 namespace: :mathml,
-                 tag: "annotation-xml",
-                 attributes: %{"encoding" => "TEXT/HTML"}
-               })
-
-      assert {:ok, %{children: [%{tag: "p", namespace: :html}]}} =
-               HtmlParser.parse_fragment("<p>HTML</p>", %{namespace: :svg, tag: "foreignObject"})
-
-      for context <- [
-            nil,
-            %{namespace: :other, tag: "svg"},
-            %{namespace: :svg, tag: "invalid tag"},
-            %{namespace: :mathml, tag: "mtext", attributes: %{bad: 1}},
-            %{namespace: :svg, tag: "g", attributes: %{"onclick" => "run()"}}
-          ] do
-        assert {:error, {:unsupported_html, %{stage: :html}}} =
-                 HtmlParser.parse_fragment("text", context)
-      end
-    end
-
-    test "policy and namespace failures keep source locations" do
-      for content <- [
-            "<svg onload='run()'/>",
-            "<svg><script/></svg>",
-            "<math><script/></math>",
-            "<svg><p>breakout</p></svg>",
-            "<svg><font color='red'/></svg>",
-            "<svg xmlns='wrong'/>",
-            "<math xmlns:xlink='wrong'/>",
-            "<svg viewBox='a' VIEWBOX='b'/>"
-          ] do
-        assert {:error, {:unsupported_html, diagnostic}} =
-                 HtmlParser.parse_detailed("<div>\n#{content}</div>")
-
-        assert diagnostic.stage == :html
-        assert diagnostic.line == 2
-        {offset, _length} = :binary.match(content, diagnostic.source)
-        assert diagnostic.column == String.length(binary_part(content, 0, offset)) + 1
-        assert is_binary(diagnostic.source)
-        assert is_binary(diagnostic.message)
-      end
     end
   end
 
@@ -2377,34 +2136,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
 
     assert head.tag == "thead"
     assert body.tag == "tbody"
-  end
-
-  test "parse preserves invalid scope for Auto recovery only on table headers" do
-    assert {:ok, dom} =
-             HtmlParser.parse("""
-             <table>
-               <tr>
-                 <th scope="col">Column</th>
-                 <th scope="row">Row</th>
-                 <th scope="rowgroup">Row group</th>
-                 <th scope="colgroup">Column group</th>
-               </tr>
-             </table>
-             """)
-
-    [table] = dom.children
-    [row] = table.children
-
-    assert Enum.map(row.children, & &1.attributes["scope"]) ==
-             ~w(col row rowgroup colgroup)
-
-    assert {:ok, invalid_scope} =
-             HtmlParser.parse("<table><tr><th scope=\"column\">Auto</th></tr></table>")
-
-    assert hd(hd(hd(invalid_scope.children).children).children).attributes["scope"] == "column"
-
-    assert tree_content(HtmlParser.parse("<table><tr><td scope=\"col\">Bad</td></tr></table>")) ==
-             {:error, :unsupported_html}
   end
 
   test "parse accepts column groups, column spans, and strict table ordering" do
@@ -3107,9 +2838,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
     assert Enum.map(row.children, & &1.attributes["scope"]) ==
              ~w(col row rowgroup colgroup)
 
-    assert {:ok,
-            %{children: [%{children: [%{children: [%{attributes: %{"scope" => "column"}}]}]}]}} =
-             HtmlParser.parse("<table><tr><th scope=\"column\">Bad</th></tr></table>")
+    for caption <- ["Bad", "Auto"] do
+      assert {:ok,
+              %{children: [%{children: [%{children: [%{attributes: %{"scope" => "column"}}]}]}]}} =
+               HtmlParser.parse("<table><tr><th scope=\"column\">#{caption}</th></tr></table>")
+    end
 
     assert HtmlParser.parse("<table><tr><td scope=\"col\">Bad</td></tr></table>") ==
              {:error, :unsupported_html}
@@ -3166,6 +2899,314 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserTest do
       assert diagnostic.stage == :html and diagnostic.reason == reason
       assert is_binary(diagnostic.message) and diagnostic.message != ""
       assert is_integer(diagnostic.line) and is_integer(diagnostic.column)
+    end
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.HtmlParserGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  import NativeElixirPdfUtilities.HtmlTreeHelpers
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
+
+  test "processing instructions consume shared node, source, depth and tree work budgets" do
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    html = "<template><?marker><?end></template>"
+    Limits.install(%{limits | max_work: 3 * byte_size(html)})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+    assert diagnostic.stage == :html and diagnostic.message =~ "max_work"
+
+    Limits.install(%{limits | max_entries: 2})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlParser.parse_detailed("<?marker><?end><?marker>")
+
+    assert diagnostic.message =~ "max_entries"
+
+    Limits.install(%{limits | max_input_bytes: 8})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlParser.parse_detailed("<?marker>")
+
+    assert diagnostic.message =~ "max_input_bytes"
+
+    Limits.install(%{limits | max_input_bytes: 8})
+    assert {:error, {:resource_limit_exceeded, _}} = HtmlParser.parse_detailed("<?marker>")
+
+    Limits.install(%{limits | max_depth: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlParser.parse_detailed("<template><div><?marker></div></template>")
+
+    assert diagnostic.message =~ "max_depth"
+  end
+
+  test "raw text retains source, node and depth budgets without treating literal tags as nodes" do
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+
+    for tag <- ~w(xmp noembed plaintext) do
+      html = "<#{tag}>é\r\n" <> String.duplicate("<img src=denied.png>&amp;", 20)
+      html = if tag == "plaintext", do: html, else: html <> "</#{tag}>"
+
+      Limits.install(%{limits | max_input_bytes: byte_size(html) - 1})
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+      assert diagnostic.stage == :html and diagnostic.message =~ "max_input_bytes"
+
+      Limits.install(%{limits | max_input_bytes: byte_size(html) - 1})
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+      assert diagnostic.stage == :html and diagnostic.message =~ "max_input_bytes"
+
+      Limits.install(%{limits | max_entries: if(tag == "plaintext", do: 2, else: 3)})
+      assert {:ok, %{children: [%{children: [%{type: :text}]}]}} = HtmlParser.parse_detailed(html)
+
+      Limits.install(%{limits | max_entries: 1})
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+
+      assert diagnostic.stage == :html and
+               diagnostic.module == NativeElixirPdfUtilities.Validators.HtmlValidator
+
+      assert diagnostic.message =~ "max_entries"
+
+      assert {:ok, _} = HtmlParser.parse_fragment(html, tag)
+      Limits.install(%{limits | max_depth: 1})
+
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               HtmlParser.parse_detailed("<div>" <> html <> "</div>")
+
+      assert diagnostic.stage == :html and diagnostic.message =~ "max_depth"
+    end
+  end
+
+  test "newline preprocessing accounts for caller bytes before normalization" do
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    html = "<p>A\r\nB</p>"
+    bytes = byte_size(html)
+    Limits.install(%{limits | max_input_bytes: bytes - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+    assert diagnostic.stage == :html and diagnostic.message =~ "max_input_bytes"
+    Limits.install(%{limits | max_input_bytes: bytes - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlParser.parse_detailed(html)
+    assert diagnostic.stage == :html and diagnostic.message =~ "max_input_bytes"
+
+    Limits.install(%{
+      limits
+      | max_input_bytes: bytes
+    })
+
+    assert {:ok, _} = HtmlParser.parse_detailed(html)
+  end
+
+  describe "HTML, SVG, and MathML namespaces" do
+    test "foreign elements and fragment contexts consume shared source and depth budgets" do
+      alias NativeElixirPdfUtilities.Limits
+      limits = Limits.effective()
+      on_exit(fn -> Limits.install(limits) end)
+      Limits.install(%{limits | max_depth: 2})
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :html, message: message}}} =
+               HtmlParser.parse_detailed("<math><mrow><mi>x</mi></mrow></math>")
+
+      assert message =~ "max_depth"
+      Limits.install(%{limits | max_input_bytes: 18})
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :html}}} =
+               HtmlParser.parse_fragment("<span>text</span>", %{
+                 namespace: :mathml,
+                 tag: "annotation-xml",
+                 attributes: %{"encoding" => "text/html"}
+               })
+    end
+
+    test "keeps nested foreign elements, self-closing flags, and adjusted SVG names" do
+      assert {:ok, %{children: [svg, math]}} =
+               HtmlParser.parse_detailed(
+                 "<svg viewBox='0 0 10 20'><lineargradient gradientUnits='userSpaceOnUse'/><clipPath><path d='M0 0'/></clipPath></svg><math><mrow><mi>x</mi><mspace width='1em'/></mrow></math>"
+               )
+
+      assert svg.namespace == :svg
+      assert svg.attributes == %{"viewBox" => "0 0 10 20"}
+
+      assert [
+               %{
+                 tag: "linearGradient",
+                 namespace: :svg,
+                 attributes: %{"gradientUnits" => "userSpaceOnUse"}
+               },
+               %{tag: "clipPath", children: [%{tag: "path", namespace: :svg}]}
+             ] = svg.children
+
+      assert math.namespace == :mathml
+
+      assert [
+               %{
+                 tag: "mrow",
+                 namespace: :mathml,
+                 children: [%{tag: "mi"}, %{tag: "mspace", children: []}]
+               }
+             ] = math.children
+    end
+
+    test "retains MathML adjustments and foreign attribute namespace identities" do
+      assert {:ok, %{children: [math, svg]}} =
+               HtmlParser.parse_detailed(
+                 "<math definitionURL='local-definition' xmlns='http://www.w3.org/1998/Math/MathML'><mi xml:lang='en'>x</mi></math><svg xmlns:xlink='http://www.w3.org/1999/xlink'><use xlink:href='#shape' xml:space='preserve'/></svg>"
+               )
+
+      assert math.attributes["definitionURL"] == "local-definition"
+
+      assert math.attribute_namespaces["xmlns"] == %{
+               prefix: nil,
+               local_name: "xmlns",
+               namespace: "http://www.w3.org/2000/xmlns/"
+             }
+
+      assert svg.attribute_namespaces["xmlns:xlink"].prefix == "xmlns"
+      assert [use] = svg.children
+
+      assert use.attribute_namespaces["xlink:href"] == %{
+               prefix: "xlink",
+               local_name: "href",
+               namespace: "http://www.w3.org/1999/xlink"
+             }
+
+      assert use.attribute_namespaces["xml:space"].namespace ==
+               "http://www.w3.org/XML/1998/namespace"
+    end
+
+    test "uses HTML integration points without treating SVG title as RCDATA" do
+      assert {:ok, %{children: [svg]}} =
+               HtmlParser.parse_detailed(
+                 "<svg><title>A &amp; <b>bold</b></title><desc><p>Description</p></desc><foreignObject><div><svg><path/></svg></div></foreignObject></svg>"
+               )
+
+      assert [title, desc, foreign] = svg.children
+
+      assert tree_content(title.children) == [
+               %{type: :text, text: "A & "},
+               %{
+                 type: :element,
+                 tag: "b",
+                 attributes: %{},
+                 children: [%{type: :text, text: "bold"}],
+                 namespace: :html,
+                 attribute_namespaces: %{}
+               }
+             ]
+
+      assert [%{tag: "p", namespace: :html}] = desc.children
+
+      assert [%{tag: "div", namespace: :html, children: [%{tag: "svg", namespace: :svg}]}] =
+               foreign.children
+    end
+
+    test "uses MathML text and annotation integration points with their exceptions" do
+      NativeElixirPdfUtilities.Validators.HtmlRecoveryValidator.with_options(
+        [html_recovery: true],
+        fn ->
+          for token <- ~w(mi mo mn ms mtext) do
+            assert {:ok, %{children: [%{children: [point]}]}} =
+                     HtmlParser.parse_detailed(
+                       "<math><#{token}><span>HTML</span><mglyph/><malignmark/></#{token}></math>"
+                     )
+
+            assert [
+                     %{tag: "span", namespace: :html},
+                     %{tag: "mglyph", namespace: :mathml},
+                     %{tag: "malignmark", namespace: :mathml}
+                   ] = point.children
+          end
+
+          for encoding <- ["text/html", "APPLICATION/XHTML+XML"] do
+            assert {:ok,
+                    %{children: [%{children: [%{children: [%{tag: "p", namespace: :html}]}]}]}} =
+                     HtmlParser.parse_detailed(
+                       "<math><annotation-xml encoding='#{encoding}'><p>HTML</annotation-xml></math>"
+                     )
+          end
+
+          assert {:ok, %{children: [%{children: [annotation]}]}} =
+                   HtmlParser.parse_detailed(
+                     "<math><annotation-xml encoding='application/custom'><svg><path/></svg><unknown-math/></annotation-xml></math>"
+                   )
+
+          assert [%{tag: "svg", namespace: :svg}, %{tag: "unknown-math", namespace: :mathml}] =
+                   annotation.children
+        end
+      )
+    end
+
+    test "CDATA stays literal only in foreign content and raw text remains context dependent" do
+      assert {:ok, %{children: [svg, math]}} =
+               HtmlParser.parse_detailed(
+                 "<svg><![CDATA[<path>&amp;]]></svg><math><mtext>&amp;</mtext></math>"
+               )
+
+      assert tree_content(svg.children) == [%{type: :text, text: "<path>&amp;"}]
+      assert [%{children: [%{text: "&"}]}] = math.children
+
+      for source <- ["<![CDATA[text]]>", "<svg><![CDATA[missing</svg>", "<svg><path></svg>"] do
+        assert {:error, {:unsupported_html, %{stage: :html, line: 1}}} =
+                 HtmlParser.parse_detailed(source)
+      end
+    end
+
+    test "foreign fragments use the supplied namespace and integration attributes" do
+      assert {:ok, %{children: [%{tag: "mfrac", namespace: :mathml}]}} =
+               HtmlParser.parse_fragment("<mfrac><mi>x</mi><mn>2</mn></mfrac>", "math")
+
+      assert {:ok, %{children: [%{tag: "linearGradient", namespace: :svg}]}} =
+               HtmlParser.parse_fragment("<linearGradient/>", "SVG")
+
+      assert {:ok, %{children: [%{tag: "span", namespace: :html}]}} =
+               HtmlParser.parse_fragment("<span>HTML</span>", %{
+                 namespace: :mathml,
+                 tag: "annotation-xml",
+                 attributes: %{"encoding" => "TEXT/HTML"}
+               })
+
+      assert {:ok, %{children: [%{tag: "p", namespace: :html}]}} =
+               HtmlParser.parse_fragment("<p>HTML</p>", %{namespace: :svg, tag: "foreignObject"})
+
+      for context <- [
+            nil,
+            %{namespace: :other, tag: "svg"},
+            %{namespace: :svg, tag: "invalid tag"},
+            %{namespace: :mathml, tag: "mtext", attributes: %{bad: 1}},
+            %{namespace: :svg, tag: "g", attributes: %{"onclick" => "run()"}}
+          ] do
+        assert {:error, {:unsupported_html, %{stage: :html}}} =
+                 HtmlParser.parse_fragment("text", context)
+      end
+    end
+
+    test "policy and namespace failures keep source locations" do
+      for content <- [
+            "<svg onload='run()'/>",
+            "<svg><script/></svg>",
+            "<math><script/></math>",
+            "<svg><p>breakout</p></svg>",
+            "<svg><font color='red'/></svg>",
+            "<svg xmlns='wrong'/>",
+            "<math xmlns:xlink='wrong'/>",
+            "<svg viewBox='a' VIEWBOX='b'/>"
+          ] do
+        assert {:error, {:unsupported_html, diagnostic}} =
+                 HtmlParser.parse_detailed("<div>\n#{content}</div>")
+
+        assert diagnostic.stage == :html
+        assert diagnostic.line == 2
+        {offset, _length} = :binary.match(content, diagnostic.source)
+        assert diagnostic.column == String.length(binary_part(content, 0, offset)) + 1
+        assert is_binary(diagnostic.source)
+        assert is_binary(diagnostic.message)
+      end
     end
   end
 end

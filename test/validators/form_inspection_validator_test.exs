@@ -1,70 +1,12 @@
 defmodule NativeElixirPdfUtilities.Validators.FormInspectionValidatorTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.FormInspectionValidator
 
   setup do
     original = Limits.effective()
-    on_exit(fn -> Limits.install(original) end)
+
     %{limits: original}
-  end
-
-  test "decoded source fonts share bytes through aliases and retain cumulative unique decode accounting",
-       %{limits: limits} do
-    bytes = String.duplicate("A", 20)
-    compressed = :zlib.compress(bytes)
-
-    object = %{
-      value: %{"Length" => byte_size(compressed), "Filter" => {:name, "FlateDecode"}},
-      stream: compressed
-    }
-
-    document = %{
-      objects: %{{1, 0} => object, {2, 0} => object, {3, 0} => %{value: {:ref, {1, 0}}}}
-    }
-
-    Limits.install(%{limits | max_pdf_reader_decoded_bytes: 20, max_pdf_form_font_uses: 3})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FormInspectionValidator.with_scope(document, fn ->
-               assert {:ok, ^bytes} =
-                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
-
-               assert {:ok, ^bytes} =
-                        FormInspectionValidator.decoded_font(document, {:ref, {3, 0}})
-
-               FormInspectionValidator.decoded_font(document, {:ref, {2, 0}})
-             end)
-
-    assert diagnostic.message =~ "decoded stream" and diagnostic.message =~ "object 2 0"
-    # Every use is still admitted, even when the decoded bytes are cached.
-    Limits.install(%{limits | max_pdf_form_font_uses: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FormInspectionValidator.with_scope(document, fn ->
-               assert {:ok, ^bytes} =
-                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
-
-               FormInspectionValidator.decoded_font(document, {:ref, {3, 0}})
-             end)
-
-    assert diagnostic.stage == :forms and diagnostic.message =~ "max_pdf_form_font_uses"
-    Limits.install(%{limits | max_pdf_form_font_work_bytes: 39})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FormInspectionValidator.with_scope(document, fn ->
-               assert {:ok, ^bytes} =
-                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
-
-               FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
-             end)
-
-    assert diagnostic.message =~ "max_pdf_form_font_work_bytes"
-
-    assert {:ok, ^bytes} =
-             FormInspectionValidator.with_scope(document, fn ->
-               FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
-             end)
   end
 
   test "loaded-font reuse accepts only identical descriptors and does not cache a failed load" do
@@ -105,5 +47,83 @@ defmodule NativeElixirPdfUtilities.Validators.FormInspectionValidatorTest do
       assert {:ok, "one"} = FormInspectionValidator.decoded_font(first, {:ref, {1, 0}})
       assert {:error, _} = FormInspectionValidator.decoded_font(first, {:ref, {999, 0}})
     end)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.Validators.FormInspectionValidatorGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Validators.FormInspectionValidator
+
+  setup do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    %{limits: original}
+  end
+
+  test "decoded source fonts share bytes through aliases and retain cumulative unique decode accounting",
+       %{limits: limits} do
+    bytes = String.duplicate("A", 20)
+    compressed = :zlib.compress(bytes)
+
+    object = %{
+      value: %{"Length" => byte_size(compressed), "Filter" => {:name, "FlateDecode"}},
+      stream: compressed
+    }
+
+    document = %{
+      objects: %{{1, 0} => object, {2, 0} => object, {3, 0} => %{value: {:ref, {1, 0}}}}
+    }
+
+    Limits.install(%{limits | max_decoded_bytes: 20, max_entries: 3})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FormInspectionValidator.with_scope(document, fn ->
+               assert {:ok, ^bytes} =
+                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+
+               assert {:ok, ^bytes} =
+                        FormInspectionValidator.decoded_font(document, {:ref, {3, 0}})
+
+               FormInspectionValidator.decoded_font(document, {:ref, {2, 0}})
+             end)
+
+    assert diagnostic.message =~ "decoded stream" and diagnostic.message =~ "object 2 0"
+    # Every use is still admitted, even when the decoded bytes are cached.
+    Limits.install(%{limits | max_entries: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FormInspectionValidator.with_scope(document, fn ->
+               assert {:ok, ^bytes} =
+                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+
+               FormInspectionValidator.decoded_font(document, {:ref, {3, 0}})
+             end)
+
+    assert diagnostic.stage == :forms and diagnostic.message =~ "max_entries"
+
+    assert {{:ok, ^bytes}, work} =
+             NativeElixirPdfUtilities.TestSupport.ResourceBudget.measure(:max_work, fn ->
+               FormInspectionValidator.with_scope(document, fn ->
+                 FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+               end)
+             end)
+
+    Limits.install(%{limits | max_work: work})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FormInspectionValidator.with_scope(document, fn ->
+               assert {:ok, ^bytes} =
+                        FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+
+               FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+             end)
+
+    assert diagnostic.message =~ "max_work"
+
+    assert {:ok, ^bytes} =
+             FormInspectionValidator.with_scope(document, fn ->
+               FormInspectionValidator.decoded_font(document, {:ref, {1, 0}})
+             end)
   end
 end

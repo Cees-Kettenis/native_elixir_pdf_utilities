@@ -1,9 +1,9 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceRuntimeContextTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   Code.require_file(Paths.support("png_fixture.ex"))
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Text, Limits}
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, HtmlTree, Style}
   alias NativeElixirPdfUtilities.TestSupport.PngFixture
 
@@ -13,12 +13,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceRuntimeContextTest do
   }
 
   @opts [system_font_discovery: false, compress_streams: false]
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "removed original MathML relative and scoped variable declarations execute with selected metrics" do
     html =
@@ -181,6 +175,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceRuntimeContextTest do
   end
 
   test "unmatched and inactive source stays symbolic while MathML owners execute independently" do
+    assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
+    assert {:ok, "Good"} = Text.extract(expected)
+
     for css <- [
           ".absent{width:2rem}",
           "@media screen{mi{font-size:125%}}",
@@ -190,9 +187,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceRuntimeContextTest do
         "<style>#{css}</style><body><?start name='A'><math><mspace width='2em'></mspace></math><?end?><template for='A'><p>Good</p></template></body>"
 
       assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
-      assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
-      assert pdf == expected
-      assert {:ok, "Good"} = Text.extract(pdf)
+      assert pdf == expected, css
     end
   end
 
@@ -206,13 +201,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceRuntimeContextTest do
     assert {:ok, "Good"} = Text.extract(pdf)
   end
 
-  test "invalid original scoped variables still fail before replacement and preserve their source" do
+  test "invalid original scoped values still fail before replacement and preserve their source" do
     html =
-      "<body><?start name='A'><math><mspace style='width:var(--missing);height:2px'></mspace><mi>x</mi></math><?end?><template for='A'><p>Good</p></template></body>"
+      "<body><?start name='A'><math><mspace style='width:bananas;height:2px'></mspace><mi>x</mi></math><?end?><template for='A'><p>Good</p></template></body>"
 
     assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html, @opts)
     assert diagnostic.stage == :css
-    assert diagnostic.source == "width:var(--missing)"
+    assert diagnostic.source == "width:bananas"
     assert Process.get({TemplateExecutionValidator, :execution}) == nil
     assert Process.get({TemplateRendererContextValidator, :preparation}) == nil
   end

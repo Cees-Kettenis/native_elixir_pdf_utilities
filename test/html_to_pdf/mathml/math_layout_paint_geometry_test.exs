@@ -1,4 +1,24 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPaintGeometryTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.{HtmlToPdf}
+
+  @tag :math_paint_correction
+  test "the unchanged original out-of-page prescribed box returns an actionable failure instead of invisible Unicode" do
+    html =
+      "<!doctype html><html><head><style>@page{size:120pt 120pt;margin:0}html,body{margin:0;padding:0;font-family:DejaVu Sans;font-size:12pt}</style></head><body>Before <math style='font-size:36pt'><mpadded width='10pt' height='5pt' depth='0pt' lspace='140pt'><mn>7</mn></mpadded></math> end.</body></html>"
+
+    assert {:error, {:invalid_layout, diagnostic}} =
+             HtmlToPdf.render(html, system_font_discovery: false)
+
+    assert diagnostic.stage == :layout and diagnostic.operation == :measure_math
+    assert diagnostic.source == "math"
+    assert diagnostic.message =~ "156.704"
+    assert diagnostic.message =~ "selected-font paint"
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPaintGeometryGlobalStateTest do
   use ExUnit.Case, async: false
 
   alias NativeElixirPdfUtilities.{HtmlToPdf, Limits, Text}
@@ -121,27 +141,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPaintGeometryTest do
 
   test "paint traversal shares the selected-font work budget" do
     box = measured("<math><mn>7</mn></math>")
-    Limits.install(%{Limits.effective() | max_font_math_work: 0})
+    Limits.install(%{Limits.effective() | max_work: 0})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              MathPaintValidator.prepare_geometry(box)
 
-    assert diagnostic.message =~ "max_font_math_work"
+    assert diagnostic.message =~ "max_work"
     assert diagnostic.operation == :measure_math
-  end
-
-  @tag :math_paint_correction
-  test "the unchanged original out-of-page prescribed box returns an actionable failure instead of invisible Unicode" do
-    html =
-      "<!doctype html><html><head><style>@page{size:120pt 120pt;margin:0}html,body{margin:0;padding:0;font-family:DejaVu Sans;font-size:12pt}</style></head><body>Before <math style='font-size:36pt'><mpadded width='10pt' height='5pt' depth='0pt' lspace='140pt'><mn>7</mn></mpadded></math> end.</body></html>"
-
-    assert {:error, {:invalid_layout, diagnostic}} =
-             HtmlToPdf.render(html, system_font_discovery: false)
-
-    assert diagnostic.stage == :layout and diagnostic.operation == :measure_math
-    assert diagnostic.source == "math"
-    assert diagnostic.message =~ "156.704"
-    assert diagnostic.message =~ "selected-font paint"
   end
 
   @tag :math_paint_correction
@@ -266,13 +272,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayoutPaintGeometryTest do
   test "proper emitted-marker work reserves the exact link budget before malformed tails" do
     prepared = prepared("<math><mn>7</mn></math>", page_size: "180pt 120pt", margin: 10)
     marker = Enum.find(prepared.layout_tree.boxes, &(Map.get(&1, :role) == :math_paint))
-    Limits.install(%{Limits.effective() | max_layout_boxes: 1})
+    Limits.install(%{Limits.effective() | max_entries: 1})
     assert {:ok, [_]} = MathPaintValidator.prepare_flow_boxes([marker], 180, 120)
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              MathPaintValidator.prepare_flow_boxes([marker, marker], 180, 120)
 
-    assert diagnostic.message =~ "max_layout_boxes"
+    assert diagnostic.message =~ "max_entries"
 
     assert {:error, {:invalid_layout, diagnostic}} =
              MathPaintValidator.prepare_flow_boxes([marker | :bad], 180, 120)

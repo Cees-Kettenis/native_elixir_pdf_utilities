@@ -1,12 +1,12 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterColorTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.{Limits}
   alias NativeElixirPdfUtilities.HtmlToPdf.{PngDecoder, SvgRasterizer}
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
 
   setup do
     limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
+
     %{limits: limits}
   end
 
@@ -134,6 +134,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterColorTest do
     assert {:ok, image} = PngDecoder.decode(png, budget, false)
     image
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterColorGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Limits}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    %{limits: limits}
+  end
 
   test("image resource restrictions and actual raster work ceilings survive native routing", %{
     limits: limits
@@ -148,7 +160,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterColorTest do
     assert diagnostic.stage == :style
     assert Map.get(diagnostic, :source) == "SVG"
     assert diagnostic.message =~ "not authorized"
-    Limits.install(Map.put(Limits.effective(), :max_svg_raster_pixels, 0))
+    Limits.install(Map.put(Limits.effective(), :max_raster_pixels, 0))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              SvgRasterizer.rasterize(
@@ -158,7 +170,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterColorTest do
              )
 
     assert diagnostic.reason == :resource_limit_exceeded
-    Limits.install(Map.put(limits, :max_svg_output_bytes, 1))
+    Limits.install(Map.put(limits, :max_input_bytes, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              NativeElixirPdfUtilities.HtmlToPdf.render(

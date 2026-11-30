@@ -22,6 +22,9 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
     svg_stroke_dasharray: :none,
     svg_stroke_dashoffset: {:user, 0.0},
     svg_shape_rendering: "auto",
+    svg_image_rendering: "auto",
+    svg_text_rendering: "auto",
+    svg_color_rendering: "auto",
     svg_paint_order: "normal",
     svg_marker_start: :none,
     svg_marker_mid: :none,
@@ -43,6 +46,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
     "vector-effect" => :svg_vector_effect,
     "visibility" => :svg_visibility,
     "opacity" => :svg_opacity,
+    "mix-blend-mode" => :svg_mix_blend_mode,
     "x" => :svg_x,
     "y" => :svg_y,
     "cx" => :svg_cx,
@@ -59,10 +63,20 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
     "stroke-dasharray" => :svg_stroke_dasharray,
     "stroke-dashoffset" => :svg_stroke_dashoffset,
     "shape-rendering" => :svg_shape_rendering,
+    "image-rendering" => :svg_image_rendering,
+    "text-rendering" => :svg_text_rendering,
+    "color-rendering" => :svg_color_rendering,
     "paint-order" => :svg_paint_order,
     "marker-start" => :svg_marker_start,
     "marker-mid" => :svg_marker_mid,
     "marker-end" => :svg_marker_end,
+    "marker-segment" => :svg_marker_segment,
+    "marker-pattern" => :svg_marker_pattern,
+    "marker-knockout-left" => :svg_marker_knockout_left,
+    "marker-knockout-right" => :svg_marker_knockout_right,
+    "stroke-alignment" => :svg_stroke_alignment,
+    "stroke-dashadjust" => :svg_stroke_dashadjust,
+    "stroke-dashcorner" => :svg_stroke_dashcorner,
     "mask" => :svg_mask,
     "mask-type" => :svg_mask_type,
     "filter" => :svg_filter,
@@ -86,7 +100,16 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
 
   @doc false
   @spec inherit(map()) :: map()
-  def inherit(style), do: Map.merge(@inherited, Map.take(style, Map.keys(@inherited)))
+  def inherit(style) do
+    visibility =
+      if Map.get(style, :_svg_element, false),
+        do: Map.get(style, :svg_visibility, Map.get(style, :visibility, :visible)),
+        else: Map.get(style, :visibility, Map.get(style, :svg_visibility, :visible))
+
+    @inherited
+    |> Map.merge(Map.take(style, Map.keys(@inherited)))
+    |> Map.put(:svg_visibility, visibility)
+  end
 
   @doc false
   @spec defaults(map()) :: map()
@@ -97,6 +120,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
       svg_stop_color: {:color, {0, 0, 0}},
       svg_stop_opacity: 1.0,
       svg_opacity: 1.0,
+      svg_mix_blend_mode: "normal",
       svg_vector_effect: "none",
       svg_clip_path: :none,
       svg_mask: :none,
@@ -245,12 +269,27 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
                )}
 
             _ ->
-              parse(property, normalized)
+              if property in ~w(fill stroke stop-color flood-color lighting-color) and
+                   String.downcase(normalized, :ascii) not in ~w(none currentcolor context-fill context-stroke) and
+                   not String.starts_with?(normalized, "url(") do
+                case HtmlValidator.parse_css_color(normalized, style) do
+                  {:ok, color} -> {:ok, {:color, color}}
+                  _ -> :error
+                end
+              else
+                parse(property, normalized)
+              end
           end
 
         case parsed do
-          {:ok, parsed} -> {:ok, Map.put(style, key, parsed)}
-          :error -> invalid(property, "invalid SVG property value #{inspect(value)}")
+          {:ok, parsed} ->
+            style = Map.put(style, key, parsed)
+
+            {:ok,
+             if(property == "visibility", do: Map.put(style, :visibility, parsed), else: style)}
+
+          :error ->
+            invalid(property, "invalid SVG property value #{inspect(value)}")
         end
       else
         :unhandled
@@ -264,6 +303,11 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
     case {property, value} do
       {"marker", value} ->
         parse("marker-start", value)
+
+      {property, value}
+      when property in ~w(marker-segment marker-pattern marker-knockout-left marker-knockout-right stroke-alignment stroke-dashadjust stroke-dashcorner) and
+             is_binary(value) ->
+        NativeElixirPdfUtilities.Validators.SvgPrintGeometryValidator.prepare(property, value)
 
       {"text-anchor", value} ->
         if value in ~w(start middle end), do: {:ok, value}, else: :error
@@ -315,6 +359,19 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
 
       {"stroke-linejoin", value} ->
         if value in ~w(miter round bevel), do: {:ok, value}, else: :error
+
+      {"image-rendering", value} ->
+        if value in ~w(auto optimizeQuality optimizeSpeed smooth high-quality crisp-edges pixelated),
+          do: {:ok, value},
+          else: :error
+
+      {"text-rendering", value} ->
+        if value in ~w(auto optimizeSpeed optimizeLegibility geometricPrecision),
+          do: {:ok, value},
+          else: :error
+
+      {"color-rendering", value} ->
+        if value in ~w(auto optimizeSpeed optimizeQuality), do: {:ok, value}, else: :error
 
       {"shape-rendering", value} ->
         if value in ~w(auto optimizeSpeed crispEdges geometricPrecision),
@@ -384,12 +441,16 @@ defmodule NativeElixirPdfUtilities.Validators.SvgStyleValidator do
         end
 
       {"visibility", value} ->
-        case value do
-          "visible" -> {:ok, :visible}
-          "hidden" -> {:ok, :hidden}
-          "collapse" -> {:ok, :collapse}
-          _ -> :error
-        end
+        NativeElixirPdfUtilities.Validators.CssDisplayValidator.visibility(value)
+
+      {"mix-blend-mode", value} ->
+        with {:ok, %{mix_blend_mode: mode}} <-
+               NativeElixirPdfUtilities.Validators.CssCompositingValidator.apply(
+                 %{},
+                 "mix-blend-mode",
+                 value
+               ),
+             do: {:ok, NativeElixirPdfUtilities.Validators.CssCompositingValidator.keyword(mode)}
 
       {property, value}
       when property in ~w(opacity fill-opacity stroke-opacity stop-opacity flood-opacity) ->

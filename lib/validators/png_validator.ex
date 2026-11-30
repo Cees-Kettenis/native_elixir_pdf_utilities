@@ -1,6 +1,7 @@
 defmodule NativeElixirPdfUtilities.Validators.PngValidator do
   @moduledoc false
 
+  alias NativeElixirPdfUtilities.Validators.FlateValidator
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
@@ -8,20 +9,24 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
   @doc false
   @spec prepare(binary()) :: {:ok, map()} | {:error, {atom(), map()}}
   def prepare(chunks) do
-    read_chunks(chunks, %{idat: [], phase: :header, palette: nil, transparency: nil})
+    HtmlValidator.with_render_budget(fn ->
+      read_chunks(chunks, %{idat: [], phase: :header, palette: nil, transparency: nil})
+    end)
   end
 
   @doc false
-  @spec prepare_decode(binary(), HtmlValidator.image_budget(), boolean()) ::
+  @type admission :: boolean() | pos_integer() | :admitted_pixels
+  @spec prepare_decode(binary(), HtmlValidator.image_budget(), admission()) ::
           {:ok, map(), binary()} | {:error, {atom(), map()}}
-  def prepare_decode(png, budget, reserve?) do
+  def prepare_decode(png, budget, admission) do
     metadata =
       case png do
         <<137, 80, 78, 71, 13, 10, 26, 10, chunks::binary>> -> prepare(chunks)
         _ -> error("PNG signature is missing or invalid")
       end
 
-    with {:ok, parsed} <- metadata do
+    with {:ok, parsed} <- metadata,
+         :ok <- admit_raster(parsed, admission) do
       channels = %{0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4}[parsed.color_type]
       depth = parsed.bit_depth
       output_depth = max(depth, 8)
@@ -76,7 +81,7 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
 
       with :ok <- validate_working_buffers(inflated_bytes, output_bytes, largest_row, rows),
            :ok <-
-             if(reserve?,
+             if(admission != false,
                do:
                  HtmlValidator.reserve_decoded_image(
                    budget,
@@ -91,6 +96,31 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
            :ok <- validate_filters(inflated, passes) do
         {:ok, parsed, inflated}
       end
+    end
+  end
+
+  defp admit_raster(parsed, admission) do
+    cond do
+      admission in [false, :admitted_pixels] ->
+        :ok
+
+      max(parsed.width_px, parsed.height_px) > Limits.get(:max_raster_dimension) ->
+        Diagnostics.error(
+          :style,
+          :resource_limit_exceeded,
+          "PNG dimensions exceed max_raster_dimension",
+          source: "PNG"
+        )
+
+      true ->
+        placements = if admission == true, do: 1, else: admission
+
+        NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
+          :max_raster_pixels,
+          placements * parsed.width_px * parsed.height_px,
+          :style,
+          module: __MODULE__
+        )
     end
   end
 
@@ -121,7 +151,7 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
           :ok | {:error, {atom(), map()}}
   def validate_working_buffers(inflated_bytes, output_bytes, largest_row, rows) do
     bytes = 3 * inflated_bytes + 3 * output_bytes + 64 * largest_row + 64 * rows
-    maximum = Limits.get(:max_png_working_bytes)
+    maximum = Limits.get(:max_operation_memory_bytes)
 
     if bytes > maximum do
       Diagnostics.error(
@@ -136,35 +166,23 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
   end
 
   defp inflate(data, expected_size) do
-    zlib = :zlib.open()
+    result =
+      FlateValidator.inflate(data, 15, fn status, size, _bytes ->
+        cond do
+          size > expected_size ->
+            error("PNG decompressed data exceeds the expected scanline size")
 
-    try do
-      :ok = :zlib.inflateInit(zlib)
-      inflate_chunks(zlib, data, expected_size, 0, [])
-    rescue
-      ErlangError -> error("PNG compressed data is invalid or truncated")
-    after
-      :zlib.close(zlib)
-    end
-  end
+          status == :finished and size < expected_size ->
+            error("PNG decompressed data is shorter than the expected scanlines")
 
-  defp inflate_chunks(zlib, data, expected, size, chunks) do
-    {status, output} = :zlib.safeInflate(zlib, data)
-    size = size + IO.iodata_length(output)
+          true ->
+            :ok
+        end
+      end)
 
-    cond do
-      size > expected ->
-        error("PNG decompressed data exceeds the expected scanline size")
-
-      status == :finished and size == expected ->
-        :ok = :zlib.inflateEnd(zlib)
-        {:ok, [output | chunks] |> Enum.reverse() |> IO.iodata_to_binary()}
-
-      status == :finished ->
-        error("PNG decompressed data is shorter than the expected scanlines")
-
-      true ->
-        inflate_chunks(zlib, <<>>, expected, size, [output | chunks])
+    case result do
+      :invalid_data -> error("PNG compressed data is invalid or truncated")
+      result -> result
     end
   end
 
@@ -189,6 +207,8 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
   defp read_chunks(chunks, state) do
     case chunks do
       <<length::32, type::binary-size(4), data::binary-size(length), crc::32, rest::binary>> ->
+        HtmlValidator.reserve_render_resource(:max_work, 1, :style)
+
         cond do
           not Regex.match?(~r/\A[A-Za-z]{2}[A-Z][A-Za-z]\z/, type) ->
             error("chunk type must contain letters with an uppercase reserved character")
@@ -292,6 +312,7 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
         if state.color_type == 3 and is_nil(state.palette) do
           error("indexed PNG requires PLTE before IDAT")
         else
+          HtmlValidator.reserve_render_resource(:max_entries, 1, :style)
           read_chunks(rest, %{state | phase: :data, idat: [data | state.idat]})
         end
 
@@ -307,6 +328,15 @@ defmodule NativeElixirPdfUtilities.Validators.PngValidator do
 
       {"IEND", _} ->
         error("PNG requires IDAT before IEND")
+
+      {type, _} when type in ["pHYs", "eXIf"] ->
+        metadata =
+          if type == "pHYs",
+            do: NativeElixirPdfUtilities.Validators.ImageMetadataValidator.png_resolution(data),
+            else: NativeElixirPdfUtilities.Validators.ImageMetadataValidator.tiff(data)
+
+        phase = if state.phase == :data, do: :after_data, else: state.phase
+        read_chunks(rest, state |> Map.merge(metadata) |> Map.put(:phase, phase))
 
       {<<first, _::binary>>, _} when first in ?A..?Z ->
         error("unsupported critical PNG chunk #{type}")

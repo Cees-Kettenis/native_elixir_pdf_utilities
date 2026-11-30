@@ -15,11 +15,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ChromiumReadinessBrowserParityTest 
     directory = Paths.project("tmp/browser_parity/chromium_readiness/isolation")
     File.mkdir_p!(directory)
     browser = System.get_env("CHROMIUM_BIN") || System.find_executable("chromium")
+    wrapper = Path.join(directory, "browser-stdio-#{System.unique_integer([:positive])}.sh")
+    quoted_browser = "'" <> String.replace(browser, "'", "'\"'\"'") <> "'"
+
+    # Reuse the first capture to prove ordinary browser output cannot corrupt
+    # the control pipe. Both captures still run the same browser and source.
+    File.write!(
+      wrapper,
+      "#!/bin/sh\nprintf '%s\\n' 'ordinary browser output'\nexec #{quoted_browser} \"$@\"\n"
+    )
+
+    File.chmod!(wrapper, 0o700)
+    on_exit(fn -> File.rm(wrapper) end)
 
     profiles =
-      for index <- 1..2 do
+      for {executable, index} <- [{wrapper, 1}, {browser, 2}] do
         output = Path.join(directory, "capture-#{index}.pdf")
-        assert :ok = ChromiumPool.print_pdf!(browser, url, output)
+        assert :ok = ChromiumPool.print_pdf!(executable, url, output)
         metadata = output |> Kernel.<>(".browser.json") |> File.read!() |> :json.decode()
         refute File.exists?(metadata["profile"])
         assert {text, 0} = System.cmd("pdftotext", [output, "-"])
@@ -28,6 +40,69 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ChromiumReadinessBrowserParityTest 
       end
 
     assert length(Enum.uniq(profiles)) == 2
+  end
+
+  @tag timeout: 15_000
+  test "an inactive tiny SVG page becomes drawable before its screenshot" do
+    # Two fresh captures compare foreground and deliberately backgrounded tabs.
+    # Sharing a reference would skip the browser activation behavior under test.
+    owner = self()
+    svg = File.read!(Paths.fixture("html_to_pdf/svg/small_canvas_stroke.svg"))
+
+    html =
+      "<style>@page{size:48pt 3pt;margin:0}html,body{margin:0}svg{display:block}</style>" <> svg
+
+    url =
+      serve(fn path ->
+        if path == "/hold" do
+          send(owner, {:held_image, self()})
+          receive do: (:release -> {404, "text/plain", "Missing"})
+        else
+          {200, "text/html", html <> ~s|<img src="/hold" style="display:none">|}
+        end
+      end)
+
+    directory = Paths.project("tmp/browser_parity/chromium_readiness/active_svg")
+    File.mkdir_p!(directory)
+    fixture = Path.join(directory, "original.html")
+    File.write!(fixture, html)
+    browser = System.get_env("CHROMIUM_BIN") || System.find_executable("chromium")
+    reference = %{width: 64, height: 4, scale: 1}
+    foreground = Path.join(directory, "foreground")
+    background = Path.join(directory, "background")
+    File.mkdir_p!(foreground)
+    File.mkdir_p!(background)
+
+    assert :ok =
+             ChromiumPool.print_pdf!(
+               browser,
+               fixture,
+               Path.join(foreground, "chromium.pdf"),
+               reference
+             )
+
+    output = Path.join(background, "chromium.pdf")
+
+    capture =
+      Task.async(fn ->
+        ChromiumPool.print_pdf!(browser, url, output, reference,
+          browser_args: ["--remote-debugging-port=0"],
+          timeout: 4_000
+        )
+      end)
+
+    assert_receive {:held_image, request}, 10_000
+    metadata = output |> Kernel.<>(".browser.json") |> File.read!() |> :json.decode()
+
+    activate_other_tab!(metadata["profile"])
+    send(request, :release)
+    assert :ok = Task.await(capture, 10_000)
+
+    assert [%{"focused" => true}] = :json.decode(File.read!(output <> ".readiness.json"))
+
+    png = File.read!(Path.join(foreground, "chromium-svg-0.png"))
+    assert <<137, 80, 78, 71, 13, 10, 26, 10, 13::32, "IHDR", 64::32, 1::32, _::binary>> = png
+    assert png == File.read!(Path.join(background, "chromium-svg-0.png"))
   end
 
   test "caller death closes an active browser and removes its profile" do
@@ -254,6 +329,89 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ChromiumReadinessBrowserParityTest 
     refute File.exists?(output)
   end
 
+  defp activate_other_tab!(profile) do
+    [port, path | _] = File.read!(Path.join(profile, "DevToolsActivePort")) |> String.split("\n")
+
+    assert {:ok, socket} =
+             :gen_tcp.connect(
+               ~c"127.0.0.1",
+               String.to_integer(port),
+               [:binary, active: false, packet: :http_bin],
+               5_000
+             )
+
+    try do
+      key = Base.encode64(:crypto.strong_rand_bytes(16))
+
+      assert :ok =
+               :gen_tcp.send(
+                 socket,
+                 "GET #{path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+               )
+
+      assert {:ok, {:http_response, _version, 101, _reason}} = :gen_tcp.recv(socket, 0, 5_000)
+
+      Stream.repeatedly(fn -> :gen_tcp.recv(socket, 0, 5_000) end)
+      |> Enum.reduce_while(nil, fn
+        {:ok, :http_eoh}, _ -> {:halt, nil}
+        {:ok, {:http_header, _, _, _, _}}, _ -> {:cont, nil}
+      end)
+
+      :ok = :inet.setopts(socket, packet: :raw)
+
+      command = fn id, method, params ->
+        payload = :json.encode(%{id: id, method: method, params: params}) |> IO.iodata_to_binary()
+        size = byte_size(payload)
+        header = if size < 126, do: <<0x81, 0x80 + size>>, else: <<0x81, 0xFE, size::16>>
+        mask = :crypto.strong_rand_bytes(4)
+
+        masked =
+          for {byte, index} <- Enum.with_index(:binary.bin_to_list(payload)),
+              into: <<>>,
+              do: <<Bitwise.bxor(byte, :binary.at(mask, rem(index, 4)))>>
+
+        :ok = :gen_tcp.send(socket, [header, mask, masked])
+        assert {:ok, <<0x81, size>>} = :gen_tcp.recv(socket, 2, 5_000)
+
+        size =
+          case size do
+            126 ->
+              assert {:ok, <<length::16>>} = :gen_tcp.recv(socket, 2, 5_000)
+              length
+
+            127 ->
+              assert {:ok, <<length::64>>} = :gen_tcp.recv(socket, 8, 5_000)
+              length
+
+            length ->
+              length
+          end
+
+        assert {:ok, response} = :gen_tcp.recv(socket, size, 5_000)
+        response = :json.decode(response)
+        assert response["id"] == id
+        refute response["error"]
+        response["result"]
+      end
+
+      # The held response can precede publication of the navigation URL in
+      # TargetInfo. The capture is the only attached page in this fresh browser.
+      [info] =
+        command.(1, "Target.getTargets", %{})["targetInfos"]
+        |> Enum.filter(&(&1["type"] == "page" and &1["attached"]))
+
+      assert is_binary(info["browserContextId"])
+
+      assert %{"targetId" => _} =
+               command.(2, "Target.createTarget", %{
+                 url: "about:blank",
+                 browserContextId: info["browserContextId"]
+               })
+    after
+      :gen_tcp.close(socket)
+    end
+  end
+
   defp serve(response) do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
@@ -269,14 +427,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ChromiumReadinessBrowserParityTest 
                 spawn_link(fn ->
                   receive do
                     {:socket, socket} ->
-                      {:ok, request} = :gen_tcp.recv(socket, 0, 5_000)
-                      [_, path | _] = String.split(request, " ")
-                      {status, type, body} = response.(path)
+                      case :gen_tcp.recv(socket, 0, 5_000) do
+                        {:ok, request} ->
+                          [_, path | _] = String.split(request, " ")
+                          {status, type, body} = response.(path)
 
-                      :gen_tcp.send(socket, [
-                        "HTTP/1.1 #{status} Response\r\nContent-Type: #{type}\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n",
-                        body
-                      ])
+                          :gen_tcp.send(socket, [
+                            "HTTP/1.1 #{status} Response\r\nContent-Type: #{type}\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n",
+                            body
+                          ])
+
+                        {:error, :closed} ->
+                          :ok
+                      end
 
                       :gen_tcp.close(socket)
                   end

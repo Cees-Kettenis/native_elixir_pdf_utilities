@@ -1,10 +1,10 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   Code.require_file(Paths.support("png_fixture.ex"))
   alias NativeElixirPdfUtilities.TestSupport.PngFixture
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Text, Limits}
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, ResourceContext}
 
   alias NativeElixirPdfUtilities.Validators.{
@@ -101,10 +101,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
     html =
       "<body style='--host:8px'><div><?marker name='A'></div><template for='A'><p style='width:var(--host)'>Inert</p></template></body>"
 
-    assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html, @opts)
-    assert diagnostic.source == "width:var(--host)"
-    assert diagnostic.message =~ "declaration/context policy failed"
-    assert diagnostic.operation == :source_style_contexts
+    assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
+
+    assert {:ok, expected} =
+             HtmlToPdf.render(
+               "<body style='--host:8px'><div><p style='width:8px'>Inert</p></div></body>",
+               @opts
+             )
+
+    assert pdf == expected
 
     assert {:ok, _} =
              HtmlToPdf.render(
@@ -401,26 +406,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
     assert diagnostic.message =~ "original byte offset"
   end
 
-  test "a changed preparation policy cannot activate even with permissive counters" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    png = PngFixture.build(1, 1, 2, 8, 0, fn _, _ -> [255, 0, 0] end)
-
-    html =
-      "<body><?start name='A'><img src='pixel.png'><?end?><template for='A'><p>Good</p></template></body>"
-
-    opts =
-      Keyword.put(@opts, :asset_resolver, fn _ ->
-        Limits.install(Map.update!(limits, :max_css_numeric_magnitude, &(&1 + 1)))
-        {:ok, png}
-      end)
-
-    assert {:error, {:invalid_document, diagnostic}} = HtmlToPdf.render(html, opts)
-    assert diagnostic.operation == :parse and diagnostic.source == "template execution"
-    assert diagnostic.message =~ "preparation configuration"
-    assert Process.get({TemplateExecutionValidator, :execution}) == nil
-  end
-
   test "original selected glyph failure cannot disappear with a removed range" do
     html =
       "<body><?start name='A'><p>\u{10FFFF}</p><?end?><template for='A'><p>Good</p></template></body>"
@@ -442,17 +427,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
              HtmlToPdf.render(html, Keyword.put(@opts, :assets, %{"lazy.png" => {:bytes, png}}))
 
     assert {:ok, "Good"} = Text.extract(pdf)
-  end
-
-  test "execution reuses the same input charge while charging both parser passes' work" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    html = "<body><?marker name='A'><template for='A'><p>Bounded</p></template></body>"
-    Limits.install(Map.put(limits, :max_aggregate_html_source_bytes, byte_size(html)))
-    assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
-    assert {:ok, text} = Text.extract(pdf)
-    assert text =~ "Bounded"
-    assert TemplateExecutionValidator.source_charge(html) == byte_size(html)
   end
 
   test "an inert base cannot lend its future resolution to original fragment validation" do
@@ -500,13 +474,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
 
   test "an unmatched original declaration that requires element context blocks replacement" do
     html =
-      "<style>.absent{float:left}</style><body><?start name='A'><p>Old</p><?end?><template for='A'><p>New</p></template><p>After</p></body>"
+      "<style>.absent{animation:spin 1s}</style><body><?start name='A'><p>Old</p><?end?><template for='A'><p>New</p></template><p>After</p></body>"
 
     assert {:error, {:unsupported_html, diagnostic}} = HtmlToPdf.render(html, @opts)
     assert diagnostic.stage == :css and diagnostic.reason == :unsupported_html
     assert diagnostic.operation == :parse
     assert diagnostic.module == TemplateExecutionValidator
-    assert diagnostic.source == "float:left"
+    assert diagnostic.source == "animation:spin 1s"
 
     assert diagnostic.message ==
              "template replacement requires an original context for unmatched_original_context; this authored declaration remains unresolved"
@@ -586,5 +560,86 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionTest do
     end
 
     assert Process.get(execution_key) == nil
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateExecutionGlobalStateTest do
+  use ExUnit.Case, async: false
+  Code.require_file(Paths.support("png_fixture.ex"))
+  alias NativeElixirPdfUtilities.TestSupport.PngFixture
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text, Limits}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    TemplateExecutionValidator
+  }
+
+  @opts [system_font_discovery: false, compress_streams: false]
+
+  test "template work depends on the document even when the depth ceiling is raised" do
+    alias NativeElixirPdfUtilities.Operation
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
+
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+
+    html = "<body><?marker name='A'><template for='A'><p>Hello</p></template></body>"
+    Limits.install(%{limits | max_depth: 100})
+    assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
+    assert {:ok, "Hello"} = Text.extract(pdf)
+
+    measure = fn ->
+      Operation.run(__MODULE__, :render, fn ->
+        {HtmlToPdf.render(html, @opts), ResourceBudgetValidator.snapshot().max_work}
+      end)
+    end
+
+    assert {{:ok, ^pdf}, work} = measure.()
+
+    for depth <- [100, 101] do
+      Limits.install(%{limits | max_depth: depth, max_work: work})
+      assert {{:ok, ^pdf}, ^work} = measure.()
+    end
+
+    Limits.install(%{limits | max_depth: 101, max_work: work - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html, @opts)
+    assert diagnostic.message =~ "max_work"
+
+    Limits.install(%{limits | max_depth: 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html, @opts)
+    assert diagnostic.message =~ "max_depth"
+  end
+
+  test "a changed preparation policy cannot activate even with permissive counters" do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    png = PngFixture.build(1, 1, 2, 8, 0, fn _, _ -> [255, 0, 0] end)
+
+    html =
+      "<body><?start name='A'><img src='pixel.png'><?end?><template for='A'><p>Good</p></template></body>"
+
+    opts =
+      Keyword.put(@opts, :asset_resolver, fn _ ->
+        Limits.install(Map.update!(limits, :max_numeric_magnitude, &(&1 + 1)))
+        {:ok, png}
+      end)
+
+    assert {:error, {:invalid_document, diagnostic}} = HtmlToPdf.render(html, opts)
+    assert diagnostic.operation == :parse and diagnostic.source == "template execution"
+    assert diagnostic.message =~ "preparation configuration"
+    assert Process.get({TemplateExecutionValidator, :execution}) == nil
+  end
+
+  test "execution reuses the same input charge while charging both parser passes' work" do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    html = "<body><?marker name='A'><template for='A'><p>Bounded</p></template></body>"
+    assert {:ok, registry} = NativeElixirPdfUtilities.HtmlToPdf.Font.load_registry(@opts)
+    font_bytes = Enum.sum(Enum.map(registry.embedded, &byte_size(&1.data)))
+    Limits.install(Map.put(limits, :max_input_bytes, font_bytes + byte_size(html)))
+    assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
+    Limits.install(limits)
+    assert {:ok, text} = Text.extract(pdf)
+    assert text =~ "Bounded"
+    assert TemplateExecutionValidator.source_charge(html) == byte_size(html)
   end
 end

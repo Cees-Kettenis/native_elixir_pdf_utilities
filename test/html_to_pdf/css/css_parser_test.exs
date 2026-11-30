@@ -1,7 +1,8 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.CssParser
+  alias NativeElixirPdfUtilities.Validators.CssSelectorValidator
 
   test "editability selectors decode escapes and preserve compound negation specificity" do
     for {token, state} <- [
@@ -30,7 +31,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
            ] = rule.selectors
 
     for selector <- [":read-only()", ":read-write(1)", ":read-onlyness", ":read-wrıte"] do
-      assert {:error, :invalid_css} = CssParser.parse("p#{selector}{color:red}")
+      assert {:error, :invalid_css} = CssSelectorValidator.parse("p#{selector}")
+      assert {:ok, []} = CssParser.parse("p#{selector}{color:red}")
     end
   end
 
@@ -82,7 +84,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
     assert {:ok, [rule]} = CssParser.parse("input:not(:checked){color:blue}")
     assert [%{parts: [input]}] = rule.selectors
     assert [%{pseudo_classes: [:checked]}] = input.negations
-    assert {:error, :invalid_css} = CssParser.parse("input:checked(){color:red}")
+    assert {:error, :invalid_css} = CssSelectorValidator.parse("input:checked()")
+    assert {:ok, []} = CssParser.parse("input:checked(){color:red}")
   end
 
   test "language ranges preserve CSS strings, escapes and negated function boundaries" do
@@ -116,7 +119,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
           ":lang(en",
           ":not(:lang(en)"
         ] do
-      assert {:error, :invalid_css} = CssParser.parse("p" <> source <> "{color:red}")
+      assert {:error, :invalid_css} = CssSelectorValidator.parse("p" <> source)
+      assert {:ok, []} = CssParser.parse("p" <> source <> "{color:red}")
     end
   end
 
@@ -161,6 +165,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
 
   test "attribute selectors share identifier and string escape decoding" do
     for {source, expected} <- [
+          # Selectors 4 (22 January 2026), sections 6.3 and 16.
+          {~S|[title="abc"i]|, {:equals, "title", "abc", :insensitive}},
+          {~S|[x='ok'S]|, {:equals, "x", "ok", :sensitive}},
+          {~S|[x='o\'k'\69]|, {:equals, "x", "o'k", :insensitive}},
+          {~S|[x="\6f k"\73]|, {:equals, "x", "ok", :sensitive}},
+          {~S|[x=oki]|, {:equals, "x", "oki"}},
+          {~S|[x=ends]|, {:equals, "x", "ends"}},
+          {~S|[x=ok\69]|, {:equals, "x", "oki"}},
+          {~S|[x=\6f i]|, {:equals, "x", "oi"}},
+          {~S|[x=\6f  i]|, {:equals, "x", "o", :insensitive}},
           {~S|[data-\6b ind=\41 ctive]|, {:equals, "data-kind", "Active"}},
           {~S|[data-kind="\41 ctive"]|, {:equals, "data-kind", "Active"}},
           {~S|[data-kind='a\,b\"c']|, {:equals, "data-kind", "a,b\"c"}},
@@ -218,15 +232,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
           "p:not(.a\\)",
           "p::before.extra"
         ] do
-      assert {:error, {:invalid_css, diagnostic}} =
-               CssParser.parse_detailed(source <> " {color:red}")
-
-      assert diagnostic.stage == :css
-      assert diagnostic.reason == :invalid_css
-      assert is_binary(diagnostic.source)
-      assert diagnostic.line == 1
-      assert diagnostic.column >= 1
-      assert diagnostic.message =~ "invalid"
+      assert {:error, :invalid_css} = CssSelectorValidator.parse(source)
+      assert {:ok, []} = CssParser.parse_detailed(source <> " {color:red}")
     end
   end
 
@@ -275,55 +282,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
     assert {:ok, [_]} = CssParser.parse("p:only-child, p:only-of-type {color:red}")
   end
 
-  test "positional selector arguments diagnose invalid grammar and excessive integers" do
-    for expression <- [
-          "",
-          "3 n",
-          "+ 2n",
-          "+ 2",
-          "+ n",
-          "3n + -6",
-          "1.0n",
-          "1e2",
-          "٢n",
-          "2n of p",
-          "n 2",
-          "odd+1",
-          "\u00A02n",
-          "n+1\u00A0"
-        ] do
-      assert {:error, {:invalid_css, diagnostic}} =
-               CssParser.parse_detailed("p:nth-child(" <> expression <> "){color:red}")
-
-      assert diagnostic.stage == :css
-      assert diagnostic.reason == :invalid_css
-      assert is_binary(diagnostic.message)
-    end
-
-    for expression <- ["1000000001n", "-1000000001", "n+1000000001"] do
-      assert {:error, {:resource_limit_exceeded, diagnostic}} =
-               CssParser.parse_detailed("p:nth-of-type(" <> expression <> "){color:red}")
-
-      assert diagnostic.stage == :css
-      assert diagnostic.message =~ "max_css_numeric_magnitude"
-      assert diagnostic.source == expression
-      assert diagnostic.operation == :parse
-    end
-
-    alias NativeElixirPdfUtilities.Limits
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_html_numeric_token_bytes: 3})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             CssParser.parse_detailed("p:nth-last-child(1234){color:red}")
-
-    assert diagnostic.stage == :css
-    assert diagnostic.message =~ "max_html_numeric_token_bytes"
-    assert diagnostic.source == "1234"
-    assert diagnostic.operation == :parse
-  end
-
   test "prepared stylesheets retain page options, font faces and ordered rules" do
     css = """
     @page { size: letter; margin: 12pt }
@@ -340,11 +298,60 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
 
     NativeElixirPdfUtilities.HtmlToPdf.RenderCache.with_stylesheets(fn ->
       for _ <- 1..2 do
-        assert {:error, {:invalid_css, diagnostic}} = CssParser.prepare_stylesheet("p { nope }")
-        assert diagnostic.stage == :css
-        assert diagnostic.line == 1
+        assert {:ok, %{rules: [%{declarations: []}]}} = CssParser.prepare_stylesheet("p { nope }")
       end
     end)
+  end
+
+  test "descriptor inspection and rendering ignore the same grouped rules" do
+    alias NativeElixirPdfUtilities.{HtmlToPdf, Info}
+
+    hidden = "@page{size:220pt 130pt}@font-face{font-family:Hidden;src:url(hidden.ttf)}"
+    sibling = "@page{size:240pt 150pt}"
+
+    for group <- [
+          "@unknown{#{hidden}}",
+          "@media print{@unknown{#{hidden}}}",
+          "@supports (display:block){@unknown{#{hidden}}}",
+          "@layer report{@unknown{#{hidden}}}",
+          "p{color:black;@unknown{#{hidden}}}",
+          "@supports (display:unknown){#{hidden}}"
+        ] do
+      assert {:ok, []} = CssParser.page_options(group)
+      assert {:ok, []} = CssParser.font_faces(group)
+      css = group <> sibling
+      assert {:ok, [page_size: "240pt 150pt"]} = CssParser.page_options(css)
+
+      assert {:ok, %{font_faces: [], page_options: [page_size: "240pt 150pt"]}} =
+               CssParser.prepare_stylesheet(css)
+
+      assert {:ok, pdf} =
+               HtmlToPdf.render("<style>#{css}</style><p>Visible</p>",
+                 asset_resolver: fn request ->
+                   flunk("Unexpected resource request #{inspect(request)}")
+                 end
+               )
+
+      assert {:ok, [%{width: 240.0, height: 150.0}]} = Info.page_sizes(pdf)
+    end
+
+    assert {:ok, [%{sources: ["visible.ttf"]}]} =
+             CssParser.font_faces(
+               "@unknown{#{hidden}}@font-face{font-family:Shown;src:url(visible.ttf)}"
+             )
+  end
+
+  test "descriptor conditions use the same namespace bindings in standalone and projected CSS" do
+    alias NativeElixirPdfUtilities.Validators.PrintMediaValidator
+
+    binding = ~s(@namespace s "http://www.w3.org/2000/svg";)
+    rule = "@supports selector(s|rect) { @page { size: letter } }"
+
+    for {css, options} <- [{binding <> rule, [page_size: :letter]}, {rule, []}] do
+      assert {:ok, selected} = PrintMediaValidator.select_rules(css, nil)
+      assert {:ok, ^options} = CssParser.page_options(selected)
+      assert {:ok, ^options} = CssParser.page_options(css)
+    end
   end
 
   test "at-rule preprocessing preserves quoted strings and braces" do
@@ -514,13 +521,35 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
            ]
   end
 
+  test "public parsing folds unqualified attribute names after decoding escapes" do
+    css = ~S|svg[v\69 ewBox][DATA-X=Value] {color:red}|
+
+    for parse <- [&CssParser.parse/1, &CssParser.parse_detailed/1] do
+      assert {:ok, [rule]} = parse.(css)
+
+      assert hd(hd(rule.selectors).parts).attributes == [
+               {:present, "viewbox"},
+               {:equals, "data-x", "Value"}
+             ]
+    end
+
+    assert {:ok, %{rules: [rule]}} = CssParser.prepare_stylesheet(css)
+
+    assert hd(hd(rule.selectors).parts).attributes == [
+             {:present, "viewBox"},
+             {:equals, "DATA-X", "Value"}
+           ]
+  end
+
   test "parse rejects malformed attribute operators, values and flags" do
     for selector <- [
           "[title i]",
           "[title=abc q]",
           "[title=abc is]",
           "[title=abc i s]",
-          "[title=\"abc\"i]",
+          ~S|[title="abc"is]|,
+          ~S|[title='abc'q]|,
+          ~S|[title="abc"i s]|,
           "[title!=abc]",
           "[title==abc]",
           "[title^abc]",
@@ -530,19 +559,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
           "[title='a\nb']",
           "[title=abc\vI]"
         ] do
-      assert CssParser.parse(selector <> " { color:red; }") == {:error, :invalid_css}
+      assert CssSelectorValidator.parse(selector) == {:error, :invalid_css}
+      assert CssParser.parse(selector <> " { color:red; }") == {:ok, []}
     end
   end
 
-  test "parse keeps unsupported selector diagnostics strict" do
-    for css <- [
-          "p:not(div span) { color: red; }",
-          "p:not() { color: red; }",
-          "p::before span { color: red; }",
-          "p:nth-child(2n of .selected) { color: red; }",
-          "p::marker { color: red; }"
-        ] do
-      assert CssParser.parse(css) == {:error, :invalid_css}
+  test "newly supported selector grammar and discarded invalid rules stay distinct" do
+    for selector <- ["p:not(div span)", "p:nth-child(2n of .selected)", "p::marker"] do
+      assert {:ok, [_]} = CssParser.parse(selector <> "{color:red}")
+    end
+
+    for selector <- ["p:not()", "p::before span"] do
+      assert {:error, :invalid_css} = CssSelectorValidator.parse(selector)
+      assert {:ok, []} = CssParser.parse(selector <> "{color:red}")
     end
   end
 
@@ -615,7 +644,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
 
     assert regular == %{
              family: "Report Sans",
-             sources: ["../fonts/report.ttf"],
+             sources: ["../fonts/report.woff2", "../fonts/report.ttf"],
              weight: 400,
              style: :normal
            }
@@ -668,15 +697,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
     assert remote.sources == ["https://example.com/x.ttf"]
 
     for css <- [
-          "@font-face { font-family: X; src: url(x.woff2) format(woff2); }",
+          "@font-face { font-family: X; src: url(x.woff3) format(woff3); }",
           "@font-face { font-family: X; src: url(x.png) format(truetype); }",
           "@font-face { font-family: X; font-weight: bold; }",
           "@font-face { font-family: ''; src: url(x.ttf); }",
           "@font-face { src: url(x.ttf); }",
-          "@font-face { font-family: X; src: url(x.ttf); font-style: oblique; }",
+          "@font-face { font-family: X; src: url(x.ttf); font-style: oblique 100deg; }",
           "@font-face { font-family: X; src: url(x.ttf); font-style: italic !important; }",
-          "@font-face { font-family: X; src: url(x.ttf); font-weight: 950; }",
-          "@font-face { font-family: X; src: url(x.ttf); unicode-range: U+0-FF; }",
+          "@font-face { font-family: X; src: url(x.ttf); font-weight: 1001; }",
+          "@font-face { font-family: X; src: url(x.ttf); unicode-range: U+FF-0; }",
           "@font-face { font-family: X; src: url(x.ttf); font-display: eager; }"
         ] do
       assert CssParser.font_faces(css) == {:error, :invalid_css}
@@ -691,20 +720,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
     assert {:error,
             {:invalid_css,
              %{
-               source: "src: url(x.woff2) format(woff2)",
+               source: "src: url(x.woff3) format(woff3)",
                message:
-                 "line 1: @font-face declaration \"src: url(x.woff2) format(woff2)\" is invalid or unsupported"
+                 "line 1: @font-face declaration \"src: url(x.woff3) format(woff3)\" is invalid or unsupported"
              }}} =
              CssParser.parse_detailed(
-               "@font-face { font-family: X; src: url(x.woff2) format(woff2); }"
+               "@font-face { font-family: X; src: url(x.woff3) format(woff3); }"
              )
 
     assert {:error,
             {:invalid_css,
              %{
-               source: "font-family X",
-               message:
-                 "line 1: @font-face declaration \"font-family X\" is invalid or unsupported"
+               source: "@font-face",
+               message: "line 1: @font-face is missing required \"font-family\" descriptor"
              }}} =
              CssParser.parse_detailed("@font-face { font-family X; src: url(valid.ttf); }")
 
@@ -715,6 +743,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
                message: "line 1: @font-face is missing required \"src\" descriptor"
              }}} =
              CssParser.parse_detailed("@font-face { font-family: X; }")
+  end
+
+  test "page-rule extraction cannot backtrack exponentially through an unmatched quoted block" do
+    source = "x{" <> String.duplicate(~s(\"quoted\" ), 512) <> "@page invalid;"
+    assert {:error, :invalid_css} = CssParser.page_options(source)
   end
 
   test "page_options extracts supported page size and margin defaults" do
@@ -755,8 +788,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
           "@page { marks: crop cross crop; }",
           "@page { bleed: bananas; }",
           "@page { size: A4 landscape portrait; }",
-          "@page { nonsense: value; }",
-          "@page { color }"
+          "@page { nonsense: value; }"
         ] do
       assert CssParser.page_options(css) == {:error, :invalid_css}
       assert CssParser.parse(css) == {:error, :invalid_css}
@@ -774,12 +806,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
              {:ok, []}
   end
 
-  test "page rules reject selectors, named pages, and misspelled at-rules" do
+  test "page rules reject invalid page selectors and retain unknown at-rules" do
     for css <- [
-          "@page :first { size: A5; margin: 1pt; }",
-          "@page rotated { size: letter; }",
-          "@pagefoo { size: A3; }",
-          "@page;"
+          "@page :unknown { size: A5; margin: 1pt; }",
+          "@page rotated invalid { size: letter; }"
         ] do
       assert CssParser.page_options(css) == {:error, :invalid_css}
       assert CssParser.parse(css) == {:error, :invalid_css}
@@ -787,28 +817,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
 
     css = """
     p { color: black; }
-    @page :first { size: A5; margin: 1pt; }
+    @page :unknown { size: A5; margin: 1pt; }
     """
 
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               line: 2,
-               column: 1,
-               source: "@page :first",
-               message: ~s(line 2: page rule "@page :first" is invalid or unsupported)
-             }}} = CssParser.parse_detailed(css)
+    assert {:error, {:invalid_css, %{stage: :css, source: source}}} =
+             CssParser.parse_detailed(css)
 
-    assert {:error,
-            {:invalid_css,
-             %{
-               line: 1,
-               column: 1,
-               source: "@pagefoo",
-               message: ~s(line 1: page rule "@pagefoo" is invalid or unsupported)
-             }}} = CssParser.parse_detailed("@pagefoo { size: A3; }")
+    assert source =~ "@page :unknown"
+
+    assert {:ok, []} = CssParser.parse_detailed("@pagefoo { size: A3; }")
 
     custom_property_css = ~s(:root { --page-rule-label: "@pagefoo"; })
     assert {:ok, [_rule]} = CssParser.parse(custom_property_css)
@@ -1018,11 +1035,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
                CssParser.parse_declarations(" \tCoLoR : red #{marker}\r\n")
     end
 
-    for source <- ["\u00a0color:red", "color\u00a0:red", "color:"] do
-      assert {:error, {:invalid_css, diagnostic}} = CssParser.parse_declarations_detailed(source)
-      assert diagnostic.stage == :css and diagnostic.reason == :invalid_css
-      assert is_binary(diagnostic.source) and is_binary(diagnostic.message)
-    end
+    assert {:ok, [{"\u00a0color", "red"}]} =
+             CssParser.parse_declarations_detailed("\u00a0color:red")
+
+    assert {:ok, [{"color\u00a0", "red"}]} =
+             CssParser.parse_declarations_detailed("color\u00a0:red")
+
+    assert {:ok, []} = CssParser.parse_declarations_detailed("color:")
 
     assert CssParser.parse_declarations(
              " COLOR : var(--Accent) ; --Accent: #336699; --accent: #663399 "
@@ -1038,61 +1057,47 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
              {:ok, [{"display", "none", :important}]}
   end
 
-  test "parse rejects malformed CSS" do
-    assert CssParser.parse("p color: red;") == {:error, :invalid_css}
-    assert CssParser.parse("p { color: red; } dangling") == {:error, :invalid_css}
-    assert CssParser.parse("p { color: red;") == {:error, :invalid_css}
-    assert CssParser.parse("p { color: red; } /* unterminated") == {:error, :invalid_css}
-    assert CssParser.parse(~S|[title="open" { color: red; }|) == {:error, :invalid_css}
-    assert CssParser.parse("p] { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("{}") == {:error, :invalid_css}
-    assert CssParser.parse("p, { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("> p { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p > { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p > span > { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p > { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("123 { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p#one#two { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p:active { color: red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p { : red; }") == {:error, :invalid_css}
-    assert CssParser.parse("p { color: ; }") == {:error, :invalid_css}
-    assert CssParser.parse("p { color }") == {:error, :invalid_css}
+  test "syntax recovery keeps complete rules and discards invalid selectors and declarations" do
+    for css <- [
+          "p { color: red; } dangling",
+          "p { color: red;",
+          "p { color: red; } /* unterminated"
+        ] do
+      assert {:ok, [%{declarations: [{"color", "red"}]}]} = CssParser.parse(css)
+    end
+
+    for css <- [
+          "p color:red;",
+          ~S|[title="open" {color:red}|,
+          "p]{color:red}",
+          "{}",
+          "p,{color:red}",
+          "> p{color:red}",
+          "p >{color:red}",
+          "p > span >{color:red}",
+          "123{color:red}"
+        ] do
+      assert {:ok, []} = CssParser.parse(css), css
+    end
+
+    for css <- ["p{:red}", "p{color:}", "p{color}"] do
+      assert {:ok, [%{declarations: []}]} = CssParser.parse(css)
+    end
+
+    assert {:ok, [_]} = CssParser.parse("p:active{color:red}")
     assert CssParser.parse("") == {:ok, []}
     assert CssParser.parse(:not_css) == {:error, :invalid_css}
     assert CssParser.parse_declarations(:not_css) == {:error, :invalid_css}
   end
 
   test "parse_detailed returns source details for malformed CSS" do
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               line: 1,
-               column: 1,
-               source: "",
-               message: ~s(line 1: declaration "" is invalid or unsupported)
-             }}} = CssParser.parse_detailed("p {}")
+    assert {:ok, [%{declarations: []}]} = CssParser.parse_detailed("p {}")
 
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               line: 1,
-               source: "",
-               message: ~s(line 1: declaration "" is invalid or unsupported)
-             }}} = CssParser.parse_detailed("p { color: red; } div {}")
+    assert {:ok, [%{declarations: [{"color", "red"}]}, %{declarations: []}]} =
+             CssParser.parse_detailed("p { color: red; } div {}")
 
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               line: 1,
-               column: 5,
-               source: "1/* hidden */bad: value"
-             }}} = CssParser.parse_detailed("p { 1/* hidden */bad: value; }")
+    assert {:ok, [%{declarations: []}]} =
+             CssParser.parse_detailed("p { 1/* hidden */bad: value; }")
 
     assert {:error,
             {:invalid_css,
@@ -1132,11 +1137,103 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserTest do
           "input:enabled(x)",
           "input:unknown"
         ] do
-      assert {:error, :invalid_css} = CssParser.parse(selector <> " { color:blue; }")
+      assert {:error, :invalid_css} = CssSelectorValidator.parse(selector)
+      assert {:ok, []} = CssParser.parse(selector <> " { color:blue; }")
     end
 
     assert {:ok, [rule]} = CssParser.parse("input:enabled { color:blue; }")
     assert hd(rule.selectors).specificity == {0, 1, 1}
     assert hd(hd(rule.selectors).parts).pseudo_classes == [:enabled]
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.CssParser
+  alias NativeElixirPdfUtilities.Validators.CssSelectorValidator
+
+  test "position fallbacks preserve the declaration or return its admission error" do
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    block = "top:2pt"
+    css = "@position-try --fallback {#{block}}"
+    required = byte_size(css) + byte_size(block)
+
+    for prepare <- [&CssParser.prepare_stylesheet/1, &CssParser.prepare_source_stylesheet/1] do
+      Limits.install(%{limits | max_input_bytes: required - 1})
+      assert {:error, {:resource_limit_exceeded, %{stage: :css}}} = prepare.(css)
+      Limits.install(%{limits | max_input_bytes: required})
+      assert {:ok, %{cascade: %{position_tries: %{"--fallback" => [_]}}}} = prepare.(css)
+    end
+  end
+
+  test "descriptor readers preserve their error contracts across input limits" do
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+
+    css = "p{color:red}"
+    Limits.install(%{limits | max_input_bytes: byte_size(css)})
+
+    for read <- [&CssParser.font_faces/1, &CssParser.page_options/1] do
+      assert read.(css) == {:ok, []}
+      assert read.(<<255>>) == {:error, :invalid_css}
+    end
+
+    Limits.install(%{limits | max_input_bytes: byte_size(css) - 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = CssParser.parse_detailed(css)
+    assert diagnostic.stage == :css
+    assert diagnostic.message =~ "max_input_bytes"
+    assert CssParser.font_faces(css) == {:error, {:resource_limit_exceeded, diagnostic}}
+    assert CssParser.page_options(css) == {:error, {:resource_limit_exceeded, diagnostic}}
+  end
+
+  test "positional selector arguments diagnose invalid grammar and excessive integers" do
+    for expression <- [
+          "",
+          "3 n",
+          "+ 2n",
+          "+ 2",
+          "+ n",
+          "3n + -6",
+          "1.0n",
+          "1e2",
+          "٢n",
+          "n 2",
+          "odd+1",
+          "\u00A02n",
+          "n+1\u00A0"
+        ] do
+      assert {:error, :invalid_css} =
+               CssSelectorValidator.parse("p:nth-child(" <> expression <> ")")
+
+      assert {:ok, []} = CssParser.parse_detailed("p:nth-child(" <> expression <> "){color:red}")
+    end
+
+    for expression <- ["4294967296n", "-4294967296", "n+4294967296"] do
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               CssParser.parse_detailed("p:nth-of-type(" <> expression <> "){color:red}")
+
+      assert diagnostic.stage == :css
+      assert diagnostic.message =~ "max_numeric_magnitude"
+      assert diagnostic.source == expression
+      assert diagnostic.operation == :parse
+    end
+
+    alias NativeElixirPdfUtilities.Limits
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    Limits.install(%{limits | max_numeric_token_bytes: 3})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             CssParser.parse_detailed("p:nth-last-child(1234){color:red}")
+
+    assert diagnostic.stage == :css
+    assert diagnostic.message =~ "max_numeric_token_bytes"
+    assert diagnostic.source == "1234"
+    assert diagnostic.operation == :parse
   end
 end

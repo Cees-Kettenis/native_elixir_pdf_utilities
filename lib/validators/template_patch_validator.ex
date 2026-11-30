@@ -31,21 +31,22 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
   @spec with_parser_invocation(term(), (String.t() -> term())) :: term()
   def with_parser_invocation(source, consumer) do
     HtmlValidator.with_render_budget(fn ->
-      with {:ok, source} <- HtmlValidator.validate_html_source(source) do
-        key = {__MODULE__, :invocation}
-        prior = Process.get(key)
-        invocation = %{id: make_ref(), source: source, handles: %{}}
-        Process.put(key, invocation)
+      key = {__MODULE__, :invocation}
+      prior = Process.get(key)
+      invocation = %{id: make_ref(), source: source, handles: %{}}
+      Process.put(key, invocation)
 
-        try do
-          NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.with_parser_scope(
-            invocation.id,
-            source,
-            fn -> consumer.(source) end
-          )
-        after
-          if prior, do: Process.put(key, prior), else: Process.delete(key)
-        end
+      try do
+        NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.with_parser_scope(
+          invocation.id,
+          source,
+          fn ->
+            with {:ok, source} <- HtmlValidator.validate_html_source(source, :parser),
+                 do: consumer.(source)
+          end
+        )
+      after
+        if prior, do: Process.put(key, prior), else: Process.delete(key)
       end
     end)
   end
@@ -94,12 +95,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
     HtmlValidator.with_render_budget(fn ->
       invocation = Process.get({__MODULE__, :invocation})
 
-      HtmlValidator.reserve_render_resource(
-        :max_html_tree_work,
-        map_size(tree.nodes) * (Limits.get(:max_html_depth) + 1) +
-          byte_size(tree.nodes[tree.root].source.text),
-        :html
-      )
+      tree_work = reserve_tree_work(tree)
 
       with :ok <- require_invocation(invocation, tree),
            mapped =
@@ -148,10 +144,11 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
           invocation: invocation.id,
           kind: :insertion_plan,
           tree: tree,
+          tree_work: tree_work,
           context: context,
           consumed: false,
           limits: Limits.effective(),
-          counters: Process.get({HtmlValidator, :render_budget})
+          counters: NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.snapshot()
         }
 
         current = Process.get({__MODULE__, :invocation})
@@ -272,7 +269,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
           entry.context.insertion.ancestors
           |> tl()
           |> Enum.map(fn id ->
-            HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+            HtmlValidator.reserve_render_resource(:max_work, 1, :html)
             node = tree.nodes[id]
             if node.type == :element, do: Map.get(node, :tag), else: :fragment_tree
           end)
@@ -319,11 +316,12 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
           invocation: invocation.id,
           kind: :candidate_projection,
           tree: tree,
+          tree_work: plan.tree_work,
           plan: handle,
           context: context,
           consumed: false,
           limits: Limits.effective(),
-          counters: Process.get({HtmlValidator, :render_budget})
+          counters: NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.snapshot()
         }
 
         Process.put(key, %{current | handles: Map.put(current.handles, candidate_handle, entry)})
@@ -453,7 +451,8 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
   defp issue_renderer_policy(handle, tree, candidate, prepare, consumer) do
     resource_context = ResourceContext.current()
     limits = Limits.effective()
-    source = Process.get({__MODULE__, :invocation}).handles[handle].context.source
+    plan = Process.get({__MODULE__, :invocation}).handles[handle]
+    source = plan.context.source
 
     with :ok <- ResourceValidator.validate_context(resource_context) do
       FontValidator.with_budget(fn ->
@@ -479,6 +478,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
             invocation: invocation.id,
             kind: :renderer_policy,
             tree: tree,
+            tree_work: plan.tree_work,
             plan: handle,
             candidate: candidate,
             context: evidence,
@@ -488,7 +488,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
             font_budget: Process.get({FontValidator, :budget}),
             image_counters:
               for(index <- 1..3, do: :atomics.get(resource_context.image_budget, index)),
-            counters: Process.get({HtmlValidator, :render_budget})
+            counters: NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.snapshot()
           }
 
           Process.put(key, %{
@@ -608,22 +608,37 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
         )
   end
 
-  defp live_entry(handle, tree) do
-    HtmlValidator.reserve_render_resource(
-      :max_html_tree_work,
-      map_size(tree.nodes) * (Limits.get(:max_html_depth) + 1) +
-        byte_size(tree.nodes[tree.root].source.text),
-      :html
-    )
+  # The node table can retain a closed subtree in each ancestor's projection.
+  # Count those copies once when issuing a plan, including template fragments.
+  defp reserve_tree_work(tree) do
+    base = map_size(tree.nodes) + byte_size(tree.nodes[tree.root].source.text)
+    HtmlValidator.reserve_render_resource(:max_work, base, :html)
 
+    Enum.reduce(tree.nodes, base, fn {_id, node}, work ->
+      reserve_projection_work(Map.get(node, :projection), work)
+    end)
+  end
+
+  defp reserve_projection_work(node, work) do
+    if is_nil(node) do
+      work
+    else
+      HtmlValidator.reserve_render_resource(:max_work, 1, :html)
+      work = Enum.reduce(Map.get(node, :children, []), work + 1, &reserve_projection_work/2)
+      reserve_projection_work(Map.get(node, :content), work)
+    end
+  end
+
+  defp live_entry(handle, tree) do
     invocation = Process.get({__MODULE__, :invocation})
     entry = if invocation && is_reference(handle), do: Map.get(invocation.handles, handle)
-    budget = Process.get({HtmlValidator, :render_budget})
+    if entry, do: HtmlValidator.reserve_render_resource(:max_work, entry.tree_work, :html)
+    budget = NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.snapshot()
 
     counters_valid? =
       is_map(budget) and is_map(entry) and
         Enum.all?(entry.counters, fn {limit, used} ->
-          limit == :max_html_depth or Map.get(budget, limit, 0) >= used
+          limit == :max_depth or Map.get(budget, limit, 0) >= used
         end)
 
     if entry && entry.invocation == invocation.id && entry.tree == tree && counters_valid? &&
@@ -665,7 +680,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
   end
 
   defp ancestor_ids(tree, id, ancestors) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :html)
     node = tree.nodes[id]
     ancestors = [id | ancestors]
 
@@ -675,7 +690,7 @@ defmodule NativeElixirPdfUtilities.Validators.TemplatePatchValidator do
   end
 
   defp style_ids(tree, id) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :html)
     node = tree.nodes[id]
 
     own =

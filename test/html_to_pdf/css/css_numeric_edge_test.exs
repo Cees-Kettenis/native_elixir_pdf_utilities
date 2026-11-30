@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CssNumericEdgeTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.{CssMathValidator, HtmlValidator}
@@ -150,27 +150,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssNumericEdgeTest do
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              CssMathValidator.resolve_length(
                calculation,
-               Limits.get(:max_css_numeric_magnitude) + 1
+               Limits.get(:max_numeric_magnitude) + 1
              )
 
-    assert diagnostic.message =~ "max_css_numeric_magnitude"
-  end
-
-  test "font-dependent calculations use selected initial metrics and retain loading failures" do
-    environment = %{source_font_options: [system_font_discovery: false]}
-    assert {:ok, value, %{length: 1}} = CssMathValidator.evaluate("1ex", environment)
-    assert value > 0
-
-    previous = Limits.effective()
-    on_exit(fn -> Limits.install(previous) end)
-    Limits.install(Map.put(previous, :max_font_source_bytes, 1))
-
-    assert {:render_resource_limit, {:error, {:resource_limit_exceeded, diagnostic}}} =
-             catch_throw(CssMathValidator.evaluate("1ex", environment))
-
-    assert is_atom(diagnostic.stage)
-    assert diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.message =~ "max_font_source_bytes"
+    assert diagnostic.message =~ "max_numeric_magnitude"
   end
 
   test "percentage color calculations retain their percentage scale" do
@@ -180,5 +163,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssNumericEdgeTest do
     assert_in_delta red, 0.2, 1.0e-6
     assert_in_delta green, 0.2, 1.0e-6
     assert_in_delta blue, 0.3, 1.0e-6
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.CssNumericEdgeGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Validators.{CssMathValidator}
+
+  test "font-dependent calculations use selected initial metrics and retain loading failures" do
+    environment = %{source_font_options: [system_font_discovery: false]}
+    assert {:ok, value, %{length: 1}} = CssMathValidator.evaluate("1ex", environment)
+    assert value > 0
+
+    previous = Limits.effective()
+    on_exit(fn -> Limits.install(previous) end)
+    Limits.install(Map.put(previous, :max_input_bytes, 1))
+
+    assert {:render_resource_limit, {:error, {:resource_limit_exceeded, diagnostic}}} =
+             catch_throw(CssMathValidator.evaluate("1ex", environment))
+
+    assert is_atom(diagnostic.stage)
+    assert diagnostic.reason == :resource_limit_exceeded
+    assert diagnostic.message =~ "max_input_bytes"
   end
 end

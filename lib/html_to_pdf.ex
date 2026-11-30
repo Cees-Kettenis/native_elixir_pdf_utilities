@@ -15,10 +15,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
     * paginate layout boxes
     * write PDF bytes
 
-  The supported surface is a strict, document-oriented HTML/CSS subset.
-  Malformed structure and unsupported features return errors instead of using
-  browser-like guessing. Unsupported text graphemes are visibly replaced by
-  default. See the
+  The renderer supports a document-oriented HTML/CSS subset. It skips invalid
+  CSS selector rules. Invalid values for supported properties can return a CSS
+  diagnostic. Unsupported text graphemes are visibly replaced by default. See the
   [HTML-to-PDF compatibility guide](html-to-pdf-compatibility.html) for the
   current element, CSS, layout, image, and font support.
   """
@@ -31,7 +30,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   alias NativeElixirPdfUtilities.HtmlToPdf.Layout
   alias NativeElixirPdfUtilities.HtmlToPdf.PageFurniture
   alias NativeElixirPdfUtilities.HtmlToPdf.PageGeometry
-  alias NativeElixirPdfUtilities.HtmlToPdf.Pagination
   alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
   alias NativeElixirPdfUtilities.Diagnostics
@@ -86,13 +84,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   @typedoc "Context supplied to a caller-provided asset resolver."
   @type asset_request :: %{
           required(:reference) => String.t(),
-          required(:kind) => :image | :background_image | :font
+          required(:kind) => :image | :background_image | :font | :color_profile
         }
   @typedoc "A callback that supplies bytes without giving the renderer network access."
   @type asset_resolver ::
           (asset_request() -> {:ok, binary()} | :not_found | {:error, term()})
   @type unsupported_glyphs :: :replace | :error
   @type outlines :: :headings | [NativeElixirPdfUtilities.Outlines.item_input()] | false | nil
+  @type hyphenation_dictionary :: %{
+          required(:provenance) => %{
+            required(:source) => String.t(),
+            optional(:version) => String.t(),
+            optional(:license) => String.t()
+          },
+          optional(:patterns) => [String.t()],
+          optional(:exceptions) => [String.t()]
+        }
   @type render_option ::
           {:html_recovery, boolean()}
           | {:forms, :interactive | :static}
@@ -109,6 +116,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:default_font, String.t() | [String.t()]}
           | {:fonts, [map() | keyword() | {String.t(), String.t()}]}
           | {:system_font_discovery, boolean()}
+          | {:hyphenation_dictionaries, %{optional(String.t()) => hyphenation_dictionary()}}
           | {:metadata, pdf_metadata()}
           | {:outlines, outlines()}
           | {:page_furniture, page_furniture() | false | nil}
@@ -135,6 +143,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | :resource_not_found
           | :resource_limit_exceeded
           | :unsupported_form
+          | :unsupported_font
           | :unsupported_glyph
           | :unsupported_html
           | File.posix()
@@ -168,10 +177,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   `{width, height}` in CSS pixels and `:image_selection_density` as a positive
   number, defaulting to the effective page area and density 1. Pictures compose
   inline by default and accept authored `display:block` for block placement.
-  Stream compression and TrueType font subsetting are enabled by default to keep
-  PDFs small. Set `compress_streams: false` or `subset_fonts: false` to opt out.
-  Subsetting retains the original glyph IDs for PDF character mapping and keeps
-  the full font when its license forbids subsetting.
+  Stream compression and font subsetting are enabled by default to keep PDFs
+  small. Set `compress_streams: false` or `subset_fonts: false` to opt out.
+  TrueType subsetting preserves original glyph IDs. Fonts with embedding
+  permissions that prohibit subsetting require the full font program.
   Metadata supports title, author, subject, keywords, producer, creation date,
   and modification date. An HTML `<title>` supplies the PDF title when
   `metadata[:title]` is not set.
@@ -191,7 +200,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   Set `:outlines` to `:headings` to turn visible `h1` through `h6` elements
   into nested PDF bookmarks using their final positions after pagination. An
   exact outline list accepted by `NativeElixirPdfUtilities.Outlines.put/2` may
-  also be supplied. Outlines are omitted by default.
+  also be supplied. Omitting `:outlines` or passing `nil` uses CSS-authored
+  bookmarks when present. Pass `false` to disable them.
 
   `:page_size` accepts the CSS named sizes `:a5`, `:a4`, `:a3`, `:b5`, `:b4`,
   `:jis_b5`, `:jis_b4`, `:letter`, `:legal`, and `:ledger`, optionally paired
@@ -260,39 +270,43 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   @doc """
   Reads an HTML file, renders it to PDF, and writes the PDF to `output_path`.
 
-  Returns `:ok` after writing the output file or `{:error, {reason, diagnostic}}` if reading,
-  rendering, or writing fails. Rendering options are the same as `render/2`.
+  The file is staged on the destination filesystem. A top-level call authorizes
+  a single rename after its final deadline and memory checks. A
+  failed render, timeout, or write leaves the previous file in place. Once
+  authorized, the rename can complete even if the caller exits. Concurrent
+  successful writes leave the last installed PDF at the path.
+
+  The output directory must permit file creation and renaming, including when
+  replacing an existing writable regular file. If the filesystem denies the
+  write, the diagnostic identifies the output path and the `:write` operation.
+  Output symlinks are followed. A replacement keeps the ordinary permission
+  bits. Ownership and extended permissions follow filesystem creation rules.
+  Other hard links keep the previous file.
+
+  Returns `:ok` after installation or `{:error, {reason, diagnostic}}` on failure.
+  Rendering options are the same as `render/2`.
   """
   @spec render_file(String.t(), String.t(), [render_option()]) ::
           :ok | {:error, detailed_error_reason()}
   def render_file(input_path, output_path, opts \\ []) do
-    NativeElixirPdfUtilities.Operation.run(__MODULE__, :render_file, fn ->
-      case HtmlValidator.validate_paths(input_path, output_path) do
-        {:ok, %{input_path: input_path, output_path: output_path}} ->
-          case NativeElixirPdfUtilities.FileReader.read(
-                 input_path,
-                 NativeElixirPdfUtilities.Limits.get(:max_html_source_bytes)
-               ) do
-            {:ok, html} ->
-              case render(html, opts) do
-                {:ok, pdf_binary} ->
-                  case File.write(output_path, pdf_binary) do
-                    :ok ->
-                      :ok
-
-                    {:error, reason} ->
-                      file_error(reason, :write, output_path)
-                  end
-
-                {:error, {reason, detail}} ->
-                  {:error,
-                   {reason,
-                    Diagnostics.with_context(detail,
-                      operation: :render_file,
-                      module: __MODULE__,
-                      source: input_path
-                    )}}
-              end
+    result =
+      NativeElixirPdfUtilities.AtomicFile.replace(output_path, fn prepare_output ->
+        NativeElixirPdfUtilities.Operation.run(__MODULE__, :render_file, fn ->
+          with {:ok, _paths} <- HtmlValidator.validate_paths(input_path, output_path),
+               {:ok, html} <-
+                 NativeElixirPdfUtilities.FileReader.read(
+                   input_path,
+                   NativeElixirPdfUtilities.Limits.get(:max_input_bytes)
+                 ),
+               {:ok, bytes} <- render(html, opts) do
+            with {:ok, staged} <- prepare_output.() do
+              File.write(staged, bytes, [:exclusive])
+            end
+          else
+            {:error, {:invalid_path, diagnostic}} ->
+              {:error,
+               {:invalid_path,
+                Diagnostics.with_context(diagnostic, operation: :render_file, module: __MODULE__)}}
 
             {:error, {reason, diagnostic}} ->
               {:error,
@@ -306,13 +320,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
             {:error, reason} ->
               file_error(reason, :read, input_path)
           end
+        end)
+      end)
 
-        {:error, {reason, diagnostic}} ->
-          {:error,
-           {reason,
-            Diagnostics.with_context(diagnostic, operation: :render_file, module: __MODULE__)}}
-      end
-    end)
+    case result do
+      {:error, reason} when is_atom(reason) -> file_error(reason, :write, output_path)
+      result -> result
+    end
   end
 
   defp do_render(html, opts) do
@@ -328,15 +342,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
             ResourceValidator.renderer_context_options(opts),
             image_budget,
             fn _context ->
-              with {:ok, prepared} <-
-                     NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.prepare_source(
-                       html,
-                       opts,
-                       image_budget
-                     ),
-                   {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options) do
-                {:ok, pdf_binary}
-              end
+              NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.with_document(fn ->
+                with {:ok, prepared} <-
+                       NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.prepare_source(
+                         html,
+                         opts,
+                         image_budget
+                       ),
+                     {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options) do
+                  {:ok, pdf_binary}
+                end
+              end)
             end
           )
 
@@ -369,10 +385,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
                styled_tree,
                Keyword.get(effective_opts, :unsupported_glyphs, :replace)
              ),
-           {:ok, layout_tree} <-
-             Font.with_measurement_cache(fn -> layout_document(styled_tree, effective_opts) end),
-           {:ok, layout_tree} <- Layout.resolve_images(layout_tree),
-           {:ok, pages} <- Pagination.paginate(layout_tree, effective_opts),
+           {:ok, layout_tree, pages} <-
+             NativeElixirPdfUtilities.HtmlToPdf.PagedDocument.prepare(
+               styled_tree,
+               effective_opts,
+               opts,
+               &layout_document/2
+             ),
            effective_opts <- prepared_outline_options(pages, effective_opts),
            {:ok, pages} <-
              PageFurniture.decorate(pages, layout_tree, effective_opts, image_budget) do
@@ -390,10 +409,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   defp prepared_outline_options(pages, opts) do
     outlines =
       case Keyword.get(opts, :outlines) do
-        :headings -> OutlineDetector.from_paginated_headings(pages)
-        false -> []
-        nil -> []
-        outlines -> outlines
+        :headings ->
+          OutlineDetector.from_paginated_headings(pages)
+
+        false ->
+          []
+
+        nil ->
+          if Map.has_key?(hd(pages), :page_name),
+            do: OutlineDetector.from_css_bookmarks(pages),
+            else: []
+
+        outlines ->
+          outlines
       end
 
     Keyword.put(opts, :outlines, outlines)

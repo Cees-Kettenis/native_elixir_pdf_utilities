@@ -301,18 +301,21 @@ These subsets are test assets; the library's bundled STIX face is unmodified.
 
 ## Unicode line breaking and emoji data
 
-The Elixir line-break tables retain the Unicode 15.0 automaton from
-`unicode-linebreak` 0.1.5 under its
+The Elixir line breaker uses Unicode 17.0 data and UAX #14 revision 55.
+The project retains the notice for its earlier Unicode 15.0 line-break data
+from `unicode-linebreak` 0.1.5 under the
 [Apache 2.0 license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/unicode-linebreak-APACHE-2.0.txt).
 ECMAScript Unicode string-property tables retain the generated data previously
 provided by `regress` 0.12 under its
 [MIT license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/unicode-string-properties-MIT.txt).
-Both are immutable data used by Elixir code. Their Rust implementations are not
-included in this library.
+The package contains generated data and Elixir code.
 
 Unicode 17 character-property tables and Unicode 16 UTS46 host-admission tables
 retain the [Unicode License v3](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/unicode-character-properties-UNICODE-3.0.txt).
 The generated modules record the original Unicode data URLs and SHA-256 hashes.
+
+Locale-specific quotation marks come from ICU 78 CLDR data. The package includes
+the [ICU 78 copyright and license notice](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/icu-78-quotation-LICENSE.txt).
 
 Rounded native control contours adapt Skia's conic subdivision and quadratic
 conversion algorithms under its [BSD 3-Clause license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/skia-BSD-3-Clause.txt).
@@ -339,3 +342,20 @@ RustlerPrecompiled verifies the downloaded archive against that manifest.
 These hashes identify the expected downloads. Verifying the Rust dependencies
 compiled into a binary also requires the corresponding build inputs or build
 provenance.
+
+## CFF character mappings
+
+The CFF standard strings, predefined charsets and StandardEncoding mappings in
+`lib/html_to_pdf/font/cff_data.ex` follow Adobe Technical Note 5176. The generator
+uses fontTools under its MIT license. Its notice is retained in
+`priv/licenses/cff-character-mappings-MIT.txt`.
+
+## Brotli dictionary and transform data
+
+The Brotli static dictionary, context tables, dictionary transforms and codec
+fixture sources come from [Google Brotli v1.2.0](https://github.com/google/brotli/tree/v1.2.0)
+and retain its MIT license. The complete notice is in
+[brotli-MIT.txt](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/brotli-MIT.txt).
+The source hashes and development generator are recorded in
+[scripts/data/brotli-source.json](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/scripts/data/brotli-source.json).
+No download or external Brotli executable is used during rendering.

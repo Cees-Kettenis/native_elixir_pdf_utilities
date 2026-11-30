@@ -15,7 +15,7 @@ defmodule NativeElixirPdfUtilities.Validators.CssReferenceValidator do
           {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def scan(source, mapper \\ nil) do
     HtmlValidator.with_render_budget(fn ->
-      with {:ok, source} <- HtmlValidator.validate_css_source(source, :declarations),
+      with {:ok, source} <- HtmlValidator.validate_css_source(source, :declarations, :admitted),
            :ok <-
              if(is_nil(mapper) or is_function(mapper, 2),
                do: :ok,
@@ -28,7 +28,7 @@ defmodule NativeElixirPdfUtilities.Validators.CssReferenceValidator do
                    source: "source_mapper"
                  )
              ) do
-        HtmlValidator.reserve_render_resource(:max_css_work, 4 * byte_size(source), :css)
+        HtmlValidator.reserve_render_resource(:max_work, 4 * byte_size(source), :css)
 
         {units, _finish} =
           source

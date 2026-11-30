@@ -1,9 +1,43 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.Pdf.Reader
+
+  test "public resolver functions diagnose malformed document object records" do
+    malformed_object = %{objects: %{{1, 0} => %{unexpected: true}}}
+
+    for result <- [
+          Reader.resolve(malformed_object, {:ref, {1, 0}}),
+          Reader.dictionary(malformed_object, {:ref, {1, 0}}),
+          Reader.fetch(malformed_object, {:ref, {1, 0}}, "Value")
+        ] do
+      assert {:error, {:invalid_pdf_input, diagnostic}} = result
+      assert diagnostic.stage == :resolution
+      assert diagnostic.operation == :read
+      assert diagnostic.module == Reader
+      assert diagnostic.message == "indirect object record is malformed; object 1 0"
+    end
+
+    assert {:error, {:invalid_pdf_input, stream_diagnostic}} =
+             Reader.decoded_stream(
+               %{objects: %{{1, 0} => %{value: 42}}},
+               {:ref, {1, 0}}
+             )
+
+    assert stream_diagnostic.stage == :stream
+    assert stream_diagnostic.operation == :read
+    assert stream_diagnostic.module == Reader
+    assert stream_diagnostic.message == "stream object record is malformed; object 1 0"
+  end
+end
+
+defmodule NativeElixirPdfUtilities.Pdf.ReaderGlobalStateTest do
   use ExUnit.Case, async: false
 
   alias NativeElixirPdfUtilities.Merge
+  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Text
 
@@ -116,6 +150,9 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
   end
 
   test "limits generic array and dictionary nesting before recursive descent" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    Limits.install(%{original | max_depth: 100})
     valid_array = String.duplicate("[", 100) <> "0" <> String.duplicate("]", 100)
 
     valid_dictionary =
@@ -154,7 +191,7 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
                  ])
                )
 
-      assert message == "PDF value nesting depth exceeds the 100-level limit; object 3 0"
+      assert message == "PDF value nesting depth exceeds max_depth (100-level limit); object 3 0"
     end
 
     nested_trailer = String.duplicate("[", 100) <> "0" <> String.duplicate("]", 100)
@@ -170,7 +207,7 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
                )
              )
 
-    assert trailer_message == "PDF value nesting depth exceeds the 100-level limit"
+    assert trailer_message == "PDF value nesting depth exceeds max_depth (100-level limit)"
 
     nested_stream_dictionary =
       String.duplicate("[", 100) <> "0" <> String.duplicate("]", 100)
@@ -190,7 +227,8 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
                ])
              )
 
-    assert stream_message == "PDF value nesting depth exceeds the 100-level limit; object 3 0"
+    assert stream_message ==
+             "PDF value nesting depth exceeds max_depth (100-level limit); object 3 0"
   end
 
   test "resolves indirect chains and rejects reference cycles" do
@@ -263,33 +301,6 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
     assert_error(Reader.dictionary(document, 42), :invalid_pdf_input, :resolution)
     assert_error(Reader.fetch(document, %{}, 42), :invalid_pdf_input, :resolution)
     assert Reader.fetch(document, %{"A" => 1}, "A") == {:ok, 1}
-  end
-
-  test "public resolver functions diagnose malformed document object records" do
-    malformed_object = %{objects: %{{1, 0} => %{unexpected: true}}}
-
-    for result <- [
-          Reader.resolve(malformed_object, {:ref, {1, 0}}),
-          Reader.dictionary(malformed_object, {:ref, {1, 0}}),
-          Reader.fetch(malformed_object, {:ref, {1, 0}}, "Value")
-        ] do
-      assert {:error, {:invalid_pdf_input, diagnostic}} = result
-      assert diagnostic.stage == :resolution
-      assert diagnostic.operation == :read
-      assert diagnostic.module == Reader
-      assert diagnostic.message == "indirect object record is malformed; object 1 0"
-    end
-
-    assert {:error, {:invalid_pdf_input, stream_diagnostic}} =
-             Reader.decoded_stream(
-               %{objects: %{{1, 0} => %{value: 42}}},
-               {:ref, {1, 0}}
-             )
-
-    assert stream_diagnostic.stage == :stream
-    assert stream_diagnostic.operation == :read
-    assert stream_diagnostic.module == Reader
-    assert stream_diagnostic.message == "stream object record is malformed; object 1 0"
   end
 
   test "rejects malformed headers, final pointers, lexical syntax, and trailers" do
@@ -752,6 +763,10 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
   end
 
   test "validates predictor selection, dimensions, and truncated rows" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    Limits.install(%{original | max_decoded_bytes: 25_000_000})
+
     assert decoded_stream("726177>", {:name, "ASCIIHexDecode"}, %{"Predictor" => 1}) ==
              {:ok, "raw"}
 
@@ -811,6 +826,9 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderTest do
   end
 
   test "enforces final decoded-stream size and ratio limits" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    Limits.install(%{original | max_decoded_bytes: 25_000_000})
     oversized = :binary.copy(<<129, ?A>>, div(25_000_000, 128) + 1) <> <<128>>
 
     assert_error(

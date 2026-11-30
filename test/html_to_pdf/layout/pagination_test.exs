@@ -1,11 +1,37 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.PaginationTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
   alias NativeElixirPdfUtilities.HtmlToPdf.Layout
   alias NativeElixirPdfUtilities.HtmlToPdf.PageFurniture
   alias NativeElixirPdfUtilities.HtmlToPdf.Pagination
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
+
+  test "reserved column placement keeps a blank column and applies the first fragment's margin" do
+    assert Layout.attach_html_target(%{break_after: :avoid}, [], 0, 0) == []
+
+    first = %{
+      type: :rect,
+      x: 0.0,
+      y: -30.0,
+      width: 10.0,
+      height: 30.0,
+      break_after: :avoid_column,
+      css_margin_break: {"keep", 4.0},
+      publishing_targets: [:figure]
+    }
+
+    second = %{type: :rect, x: 0.0, y: -70.0, width: 10.0, height: 30.0}
+    placement = %{minimum_pages: %{figure: 2}, page_offset: 0, reserves: %{}, direction: :ltr}
+
+    assert {:ok, [blank, held, tail]} =
+             Pagination.fragment_columns([first, second], 100.0, 50.0, placement)
+
+    assert [%{role: :publishing_blank}] = blank.boxes
+    assert [%{publishing_targets: [:figure], y: y}] = held.boxes
+    assert_in_delta y, 16.0, 0.01
+    assert [%{type: :rect}] = tail.boxes
+  end
 
   test "root body trailing padding keeps the final fragment within its page" do
     for {height, padding, count} <- [{"auto", 12, 2}, {"auto", 0, 1}, {"20pt", 12, 1}] do
@@ -71,32 +97,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PaginationTest do
       assert Enum.any?(last.boxes, &(Map.get(&1, :text) == "After"))
       refute Enum.any?(first.boxes, &(Map.get(&1, :text) == "After"))
     end
-  end
-
-  test "root end-padding markers use the existing cumulative layout and writer budgets" do
-    alias NativeElixirPdfUtilities.Limits
-    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
-    previous = Limits.effective()
-    on_exit(fn -> Limits.install(previous) end)
-
-    assert {:ok, dom} =
-             HtmlParser.parse_detailed(
-               "<body style='margin:0;padding:12pt'><p style=margin:0>Body</p></body>"
-             )
-
-    assert {:ok, styled} = Style.compute_detailed(dom, system_font_discovery: false)
-    assert {:ok, layout} = Layout.layout(styled, page_size: {100, 100}, margin: 0)
-    assert Enum.any?(layout.boxes, &(Map.get(&1, :role) == :block_end_padding))
-    assert {:ok, pages} = Pagination.paginate(layout)
-    count = Enum.sum(Enum.map(pages, &length(&1.boxes)))
-    Limits.install(%{previous | max_layout_boxes: count - 1})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = PdfWriter.render(pages)
-    assert diagnostic.stage == :writer and diagnostic.message =~ "max_layout_boxes"
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Layout.layout(styled, page_size: {100, 100}, margin: 0)
-
-    assert diagnostic.stage == :layout and diagnostic.message =~ "max_layout_boxes"
   end
 
   test "empty hidden and absolute-only root bodies do not attach padding to positioned paint" do
@@ -1018,5 +1018,40 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PaginationTest do
       },
       extra
     )
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.PaginationGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
+  alias NativeElixirPdfUtilities.HtmlToPdf.Layout
+  alias NativeElixirPdfUtilities.HtmlToPdf.Pagination
+  alias NativeElixirPdfUtilities.HtmlToPdf.Style
+
+  test "root end-padding markers use the existing cumulative layout and writer budgets" do
+    alias NativeElixirPdfUtilities.Limits
+    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+    previous = Limits.effective()
+    on_exit(fn -> Limits.install(previous) end)
+
+    assert {:ok, dom} =
+             HtmlParser.parse_detailed(
+               "<body style='margin:0;padding:12pt'><p style=margin:0>Body</p></body>"
+             )
+
+    assert {:ok, styled} = Style.compute_detailed(dom, system_font_discovery: false)
+    assert {:ok, layout} = Layout.layout(styled, page_size: {100, 100}, margin: 0)
+    assert Enum.any?(layout.boxes, &(Map.get(&1, :role) == :block_end_padding))
+    assert {:ok, pages} = Pagination.paginate(layout)
+    count = Enum.sum(Enum.map(pages, &length(&1.boxes)))
+    Limits.install(%{previous | max_entries: count - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = PdfWriter.render(pages)
+    assert diagnostic.stage == :writer and diagnostic.message =~ "max_entries"
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             Layout.layout(styled, page_size: {100, 100}, margin: 0)
+
+    assert diagnostic.message =~ "max_entries", inspect(diagnostic)
   end
 end

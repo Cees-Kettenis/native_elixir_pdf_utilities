@@ -74,17 +74,30 @@ If no suitable text or existing bookmarks are found, detection returns a
 
 ## HTML headings
 
-When creating a PDF from HTML, use `outlines: :headings` to turn visible
-`h1` through `h6` elements into bookmarks. Their hierarchy follows heading
-levels. Hidden and empty headings are skipped. You can also pass an exact
-bookmark list. See the [HTML example](html-to-pdf-examples.md#create-bookmarks-from-headings).
+By default, CSS chooses the bookmarks. For example, `h2 { bookmark-level: 1 }`
+creates a top-level bookmark for each visible `h2`.
+
+Pass `outlines: :headings` to build bookmarks from `h1` through `h6` in heading
+order, nested by level. Only visible heading text contributes to the title.
+A heading with `display: contents` still gets a bookmark if it has visible text.
+The bookmark points to that text even on a rotated page. You can also pass an
+exact bookmark list or `outlines: false` to turn bookmarks off.
+See the [HTML example](html-to-pdf-examples.md#create-bookmarks-from-headings).
 
 ## Merge and transform behavior
 
 [Merging](pdf-merging.md) appends bookmarks in input order and updates target
 pages. [Page transforms and splitting](pdf-page-transforms.md) keep bookmarks
 for retained pages. A removed destination with retained children becomes a
-grouping item; an item with neither is dropped.
+grouping item. A bookmark can also be kept for its layer action alone.
+
+A bookmark that turns layers on or off, or toggles them (`SetOCGState`), keeps
+its action and targets the corresponding layers in the output. Layer names may
+repeat across inputs. A layer switch can share an action sequence with a local
+page jump or URI link. If a jump in that sequence targets a page you omit,
+or the sequence includes an unsupported action, page assembly returns a
+diagnostic. `Outlines.get/1` continues to report a
+switch-only bookmark with `:page` set to `nil`.
 
 Updates preserve page content by appending a revision. Previous bookmarks
 remain in earlier file bytes, and existing signatures may be affected.
@@ -92,4 +105,4 @@ Unsupported bookmark actions are read as destinationless titles.
 
 Invalid input returns `:invalid_outlines`; malformed source bookmarks return
 `:invalid_pdf_input`. See [Diagnostics](diagnostics.md) and
-[bookmark limits](resource-limits.md#metadata-and-bookmarks).
+[bookmark limits](resource-limits.md#shared-processing-budgets).

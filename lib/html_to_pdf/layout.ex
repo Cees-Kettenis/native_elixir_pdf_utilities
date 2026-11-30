@@ -1,4 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
+  alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
+  alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
   alias NativeElixirPdfUtilities.Validators.NativeGlyphSourceValidator
 
   @moduledoc """
@@ -19,16 +21,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.HtmlToPdf.MathLayout
+  alias NativeElixirPdfUtilities.HtmlToPdf.LineClamp
   alias NativeElixirPdfUtilities.HtmlToPdf.ResourceContext
   alias NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewport
   alias NativeElixirPdfUtilities.HtmlToPdf.Font
   alias NativeElixirPdfUtilities.HtmlToPdf.SvgScene
-  alias NativeElixirPdfUtilities.HtmlToPdf.CounterStyle
   alias NativeElixirPdfUtilities.HtmlToPdf.PageGeometry
+  alias NativeElixirPdfUtilities.HtmlToPdf.MarginGeometry
+  alias NativeElixirPdfUtilities.HtmlToPdf.GridTracks
+  alias NativeElixirPdfUtilities.HtmlToPdf.FloatLayout
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
   alias NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator
   alias NativeElixirPdfUtilities.Validators.HtmlTableValidator
   alias NativeElixirPdfUtilities.Validators.CssTransformValidator
+  alias NativeElixirPdfUtilities.Validators.CssStackingValidator
 
   @css_pixel_points 0.75
 
@@ -78,7 +84,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 Map.drop(box, [:type, :role, :responsive_style, :x, :y, :width, :height, :clip])
 
               paint =
-                case Map.get(box, :clip) do
+                case :maps.get(:clip, box, nil) do
                   nil ->
                     paint
 
@@ -182,9 +188,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_document(styled_tree, opts, viewport) do
+    NativeElixirPdfUtilities.Validators.FontValidator.with_budget(fn ->
+      NativeElixirPdfUtilities.HtmlToPdf.Visibility.with_layout(fn ->
+        NativeElixirPdfUtilities.HtmlToPdf.StickyGeometry.with_layout(fn ->
+          NativeElixirPdfUtilities.HtmlToPdf.RenderCache.with_stylesheets(fn ->
+            NativeElixirPdfUtilities.HtmlToPdf.CssBackground.with_layout(
+              fn -> do_layout_document(styled_tree, opts, viewport) end,
+              viewport
+            )
+          end)
+        end)
+      end)
+    end)
+  end
+
+  defp do_layout_document(styled_tree, opts, viewport) do
     HtmlValidator.with_render_budget(fn ->
       case HtmlValidator.prepare_layout_input(styled_tree, opts) do
         {:ok, %{page_size: page_size, margins: margins}} ->
+          styled_tree =
+            if viewport == nil, do: PageGeometry.prepare_spread(styled_tree), else: styled_tree
+
           NativeElixirPdfUtilities.Validators.HtmlFormValidator.with_layout_mode(
             Keyword.get(
               opts,
@@ -192,21 +216,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               NativeElixirPdfUtilities.Validators.HtmlFormValidator.layout_mode()
             ),
             fn ->
-              styled_tree =
-                styled_tree |> collapse_child_margins() |> attach_positioned_descendants()
-
               page_size = if viewport == nil, do: page_size, else: viewport
 
               {layout_page_size, margins} =
-                case viewport != nil or Map.get(styled_tree, :_css_pixel_viewport, false) do
+                case viewport != nil or :maps.get(:_css_pixel_viewport, styled_tree, false) do
                   true ->
                     {page_width, page_height} = page_size
 
                     content_width =
                       Float.ceil((page_width - margins.left - margins.right) / 0.75) * 0.75
 
-                    margins =
-                      Map.new(margins, fn {side, value} -> {side, round(value / 0.75) * 0.75} end)
+                    margins = PageGeometry.snap_css_pixel_margins(margins)
 
                     {{content_width + margins.left + margins.right, page_height}, margins}
 
@@ -214,180 +234,290 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     {page_size, margins}
                 end
 
-              canvas =
-                case HtmlValidator.layout_canvas(styled_tree) do
-                  {:ok, canvas} -> canvas
-                  error -> throw({:render_resource_limit, error})
-                end
+              capacity =
+                if viewport == nil,
+                  do: elem(layout_page_size, 1) - margins.top - margins.bottom
 
-              canvas_boxes =
-                background_box(canvas.style, 0, 0, elem(page_size, 0), elem(page_size, 1))
-                |> Enum.map(&Map.put(&1, :position_anchor, :canvas))
-
-              root_style = Map.get(styled_tree, :document_root_sizing) || %{}
-              root_margin = Map.get(root_style, :margin, edges(0.0))
-              root_padding = Map.get(root_style, :padding, edges(0.0))
-              root_border = Map.get(root_style, :border_widths, edges(0.0))
-              available_width = elem(layout_page_size, 0) - margins.left - margins.right
-
-              root_width =
-                resolved_content_size(
-                  root_style,
-                  :width,
-                  available_width,
-                  max(
-                    available_width - root_margin.left - root_margin.right -
-                      horizontal_box_size(root_style),
-                    0.0
-                  )
-                )
-
-              root_box_width = root_width + horizontal_box_size(root_style)
-
-              root_box_x =
-                margins.left + root_margin.left +
-                  NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
-                    root_style,
-                    :width,
-                    available_width - root_margin.left - root_margin.right - root_box_width,
-                    :flow
-                  )
-
-              root_box_top = elem(page_size, 1) - margins.top - root_margin.top
-              root_content_x = root_box_x + root_padding.left + root_border.left
-              root_content_top = root_box_top - root_padding.top - root_border.top
-
-              root_height =
-                resolved_content_size(
-                  root_style,
-                  :height,
-                  elem(page_size, 1) - margins.top - margins.bottom,
-                  nil
-                )
-
-              root_layout_margins = %{
-                margins
-                | left: root_content_x,
-                  right: elem(layout_page_size, 0) - root_content_x - root_width,
-                  top: elem(page_size, 1) - root_content_top
-              }
-
-              children =
-                Enum.map(styled_tree.children, fn node ->
-                  case node do
-                    %{tag: "body", style: style} ->
-                      style =
-                        if(canvas.body_background_propagated,
-                          do:
-                            style
-                            |> Map.put(:background_color, nil)
-                            |> Map.put(:background_image, nil),
-                          else: style
-                        )
-                        |> Map.put(
-                          :_root_body_fragmentation,
-                          Map.get(node, :namespace, :html) == :html
-                        )
-
-                      style =
-                        if Map.get(styled_tree, :document_root_sizing) != nil,
-                          do: Map.put(style, :_containing_height, root_height),
-                          else: style
-
-                      %{node | style: style}
-
-                    _ ->
-                      node
+              NativeElixirPdfUtilities.HtmlToPdf.Hyphenator.with_fragmentainer(capacity, fn ->
+                canvas =
+                  case HtmlValidator.layout_canvas(styled_tree) do
+                    {:ok, canvas} -> canvas
+                    error -> throw({:render_resource_limit, error})
                   end
-                end)
 
-              positioned_children = Map.get(styled_tree, :positioned_children, [])
+                canvas_area = %{
+                  x: margins.left,
+                  y: margins.bottom,
+                  width: elem(page_size, 0) - margins.left - margins.right,
+                  height: elem(page_size, 1) - margins.top - margins.bottom
+                }
 
-              with {:ok, boxes, flow_bottom} <-
-                     layout_blocks(children, layout_page_size, root_layout_margins),
-                   {:ok, boxes} <-
-                     layout_positioned_children(
-                       positioned_children,
-                       boxes,
-                       %{
-                         x: margins.left,
-                         top: elem(page_size, 1) - margins.top,
-                         width: elem(layout_page_size, 0) - margins.left - margins.right,
-                         height: elem(page_size, 1) - margins.top - margins.bottom
-                       },
-                       :root
-                     ),
-                   false <- Enum.any?(boxes, &(Map.get(&1, :type) == :layout_error)),
-                   boxes = paint_inline_background_images(boxes),
-                   {:ok, boxes} <-
-                     NativeElixirPdfUtilities.Validators.MathPaintValidator.prepare_flow_boxes(
-                       boxes,
-                       elem(page_size, 0),
-                       elem(page_size, 1)
-                     ) do
-                root_paint_height =
+                canvas_bounds =
+                  if NativeElixirPdfUtilities.HtmlToPdf.CssBackground.layered?(canvas.style),
+                    do: canvas_area,
+                    else: %{x: 0, y: 0, width: elem(page_size, 0), height: elem(page_size, 1)}
+
+                canvas_boxes =
+                  background_box(
+                    canvas.style,
+                    canvas_bounds.x,
+                    canvas_bounds.y,
+                    canvas_bounds.width,
+                    canvas_bounds.height
+                  )
+
+                canvas_boxes =
+                  if canvas_boxes != [] and Enum.any?(Map.values(margins), &(&1 > 0)),
+                    do:
+                      NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(
+                        canvas_boxes,
+                        canvas_area
+                      ),
+                    else: canvas_boxes
+
+                canvas_boxes = Enum.map(canvas_boxes, &Map.put(&1, :position_anchor, :canvas))
+
+                available_width = elem(layout_page_size, 0) - margins.left - margins.right
+
+                root_style =
+                  case NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve_edges(
+                         :maps.get(:document_root_sizing, styled_tree, nil) || %{},
+                         available_width
+                       ) do
+                    {:ok, style} -> style
+                    error -> throw({:render_resource_limit, error})
+                  end
+
+                root_margin = Map.get(root_style, :margin, edges(0.0))
+                root_padding = Map.get(root_style, :padding, edges(0.0))
+                root_border = Map.get(root_style, :border_widths, edges(0.0))
+
+                root_style =
+                  resolve_fit_content_style(
+                    %{
+                      style:
+                        Map.merge(:maps.get(:calculation_context, root_style, %{}), root_style),
+                      children: styled_tree.children
+                    },
+                    available_width
+                  ).style
+
+                root_width =
                   resolved_content_size(
                     root_style,
-                    :height,
-                    elem(page_size, 1) - margins.top - margins.bottom,
-                    max(root_content_top - flow_bottom, 0.0)
-                  ) + vertical_box_size(root_style)
-
-                root_boxes =
-                  background_box(
-                    root_style,
-                    root_box_x,
-                    root_box_top - root_paint_height,
-                    root_box_width,
-                    root_paint_height
+                    :width,
+                    available_width,
+                    max(
+                      available_width - root_margin.left - root_margin.right -
+                        horizontal_box_size(root_style),
+                      0.0
+                    )
                   )
 
-                root_targets = Map.get(styled_tree, :link_document_targets, [])
+                root_box_width = root_width + horizontal_box_size(root_style)
 
-                root_content_boxes =
-                  Enum.map(root_boxes, &Map.put(&1, :_stacking_root_background, true)) ++
-                    group_math_glyphs(boxes)
+                styled_tree =
+                  case styled_tree do
+                    %{_named_regions: true} ->
+                      case prepare_regions(styled_tree) do
+                        {:ok, tree} -> tree
+                        error -> throw({:render_resource_limit, error})
+                      end
 
-                {page_width, page_height} = layout_page_size
-                link_metadata = Map.take(styled_tree, [:link_scope, :link_expected_targets])
-
-                link_metadata =
-                  case root_targets do
-                    [] ->
-                      link_metadata
-
-                    targets ->
-                      Map.put(
-                        link_metadata,
-                        :link_document_targets,
-                        Enum.map(
-                          targets,
-                          &Map.merge(&1, %{x: root_box_x, y: root_box_top})
-                        )
-                      )
+                    _ ->
+                      styled_tree
                   end
 
-                {:ok,
-                 Map.merge(
-                   %{
-                     type: :layout,
-                     page_size: page_size,
-                     margin: PageGeometry.compact_margins(margins),
-                     margins: margins,
-                     boxes: canvas_boxes ++ root_content_boxes,
-                     content_width: page_width - margins.left - margins.right,
-                     content_height:
-                       max(
-                         page_height - margins.top - margins.bottom,
-                         page_height - margins.top - flow_bottom
-                       )
-                   },
-                   link_metadata
-                 )}
-              else
-                true -> {:error, :invalid_layout}
-                {:error, reason} -> {:error, reason}
-              end
+                styled_tree =
+                  styled_tree
+                  |> attach_positioned_descendants()
+                  |> collapse_child_margins(
+                    nil,
+                    if(deferred_box_edges?(styled_tree), do: root_width)
+                  )
+
+                root_box_x =
+                  margins.left + root_margin.left +
+                    NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
+                      root_style,
+                      :width,
+                      available_width - root_margin.left - root_margin.right - root_box_width,
+                      :flow
+                    )
+
+                root_box_top = elem(page_size, 1) - margins.top - root_margin.top
+                root_content_x = root_box_x + root_padding.left + root_border.left
+                root_content_top = root_box_top - root_padding.top - root_border.top
+
+                root_height =
+                  definite_content_height(
+                    root_style,
+                    root_width,
+                    elem(page_size, 1) - margins.top - margins.bottom
+                  )
+
+                if root_query = :maps.get(:document_root_query, styled_tree, nil) do
+                  zoom = :maps.get(:document_zoom, styled_tree, 1.0)
+
+                  height =
+                    root_height ||
+                      NativeElixirPdfUtilities.Validators.CssContainmentValidator.intrinsic(
+                        root_query,
+                        :height
+                      ) || 0.0
+
+                  NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.measure(
+                    root_query,
+                    root_width / zoom,
+                    height / zoom
+                  )
+                end
+
+                root_layout_margins = %{
+                  margins
+                  | left: root_content_x,
+                    right: elem(layout_page_size, 0) - root_content_x - root_width,
+                    top: elem(page_size, 1) - root_content_top
+                }
+
+                children =
+                  Enum.map(styled_tree.children, fn node ->
+                    node = %{node | style: with_containing_axes(node.style, root_style)}
+
+                    case node do
+                      %{tag: "body", style: style} ->
+                        style =
+                          if(canvas.body_background_propagated,
+                            do:
+                              style
+                              |> Map.put(:background_color, nil)
+                              |> Map.put(:background_image, nil)
+                              |> Map.delete(:background_images),
+                            else: style
+                          )
+                          |> Map.put(
+                            :_root_body_fragmentation,
+                            :maps.get(:namespace, node, :html) == :html
+                          )
+
+                        style =
+                          if :maps.get(:document_root_sizing, styled_tree, nil) != nil,
+                            do: Map.put(style, :_containing_height, root_height),
+                            else: style
+
+                        %{node | style: style}
+
+                      _ ->
+                        node
+                    end
+                  end)
+
+                positioned_children = :maps.get(:positioned_children, styled_tree, [])
+
+                layout_blocks =
+                  case styled_tree do
+                    %{_line_grid_enabled: true, publishing_base_style: grid_style} ->
+                      NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.with_grid(
+                        grid_style,
+                        root_content_top,
+                        fn ->
+                          layout_blocks(children, layout_page_size, root_layout_margins)
+                        end
+                      )
+
+                    _ ->
+                      layout_blocks(children, layout_page_size, root_layout_margins)
+                  end
+
+                with {:ok, boxes, flow_bottom} <- layout_blocks,
+                     {:ok, boxes} <-
+                       layout_positioned_children(
+                         positioned_children,
+                         boxes,
+                         %{
+                           direction: :maps.get(:direction, root_style, :ltr),
+                           writing_mode: :maps.get(:writing_mode, root_style, :horizontal_tb),
+                           x: margins.left,
+                           top: elem(page_size, 1) - margins.top,
+                           width: elem(layout_page_size, 0) - margins.left - margins.right,
+                           height: elem(page_size, 1) - margins.top - margins.bottom
+                         },
+                         :root
+                       ),
+                     false <- Enum.any?(boxes, &(Map.get(&1, :type) == :layout_error)),
+                     boxes = paint_inline_background_images(boxes),
+                     {:ok, boxes} <-
+                       NativeElixirPdfUtilities.Validators.MathPaintValidator.prepare_flow_boxes(
+                         boxes,
+                         elem(page_size, 0),
+                         elem(page_size, 1)
+                       ) do
+                  root_paint_height =
+                    resolved_content_size(
+                      root_style,
+                      :height,
+                      elem(page_size, 1) - margins.top - margins.bottom,
+                      max(root_content_top - flow_bottom, 0.0)
+                    ) + vertical_box_size(root_style)
+
+                  root_boxes =
+                    background_box(
+                      root_style,
+                      root_box_x,
+                      root_box_top - root_paint_height,
+                      root_box_width,
+                      root_paint_height
+                    )
+
+                  root_targets = :maps.get(:link_document_targets, styled_tree, [])
+
+                  root_content_boxes =
+                    Enum.map(root_boxes, &Map.put(&1, :_stacking_root_background, true)) ++
+                      group_math_glyphs(boxes)
+
+                  {page_width, page_height} = layout_page_size
+
+                  link_metadata =
+                    Map.take(styled_tree, [:link_scope, :link_expected_targets, :page_spread])
+
+                  link_metadata =
+                    case root_targets do
+                      [] ->
+                        link_metadata
+
+                      targets ->
+                        Map.put(
+                          link_metadata,
+                          :link_document_targets,
+                          Enum.map(
+                            targets,
+                            &Map.merge(&1, %{x: root_box_x, y: root_box_top})
+                          )
+                        )
+                    end
+
+                  {:ok,
+                   Map.merge(
+                     %{
+                       type: :layout,
+                       page_size: page_size,
+                       margin: PageGeometry.compact_margins(margins),
+                       margins: margins,
+                       boxes: canvas_boxes ++ root_content_boxes,
+                       content_width: page_width - margins.left - margins.right,
+                       content_height:
+                         max(
+                           page_height - margins.top - margins.bottom,
+                           page_height - margins.top - flow_bottom
+                         )
+                     },
+                     link_metadata
+                   )}
+                else
+                  true -> {:error, :invalid_layout}
+                  {:error, reason} -> {:error, reason}
+                end
+              end)
             end
           )
 
@@ -414,19 +544,51 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           first = hd(fragments)
           style = first.inline_background_image.style
           width = Enum.reduce(fragments, 0.0, &(&1.width + &2))
-          HtmlValidator.check_render_resource(:max_css_numeric_magnitude, width, :layout)
+          HtmlValidator.check_render_resource(:max_numeric_magnitude, width, :layout)
           border = Map.get(style, :border_widths, edges(0.0))
 
+          source_rect = %{
+            type: :rect,
+            x: 0.0,
+            y: 0.0,
+            width: width,
+            height: first.height,
+            border_radius: Map.get(style, :border_radius, 0.0),
+            border_widths: border
+          }
+
           tiles =
-            background_image_boxes(
-              style,
-              style.background_image,
-              0.0,
-              0.0,
-              width,
-              first.height,
-              border
-            )
+            cond do
+              NativeElixirPdfUtilities.HtmlToPdf.CssBackground.layered?(style) ->
+                NativeElixirPdfUtilities.HtmlToPdf.CssBackground.images(
+                  style,
+                  0.0,
+                  0.0,
+                  width,
+                  first.height
+                )
+
+              Map.get(style, :background_image) != nil ->
+                background_image_boxes(
+                  style,
+                  style.background_image,
+                  0.0,
+                  0.0,
+                  width,
+                  first.height,
+                  border
+                )
+
+              true ->
+                []
+            end
+
+          tiles =
+            if Map.get(style, :border_image_source) != nil,
+              do:
+                tiles ++
+                  NativeElixirPdfUtilities.HtmlToPdf.CssBorderImage.boxes(style, source_rect),
+              else: tiles
 
           # Adjacent runs form one painted inline fragment. Clipping every word
           # independently creates raster seams and restarts the source pattern.
@@ -481,6 +643,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               plain =
                 style
                 |> Map.put(:background_image, nil)
+                |> Map.delete(:background_images)
+                |> Map.drop([:box_shadow, :outline_style, :border_image_source])
                 |> Map.put(:border_widths, fragment_border)
 
               fill =
@@ -494,7 +658,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
               borders =
                 background_box(
-                  Map.put(plain, :background_color, nil),
+                  plain
+                  |> Map.put(:background_color, nil)
+                  |> then(fn plain ->
+                    if Map.get(style, :border_image_source) != nil,
+                      do: Map.put(plain, :border_widths, edges(0.0)),
+                      else: plain
+                  end),
                   first.x,
                   first.y,
                   band_width,
@@ -510,10 +680,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 end)
                 |> NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(bounds)
 
-              prepared = Enum.map(fill ++ images ++ borders, &Map.merge(&1, metadata))
+              host =
+                Map.merge(source_rect, %{
+                  x: first.x,
+                  y: first.y,
+                  width: band_width,
+                  border_widths: fragment_border
+                })
+
+              {:ok, radii} =
+                NativeElixirPdfUtilities.Validators.CssBorderRadiusValidator.used_radii(
+                  style,
+                  width,
+                  first.height
+                )
+
+              radii =
+                radii ||
+                  Map.new(
+                    [:top_left, :top_right, :bottom_left, :bottom_right],
+                    &{&1,
+                     {min(host.border_radius, host.height / 2),
+                      min(host.border_radius, host.height / 2)}}
+                  )
+
+              radii =
+                Map.new(radii, fn {corner, pair} ->
+                  cut? =
+                    (offset > 0 and corner in [:top_left, :bottom_left]) or
+                      (not approximately_equal?(offset + band_width, width) and
+                         corner in [:top_right, :bottom_right])
+
+                  {corner, if(cut?, do: {0.0, 0.0}, else: pair)}
+                end)
+
+              curved? = Enum.any?(radii, fn {_corner, {x, y}} -> x > 0 and y > 0 end)
+              host = if curved?, do: Map.put(host, :border_radii, radii), else: host
+
+              artwork =
+                Enum.map(fill ++ images ++ borders, fn box ->
+                  if box.type == :rect and curved?,
+                    do: box |> Map.put(:border_radii, radii) |> Map.put(:border_radius, 0.0),
+                    else: box
+                end)
+
+              artwork =
+                if NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.present?(style),
+                  do: NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.boxes(style, host, artwork),
+                  else: artwork
+
+              prepared = Enum.map(artwork, &Map.merge(&1, metadata))
 
               prepared =
-                case Map.get(first, :clip) do
+                case :maps.get(:clip, first, nil) do
                   nil ->
                     prepared
 
@@ -521,7 +740,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(prepared, clip)
                 end
 
-              HtmlValidator.reserve_render_resource(:max_layout_boxes, length(images), :layout)
+              HtmlValidator.reserve_render_resource(:max_entries, length(images), :layout)
 
               paint =
                 Enum.reduce(band, paint, fn fragment, paint ->
@@ -566,7 +785,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             top = Enum.max(Enum.map(bounds, &elem(&1, 0)))
             bottom = Enum.min(Enum.map(bounds, &elem(&1, 1)))
 
-            source = Map.get(first, :_math_actual_source)
+            source = :maps.get(:_math_actual_source, first, nil)
 
             actual =
               if is_binary(source) do
@@ -640,6 +859,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   @spec measure_child(term(), term(), term()) ::
           {:ok, map()} | {:error, {atom(), NativeElixirPdfUtilities.Diagnostics.diagnostic()}}
   def measure_child(node, context, constraints \\ %{}) do
+    LineClamp.suspend(fn -> do_measure_child(node, context, constraints) end)
+  end
+
+  defp do_measure_child(node, context, constraints) do
     try do
       HtmlTableValidator.with_layout_context(:surface, fn ->
         with {:ok, request} <- HtmlValidator.prepare_measured_child(node, context, constraints) do
@@ -661,9 +884,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
               {children, positioned} =
                 collect_positioned_children(
-                  Map.get(node, :children, []),
+                  :maps.get(:children, node, []),
                   [],
-                  Map.get(node.style, :display) in [:flex, :inline_flex, :grid, :inline_grid]
+                  :maps.get(:display, node.style, nil) in [
+                    :flex,
+                    :inline_flex,
+                    :grid,
+                    :inline_grid
+                  ],
+                  node.style
                 )
 
               node =
@@ -672,9 +901,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 |> maybe_attach_positioned_children(positioned)
 
               deferred =
-                if Map.get(node.style, :position, :static) in [:relative, :absolute, :fixed],
-                  do: [],
-                  else: positioned
+                if positioned == [] or
+                     CssStackingValidator.containing_block?(node.style, :absolute),
+                   do: [],
+                   else: positioned
 
               tree = %{type: :document, children: [node]}
 
@@ -747,7 +977,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             :form_kind
           ],
           &Map.has_key?(style, &1)
-        ) and not Map.get(style, :_fieldset, false)
+        ) and not :maps.get(:_fieldset, style, false)
 
     neutral_style =
       style
@@ -756,7 +986,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       |> Map.put(:_inline_available_height, request.available_height)
 
     node =
-      if style.display == :image and Map.get(style, :image_display) == :block,
+      if style.display == :image and :maps.get(:image_display, style, nil) == :block,
         do: %{node | style: Map.put(style, :image_display, :inline)},
         else: node
 
@@ -773,7 +1003,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         content_width = resolved_content_size(style, :width, request.available_width, available)
 
         used_width =
-          if Map.get(style, :box_sizing, :content_box) == :border_box,
+          if :maps.get(:box_sizing, style, :content_box) == :border_box,
             do: content_width + horizontal_box_size(style),
             else: content_width
 
@@ -847,7 +1077,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             [[run]] = inline_lines([run], request.available_width)
 
             run =
-              if Map.get(run.style, :display) in [:inline_flex, :inline_grid],
+              if :maps.get(:display, run.style, nil) in [:inline_flex, :inline_grid],
                 do: measure_inline_block(run, request.available_width),
                 else: run
 
@@ -919,7 +1149,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           runs
           |> Enum.with_index()
           |> Enum.flat_map(fn {run, index} ->
-            if is_binary(Map.get(run, :text)) and String.contains?(run.text, "\n"),
+            if is_binary(:maps.get(:text, run, nil)) and String.contains?(run.text, "\n"),
               do: [%{kind: :forced_break, index: index}],
               else: []
           end)
@@ -977,65 +1207,70 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # Font outlines provide text ink; ordinary page geometry deliberately uses
   # line boxes instead. Native groups keep their existing local transforms/clips.
   defp measured_child_ink_bounds(boxes) do
-    Enum.reduce_while(boxes, {:ok, []}, fn box, {:ok, extents} ->
-      result =
-        case box do
-          %{type: :text} ->
-            case NativeElixirPdfUtilities.Validators.FontValidator.prepare_text_ink_bounds(box) do
-              {:ok, nil} -> {:ok, []}
-              {:ok, bounds} -> {:ok, [bounds]}
-              error -> error
-            end
-
-          %{type: :glyph_group, boxes: children} ->
-            measured_child_ink_bounds(children)
-
-          %{type: :drawing_group, boxes: children, transform: {_a, _b, _c, d, _e, f}} ->
-            with {:ok, bounds} <- measured_child_ink_bounds(children) do
-              bounds = Enum.map(bounds, fn {top, bottom} -> {top * d + f, bottom * d + f} end)
-
-              bounds =
-                case NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.local_clip(box) do
-                  %{width: width} when width == 0 ->
-                    []
-
-                  %{y: y, height: height} ->
-                    bounds
-                    |> Enum.map(fn {top, bottom} ->
-                      {min(top, (y + height) * d + f), max(bottom, y * d + f)}
-                    end)
-                    |> Enum.filter(fn {top, bottom} -> top > bottom end)
-
-                  _ ->
-                    bounds
-                end
-
-              {:ok, bounds}
-            end
-
-          %{type: :image} ->
-            geometry = Map.get(box, :clip, box)
-            {:ok, [{geometry.y + geometry.height, geometry.y}]}
-
-          %{type: :rect} ->
-            {:ok, [PageGeometry.box_vertical_bounds(box)]}
-
-          _ ->
-            {:ok, []}
-        end
-
-      case result do
-        {:ok, bounds} -> {:cont, {:ok, bounds ++ extents}}
-        error -> {:halt, error}
-      end
-    end)
+    with {:ok, rectangles} <-
+           NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.ink_rectangles(boxes),
+         do: {:ok, Enum.map(rectangles, fn {_left, bottom, _right, top} -> {top, bottom} end)}
   end
 
-  defp collapse_child_margins(node, parent_display \\ nil) do
+  defp deferred_box_edges?(node) do
+    match?(%{style: %{_calculated_edges: true}}, node) or
+      Enum.any?(:maps.get(:children, node, []), &deferred_box_edges?/1)
+  end
+
+  defp collapse_child_margins(node, parent_display, available_width) do
     case node do
       %{children: children} ->
-        display = node |> Map.get(:style, %{}) |> Map.get(:display)
-        node = %{node | children: Enum.map(children, &collapse_child_margins(&1, display))}
+        style = :maps.get(:style, node, %{})
+
+        style =
+          if match?(%{_calculated_edges: true}, style) do
+            case NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve_edges(
+                   style,
+                   available_width
+                 ) do
+              {:ok, style} -> style
+              error -> throw({:render_resource_limit, error})
+            end
+          else
+            style
+          end
+
+        style =
+          if available_width != nil and Map.has_key?(node, :style),
+            do: resolve_fit_content_style(%{node | style: style}, available_width).style,
+            else: style
+
+        display = :maps.get(:display, style, nil)
+
+        # Item, cell and atomic content widths can change after intrinsic measurement.
+        # Retain their original children so percentages and margin collapse can be
+        # recomputed together when that formatting owner allocates its content box.
+        style =
+          if available_width != nil and
+               (parent_display in [:flex, :inline_flex, :grid, :inline_grid] or
+                  display in [:table_cell, :inline_block, :inline_flex, :inline_grid]) and
+               Enum.any?(children, &deferred_box_edges?/1),
+             do: Map.put(style, :_percentage_edge_children, children),
+             else: style
+
+        width =
+          if available_width != nil and Map.has_key?(node, :style),
+            do:
+              resolved_content_size(
+                style,
+                :width,
+                available_width,
+                max(
+                  available_width - horizontal_box_size(style) -
+                    Map.get(:maps.get(:margin, style, %{}), :left, 0) -
+                    Map.get(:maps.get(:margin, style, %{}), :right, 0),
+                  0
+                )
+              ),
+            else: available_width
+
+        node = %{node | children: Enum.map(children, &collapse_child_margins(&1, display, width))}
+        node = if Map.has_key?(node, :style), do: %{node | style: style}, else: node
 
         case node do
           %{style: %{display: display} = style}
@@ -1044,64 +1279,112 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             borders = Map.get(style, :border_widths, edges(0.0))
 
             independent? =
-              Map.get(style, :position, :static) in [:absolute, :fixed] or
+              :maps.get(:position, style, :static) in [:absolute, :fixed] or
+                :maps.get(:_flow_root, style, false) or
+                ((is_map_key(style, :contain) or is_map_key(style, :content_visibility)) and
+                   NativeElixirPdfUtilities.Validators.CssContainmentValidator.independent?(style)) or
                 parent_display in [:flex, :inline_flex, :grid, :inline_grid] or
-                Map.get(style, :overflow, :visible) != :visible or
-                Map.get(style, :_fieldset, false) or Map.get(node, :tag) == "legend"
+                NativeElixirPdfUtilities.Validators.CssOverflowValidator.independent?(style) or
+                :maps.get(:_fieldset, style, false) or Map.has_key?(style, :embedded_document) or
+                Map.has_key?(style, :svg_scene) or Map.has_key?(style, :_math_box) or
+                Map.has_key?(style, :_ruby_box) or :maps.get(:tag, node, nil) == "legend"
 
             if independent? do
               node
             else
-              Enum.reduce([:top, :bottom], node, fn edge, node ->
-                height_allows? =
-                  (edge == :top and Map.get(style, :break_before, :auto) not in [:page, :always]) or
-                    (edge == :bottom and Map.get(style, :height) in [nil, :auto] and
-                       Map.get(style, :min_height, 0.0) in [nil, 0, 0.0])
+              through? =
+                :maps.get(:height, style, nil) in [nil, :auto, 0, 0.0] and
+                  :maps.get(:aspect_ratio, style, nil) in [nil, :auto] and
+                  :maps.get(:min_height, style, 0.0) in [nil, 0, 0.0] and
+                  Enum.all?([:top, :bottom], fn edge ->
+                    Map.fetch!(padding, edge) == 0 and Map.fetch!(borders, edge) == 0
+                  end) and
+                  Enum.all?(node.children, fn child ->
+                    case child do
+                      %{style: %{display: :none}} ->
+                        true
 
-                if Map.fetch!(padding, edge) == 0 and Map.fetch!(borders, edge) == 0 and
-                     height_allows? do
-                  case margin_edge_block(node.children, edge, []) do
-                    {child, path} ->
-                      margin = Map.get(node.style, :margin, edges(0.0))
-                      child_margin = Map.get(child.style, :margin, edges(0.0))
-                      parent_value = Map.fetch!(margin, edge)
-                      child_value = Map.fetch!(child_margin, edge)
+                      %{style: %{position: position}} when position in [:absolute, :fixed] ->
+                        true
 
-                      collapsed =
-                        max(max(parent_value, child_value), 0.0) +
-                          min(min(parent_value, child_value), 0.0)
+                      %{style: %{_collapses_through: true}} ->
+                        true
 
-                      child = %{
-                        child
-                        | style: Map.put(child.style, :margin, Map.put(child_margin, edge, 0.0))
-                      }
+                      %{style: %{display: :inline}, children: children} ->
+                        not elem(margin_edge_blocks(children, :top, []), 1)
 
-                      node =
-                        case path do
-                          [index] ->
-                            %{node | children: List.replace_at(node.children, index, child)}
+                      %{type: :text, text: text, style: text_style} ->
+                        not line_forming_text?(text, text_style)
 
-                          path ->
-                            accesses =
-                              Enum.flat_map(path, fn index ->
-                                [Access.key(:children), Access.at(index)]
-                              end)
+                      _ ->
+                        false
+                    end
+                  end)
 
-                            put_in(node, accesses, child)
-                        end
+              node =
+                Enum.reduce([:top, :bottom], node, fn edge, node ->
+                  height_allows? =
+                    (edge == :top and
+                       :maps.get(:break_before, style, :auto) not in [:page, :always]) or
+                      (edge == :bottom and :maps.get(:height, style, nil) in [nil, :auto] and
+                         :maps.get(:min_height, style, 0.0) in [nil, 0, 0.0])
 
-                      %{
-                        node
-                        | style: Map.put(node.style, :margin, Map.put(margin, edge, collapsed))
-                      }
+                  if Map.fetch!(padding, edge) == 0 and Map.fetch!(borders, edge) == 0 and
+                       height_allows? do
+                    Enum.reduce(
+                      elem(margin_edge_blocks(node.children, edge, []), 0),
+                      node,
+                      fn {child, path}, node ->
+                        strut =
+                          MarginGeometry.join(
+                            MarginGeometry.edge(node.style, edge),
+                            MarginGeometry.edge(child.style, edge)
+                          )
 
-                    _ ->
-                      node
+                        {strut, child_style} =
+                          if :maps.get(:_collapses_through, child.style, false) do
+                            other = if edge == :top, do: :bottom, else: :top
+
+                            {MarginGeometry.join(strut, MarginGeometry.edge(child.style, other)),
+                             MarginGeometry.put_edge(child.style, other, 0.0)}
+                          else
+                            {strut, child.style}
+                          end
+
+                        child = %{child | style: MarginGeometry.put_edge(child_style, edge, 0.0)}
+
+                        accesses =
+                          Enum.flat_map(path, fn index ->
+                            [Access.key(:children), Access.at(index)]
+                          end)
+
+                        node = put_in(node, accesses, child)
+                        %{node | style: MarginGeometry.put_edge(node.style, edge, strut)}
+                      end
+                    )
+                  else
+                    node
                   end
-                else
+                end)
+
+              if through? do
+                strut =
+                  MarginGeometry.join(
+                    MarginGeometry.edge(node.style, :top),
+                    MarginGeometry.edge(node.style, :bottom)
+                  )
+
+                %{
                   node
-                end
-              end)
+                  | style:
+                      node.style
+                      |> MarginGeometry.put_edge(:top, strut)
+                      |> MarginGeometry.put_edge(:bottom, 0.0)
+                      |> Map.put(:_collapses_through, true)
+                }
+              else
+                node
+              end
             end
 
           _ ->
@@ -1113,49 +1396,55 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp margin_edge_block(children, edge, path) do
-    candidates = if edge == :top, do: children, else: Enum.reverse(children)
+  defp used_edge_children(children, style, width) do
+    case Map.fetch(style, :_percentage_edge_children) do
+      {:ok, originals} -> Enum.map(originals, &collapse_child_margins(&1, style.display, width))
+      :error -> children
+    end
+  end
 
-    result =
-      Enum.reduce_while(candidates, 0, fn child, index ->
-        outcome =
-          case child do
-            %{type: :text, text: text, style: %{white_space: mode}}
-            when mode in [:pre, :pre_wrap, :break_spaces] ->
-              if text == "", do: nil, else: :line
+  defp margin_edge_blocks(children, edge, path) do
+    indexed = Enum.with_index(children)
+    candidates = if edge == :top, do: indexed, else: Enum.reverse(indexed)
 
-            %{type: :text, text: text} ->
-              if Regex.match?(~r/^[ \t\n\f\r]*$/u, text), do: nil, else: :line
+    Enum.reduce_while(candidates, {[], false}, fn {child, index}, {blocks, _} ->
+      child_path = path ++ [index]
 
-            %{style: %{display: :none}} ->
-              nil
+      case child do
+        %{type: :text, text: text, style: style} ->
+          if line_forming_text?(text, style),
+            do: {:halt, {blocks, true}},
+            else: {:cont, {blocks, false}}
 
-            %{style: %{position: position}} when position in [:absolute, :fixed] ->
-              nil
+        %{style: %{display: :none}} ->
+          {:cont, {blocks, false}}
 
-            %{style: %{display: display} = style}
-            when display in [:inline, :block, :list, :grid, :flex] ->
-              actual_index = if edge == :top, do: index, else: length(children) - 1 - index
-              child_path = path ++ [actual_index]
+        %{style: %{position: position}} when position in [:absolute, :fixed] ->
+          {:cont, {blocks, false}}
 
-              case display do
-                :inline ->
-                  if Map.get(style, :position, :static) == :static,
-                    do: margin_edge_block(child.children, edge, child_path),
-                    else: :line
+        %{style: %{display: :inline} = style, children: nested} ->
+          if :maps.get(:position, style, :static) == :static do
+            {found, blocked?} = margin_edge_blocks(nested, edge, child_path)
 
-                _ ->
-                  {child, child_path}
-              end
-
-            _ ->
-              :line
+            if blocked?,
+              do: {:halt, {blocks ++ found, true}},
+              else: {:cont, {blocks ++ found, false}}
+          else
+            {:halt, {blocks, true}}
           end
 
-        if outcome == nil, do: {:cont, index + 1}, else: {:halt, outcome}
-      end)
+        %{style: %{display: display} = style}
+        when display in [:block, :list_item, :list, :grid, :flex] ->
+          blocks = blocks ++ [{child, child_path}]
 
-    if is_integer(result), do: nil, else: result
+          if :maps.get(:_collapses_through, style, false),
+            do: {:cont, {blocks, false}},
+            else: {:halt, {blocks, true}}
+
+        _ ->
+          {:halt, {blocks, true}}
+      end
+    end)
   end
 
   defp attach_positioned_descendants(%{type: :document, children: children} = document) do
@@ -1169,15 +1458,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   @doc false
   @spec collect_positioned_children([map()]) :: {[map()], [map()]}
   def collect_positioned_children(children) do
-    collect_positioned_children(children, [], false)
+    collect_positioned_children(children, [], false, %{})
   end
 
-  defp collect_positioned_children(children, source_order, flex_grid_items?) do
+  defp collect_positioned_children(children, source_order, flex_grid_items?, parent_style) do
     case children do
       [] ->
         {[], []}
 
+      [%{type: :text}] ->
+        {children, []}
+
       _ ->
+        children =
+          children
+          |> NativeElixirPdfUtilities.Validators.CssDisplayValidator.prepare_children(
+            parent_style
+          )
+          |> HtmlTableValidator.prepare_anonymous_children(parent_style)
+
         {normal, positioned, _index} =
           Enum.reduce(children, {[], [], 0}, fn child, {normal, positioned, index} ->
             {normal, positioned} =
@@ -1191,19 +1490,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 %{type: :element, children: nested_children, style: style} = element ->
                   child_order = [index | source_order]
 
-                  item_context? = flex_grid_items? and is_integer(Map.get(style, :z_index))
+                  item_context? = flex_grid_items? and is_integer(:maps.get(:z_index, style, nil))
 
-                  positioned? =
-                    case style do
-                      %{position: position} when position in [:relative, :absolute, :fixed] ->
-                        true
+                  style = if item_context?, do: Map.put(style, :_stacking_item, true), else: style
 
-                      %{css_transform: transform} when transform != :none ->
-                        true
+                  {context?, absolute_containing?, fixed_containing?} =
+                    CssStackingValidator.geometry(style)
 
-                      _ ->
-                        false
-                    end
+                  positioned? = context? or absolute_containing?
 
                   style =
                     if positioned? or item_context?,
@@ -1211,8 +1505,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                         Map.put(
                           style,
                           :_stacking_order,
-                          Map.get(style, :_stacking_order) || Enum.reverse(child_order)
+                          :maps.get(:_stacking_order, style, nil) || Enum.reverse(child_order)
                         ),
+                      else: style
+
+                  style =
+                    if is_map_key(style, :_anchor_tree_scope),
+                      do: Map.put(style, :_anchor_source_order, Enum.reverse(child_order)),
                       else: style
 
                   element = %{element | style: style}
@@ -1221,107 +1520,114 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     collect_positioned_children(
                       nested_children,
                       child_order,
-                      style.display in [:flex, :inline_flex, :grid, :inline_grid]
+                      style.display in [:flex, :inline_flex, :grid, :inline_grid],
+                      if(:maps.get(:tag, element, nil) == "ruby",
+                        do: Map.put(style, :_display_role, :ruby),
+                        else: style
+                      )
                     )
 
-                  # Flex, grid and table children use their container's static position,
-                  # rather than participating in an ordinary block or inline flow.
-                  nested_children =
-                    if style.display in [
-                         :flex,
-                         :inline_flex,
-                         :grid,
-                         :inline_grid,
-                         :table,
-                         :table_row,
-                         :table_row_group,
-                         :table_header_group,
-                         :table_footer_group
-                       ] do
-                      Enum.reject(
-                        nested_children,
-                        &(Map.get(&1, :tag) == "::static-position-anchor")
-                      )
-                    else
-                      nested_children
-                    end
-
-                  # A relative/absolute ancestor captures absolute descendants only.
-                  # A transform establishes the fixed containing block as in CSS.
-                  {fixed_children, nested_positioned} =
-                    if Map.get(style, :css_transform, :none) == :none,
-                      do:
-                        Enum.split_with(
-                          nested_positioned,
-                          &(Map.get(&1.style, :position) == :fixed)
-                        ),
-                      else: {[], nested_positioned}
-
-                  # Static flex/grid items create paint contexts without becoming
-                  # containing blocks. Hoisted descendants retain that ancestry.
-                  fixed_children =
-                    if item_context?,
-                      do: inherit_stacking_context(fixed_children, style),
-                      else: fixed_children
-
-                  nested_positioned =
-                    if item_context? and Map.get(style, :position, :static) == :static and
-                         Map.get(style, :css_transform, :none) == :none,
-                       do: inherit_stacking_context(nested_positioned, style),
-                       else: nested_positioned
-
-                  inherited_positioned = Enum.reverse(fixed_children, positioned)
-
-                  element =
-                    element
-                    |> Map.put(:children, nested_children)
-                    |> maybe_attach_positioned_children(nested_positioned)
-
-                  case Map.get(style, :position, :static) do
-                    position when position in [:absolute, :fixed] ->
-                      offsets = Map.get(style, :offsets, edges(:auto))
-
-                      needs_static_position =
-                        (offsets.left == :auto and offsets.right == :auto) or
-                          (offsets.top == :auto and offsets.bottom == :auto)
-
-                      if position == :absolute and
-                           (Map.get(style, :_dialog, false) or needs_static_position) do
-                        anchor = make_ref()
-
-                        marker = %{
-                          type: :element,
-                          tag:
-                            if(Map.get(style, :_dialog, false),
-                              do: "::dialog-anchor",
-                              else: "::static-position-anchor"
-                            ),
-                          children: [],
-                          style: %{
-                            display:
-                              if(Map.get(style, :_dialog, false), do: :block, else: :inline),
-                            _static_position_block: not inline_flow_child?(element),
-                            _static_position_anchor: anchor
-                          }
-                        }
-
-                        {[marker | normal],
-                         Enum.reverse(fixed_children, [
-                           Map.put(element, :_static_position_anchor, anchor) | positioned
-                         ])}
+                  if nested_positioned == [] and not absolute_containing? and not context? do
+                    {[%{element | children: nested_children} | normal], positioned}
+                  else
+                    # Flex, grid and table children use their container's static position,
+                    # rather than participating in an ordinary block or inline flow.
+                    nested_children =
+                      if style.display in [
+                           :flex,
+                           :inline_flex,
+                           :grid,
+                           :inline_grid,
+                           :table,
+                           :table_row,
+                           :table_row_group,
+                           :table_header_group,
+                           :table_footer_group
+                         ] do
+                        Enum.reject(
+                          nested_children,
+                          &(Map.get(&1, :tag) == "::static-position-anchor")
+                        )
                       else
-                        {normal, Enum.reverse(fixed_children, [element | positioned])}
+                        nested_children
                       end
 
-                    :relative ->
-                      {[element | normal], inherited_positioned}
+                    # A relative/absolute ancestor captures absolute descendants only.
+                    # A transform establishes the fixed containing block as in CSS.
+                    {fixed_children, nested_positioned} =
+                      if not fixed_containing?,
+                        do:
+                          Enum.split_with(
+                            nested_positioned,
+                            &(Map.get(&1.style, :position) == :fixed)
+                          ),
+                        else: {[], nested_positioned}
 
-                    _ ->
-                      if Map.get(style, :css_transform, :none) != :none,
-                        do: {[element | normal], inherited_positioned},
-                        else:
-                          {[element | normal],
-                           Enum.reverse(nested_positioned, inherited_positioned)}
+                    # Static flex/grid items create paint contexts without becoming
+                    # containing blocks. Hoisted descendants retain that ancestry.
+                    fixed_children =
+                      if context?,
+                        do: inherit_stacking_context(fixed_children, style),
+                        else: fixed_children
+
+                    nested_positioned =
+                      if context? and not absolute_containing?,
+                        do: inherit_stacking_context(nested_positioned, style),
+                        else: nested_positioned
+
+                    inherited_positioned = Enum.reverse(fixed_children, positioned)
+
+                    element =
+                      element
+                      |> Map.put(:children, nested_children)
+                      |> maybe_attach_positioned_children(nested_positioned, absolute_containing?)
+
+                    case :maps.get(:position, style, :static) do
+                      position when position in [:absolute, :fixed] ->
+                        offsets = Map.get(style, :offsets, edges(:auto))
+
+                        needs_static_position =
+                          (offsets.left == :auto and offsets.right == :auto) or
+                            (offsets.top == :auto and offsets.bottom == :auto)
+
+                        if position == :absolute and
+                             (:maps.get(:_dialog, style, false) or needs_static_position) do
+                          anchor = make_ref()
+
+                          marker = %{
+                            type: :element,
+                            tag:
+                              if(:maps.get(:_dialog, style, false),
+                                do: "::dialog-anchor",
+                                else: "::static-position-anchor"
+                              ),
+                            children: [],
+                            style: %{
+                              display:
+                                if(:maps.get(:_dialog, style, false), do: :block, else: :inline),
+                              _static_position_block: not inline_flow_child?(element),
+                              _static_position_anchor: anchor
+                            }
+                          }
+
+                          {[marker | normal],
+                           Enum.reverse(fixed_children, [
+                             Map.put(element, :_static_position_anchor, anchor) | positioned
+                           ])}
+                        else
+                          {normal, Enum.reverse(fixed_children, [element | positioned])}
+                        end
+
+                      position when position in [:relative, :sticky] ->
+                        {[element | normal], inherited_positioned}
+
+                      _ ->
+                        if absolute_containing?,
+                          do: {[element | normal], inherited_positioned},
+                          else:
+                            {[element | normal],
+                             Enum.reverse(nested_positioned, inherited_positioned)}
+                    end
                   end
 
                 child ->
@@ -1336,72 +1642,172 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp inherit_stacking_context(elements, style) do
-    entry = {style._stacking_order, style.z_index}
+    entry =
+      {style._stacking_order,
+       NativeElixirPdfUtilities.Validators.CssStackingValidator.level(style)}
 
     Enum.map(elements, fn element ->
-      contexts = Map.get(element.style, :_stacking_contexts, [])
+      contexts = :maps.get(:_stacking_contexts, element.style, [])
       contexts = if List.first(contexts) == entry, do: contexts, else: [entry | contexts]
-      %{element | style: Map.put(element.style, :_stacking_contexts, contexts)}
+
+      inherited =
+        if NativeElixirPdfUtilities.Validators.CssCompositingValidator.group?(style) do
+          scope = %{
+            id: style._stacking_order,
+            opacity: Map.get(style, :opacity, 1.0),
+            mix_blend_mode: Map.get(style, :mix_blend_mode, :Normal)
+          }
+
+          [scope | Map.get(element.style, :_css_compositing_contexts, [])]
+        else
+          Map.get(element.style, :_css_compositing_contexts, [])
+        end
+
+      element_style = Map.put(element.style, :_stacking_contexts, contexts)
+
+      element_style =
+        if inherited == [],
+          do: element_style,
+          else: Map.put(element_style, :_css_compositing_contexts, inherited)
+
+      %{element | style: element_style}
     end)
   end
 
-  defp maybe_attach_positioned_children(element, positioned_children) do
-    case {Map.get(element.style, :position, :static), positioned_children} do
-      {position, positioned_children} when position in [:relative, :absolute, :fixed] ->
-        Map.put(element, :positioned_children, positioned_children)
+  defp maybe_attach_positioned_children(element, positioned_children, containing? \\ nil) do
+    containing? =
+      if containing? == nil and positioned_children != [],
+        do: CssStackingValidator.containing_block?(element.style, :absolute),
+        else: containing?
 
-      {_position, positioned_children} ->
-        if Map.get(element.style, :css_transform, :none) != :none,
-          do: Map.put(element, :positioned_children, positioned_children),
-          else: element
-    end
+    if containing?, do: Map.put(element, :positioned_children, positioned_children), else: element
   end
 
   @spec layout_blocks([term()], {number(), number()}, PageGeometry.margins()) ::
           {:ok, [box()], number()} | {:error, :invalid_layout}
   defp layout_blocks(children, page_size, margins) do
-    {page_width, page_height} = page_size
-
-    result =
-      Enum.reduce_while(children, {:ok, [], page_height - margins.top}, fn child,
-                                                                           {:ok, boxes, y} ->
-        result =
-          if Map.has_key?(child.style, :_frameset) and child.style.display != :none do
-            height = page_height - margins.top - margins.bottom
-
-            with {:ok, group} <-
-                   NativeElixirPdfUtilities.HtmlToPdf.Frameset.layout(
-                     child,
-                     page_width - margins.left - margins.right,
-                     height
-                   ) do
-              group =
-                group
-                |> Map.put(:x, margins.left)
-                |> Map.put(:y, y - height)
-                |> Map.put(:transform, {1, 0, 0, 1, margins.left, y - height})
-
-              {:ok, [group], y - height}
-            end
-          else
-            layout_block(child, margins.left, y, page_width - margins.left - margins.right)
-          end
-
-        case result do
-          {:ok, block_boxes, next_y} -> {:cont, {:ok, Enum.reverse(block_boxes, boxes), next_y}}
-          {:error, reason} -> {:halt, {:error, reason}}
+    NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.with_page(children, page_size, margins, fn ->
+      FloatLayout.with_context(fn ->
+        case layout_root_blocks(children, page_size, margins) do
+          {:ok, boxes, next_y} -> {:ok, boxes, FloatLayout.bottom(next_y)}
+          error -> error
         end
       end)
+    end)
+  end
 
-    case result do
-      {:ok, boxes, y} -> {:ok, Enum.reverse(boxes), y}
-      {:error, reason} -> {:error, reason}
-    end
+  defp layout_root_blocks(children, page_size, margins) do
+    NativeElixirPdfUtilities.HtmlToPdf.WritingModeLayout.with_viewport(page_size, fn ->
+      {page_width, page_height} = page_size
+
+      result =
+        Enum.reduce_while(children, {:ok, [], page_height - margins.top, nil}, fn child,
+                                                                                  {:ok, boxes, y,
+                                                                                   exclusion} ->
+          {child_style, y} =
+            NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.flow_context(
+              child.style,
+              exclusion,
+              y
+            )
+
+          child = %{child | style: child_style}
+
+          result =
+            if Map.has_key?(child.style, :_frameset) and child.style.display != :none do
+              height = page_height - margins.top - margins.bottom
+
+              with {:ok, group} <-
+                     NativeElixirPdfUtilities.HtmlToPdf.Frameset.layout(
+                       child,
+                       page_width - margins.left - margins.right,
+                       height
+                     ) do
+                group =
+                  group
+                  |> Map.put(:x, margins.left)
+                  |> Map.put(:y, y - height)
+                  |> Map.put(:transform, {1, 0, 0, 1, margins.left, y - height})
+
+                {:ok, [group], y - height}
+              end
+            else
+              NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.with_prefix(
+                boxes,
+                fn ->
+                  layout_block(child, margins.left, y, page_width - margins.left - margins.right)
+                end,
+                true
+              )
+            end
+
+          case result do
+            {:ok, block_boxes, next_y} ->
+              exclusion =
+                NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.following_exclusion(
+                  block_boxes,
+                  next_y,
+                  exclusion
+                )
+
+              {:cont, {:ok, Enum.reverse(block_boxes, boxes), next_y, exclusion}}
+
+            {:error, reason} ->
+              {:halt, {:error, reason}}
+          end
+        end)
+
+      case result do
+        {:ok, boxes, y, exclusion} ->
+          {:ok, Enum.reverse(boxes), if(exclusion == nil, do: y, else: min(y, exclusion.bottom))}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end)
   end
 
   @spec layout_block(term(), number(), number(), number()) ::
           {:ok, [box()], number()} | {:error, :invalid_layout}
   defp layout_block(block, x, y, width) do
+    render =
+      case block.style do
+        %{box_snap: policy}
+        when policy in [:block_start, :block_end, :center, :baseline, :last_baseline] ->
+          &place_snapped_block/4
+
+        _ ->
+          &place_block/4
+      end
+
+    FloatLayout.layout(block, x, y, width, render, fn node, available ->
+      case node.style do
+        %{display: :image} ->
+          {width, _height} = image_content_size(node.style, available, nil)
+          {width, width}
+
+        _ ->
+          {intrinsic_content_width(node.children, node.style, :min),
+           intrinsic_content_width(node.children, node.style, :max)}
+      end
+    end)
+  end
+
+  defp place_snapped_block(block, x, y, width) do
+    with {:ok, boxes, next_y} <- place_block(block, x, y, width) do
+      shift =
+        NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.box_shift(
+          block.style.box_snap,
+          y,
+          next_y,
+          boxes
+        )
+
+      {:ok, shift_layout_boxes(boxes, 0.0, -shift), next_y - shift}
+    end
+  end
+
+  defp place_block(block, x, y, width) do
     block = resolve_fit_content_style(block, width)
 
     case do_layout_block(block, x, y, width) do
@@ -1415,10 +1821,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             else: attach_html_target(style, boxes, x + margin.left, y - margin.top)
 
         used_bounds =
-          case Map.get(style, :_measure_table_reference) do
+          case :maps.get(:_measure_table_reference, style, nil) do
             reference when is_reference(reference) ->
               Enum.find_value(boxes, fn box ->
-                if Map.get(box, :table_measurement) == reference do
+                if :maps.get(:table_measurement, box, nil) == reference do
                   {measured_width, measured_height} = box.table_measured_size
 
                   %{
@@ -1434,16 +1840,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               nil
           end
 
+        used_bounds =
+          used_bounds || Enum.find_value(boxes, &Map.get(&1, :css_transform_border_box))
+
         case position_container_contents(block, boxes, next_y, x, y, width, used_bounds) do
           {:ok, positioned_boxes, next_y} ->
+            positioned_boxes =
+              case style do
+                %{anchor_scope: _} ->
+                  NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.mark_scope(
+                    style,
+                    positioned_boxes,
+                    x,
+                    y
+                  )
+
+                _ ->
+                  positioned_boxes
+              end
+
             with {:ok, positioned_boxes} <-
-                   CssTransformValidator.attach_scope(style, positioned_boxes),
-                 do:
-                   {:ok,
-                    NativeElixirPdfUtilities.HtmlToPdf.Stacking.attach(
-                      attach_outline_anchor(block, positioned_boxes),
-                      style
-                    ), next_y}
+                   CssTransformValidator.attach_scope(style, positioned_boxes) do
+              positioned_boxes =
+                if :maps.get(:position, style, :static) == :sticky do
+                  NativeElixirPdfUtilities.HtmlToPdf.StickyGeometry.attach(
+                    positioned_boxes,
+                    style,
+                    used_bounds
+                  )
+                else
+                  positioned_boxes
+                end
+
+              {:ok,
+               NativeElixirPdfUtilities.HtmlToPdf.Stacking.attach(
+                 attach_outline_anchor(block, positioned_boxes),
+                 style
+               ), next_y}
+            end
 
           {:error, reason} ->
             {:error, reason}
@@ -1459,13 +1893,54 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   @doc false
   @spec attach_html_target(map(), [map()], number(), number()) :: [map()]
   def attach_html_target(style, boxes, x, top) do
-    case Map.get(style, :html_target) do
+    boxes =
+      case style do
+        %{margin_break: _} ->
+          attach_fragment_edges(style, boxes)
+
+        %{break_before: value} when value in [:avoid, :avoid_page, :avoid_column] ->
+          attach_fragment_edges(style, boxes)
+
+        %{break_after: value} when value in [:avoid, :avoid_page, :avoid_column] ->
+          attach_fragment_edges(style, boxes)
+
+        _ ->
+          boxes
+      end
+
+    boxes =
+      case :maps.get(:publishing_anchor, style, nil) do
+        nil ->
+          boxes
+
+        id ->
+          {breaks, content} = Enum.split_while(boxes, &(Map.get(&1, :type) == :page_break))
+
+          content =
+            if content == [],
+              do: [
+                %{
+                  type: :flow_marker,
+                  x: x,
+                  y: top,
+                  width: 0.0,
+                  height: 0.0,
+                  flow_id: {:publishing, id}
+                }
+              ],
+              else: content
+
+          [first | rest] = content
+          breaks ++ [Map.update(first, :publishing_targets, [id], &[id | &1]) | rest]
+      end
+
+    case :maps.get(:html_target, style, nil) do
       nil ->
         boxes
 
       identity ->
         if Enum.any?(boxes, fn box ->
-             Enum.any?(Map.get(box, :html_targets, []), &(&1.identity == identity))
+             Enum.any?(:maps.get(:html_targets, box, []), &(&1.identity == identity))
            end) do
           boxes
         else
@@ -1496,11 +1971,72 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp attach_fragment_edges(style, boxes) do
+    sources =
+      boxes
+      |> Enum.with_index()
+      |> Enum.filter(fn {box, _} ->
+        box.type in [:text, :image, :drawing_group, :glyph_group, :flow_marker] and
+          not Map.get(box, :out_of_flow, false)
+      end)
+
+    case sources do
+      [] ->
+        boxes
+
+      [{_, first} | _] ->
+        {last, _} = List.last(sources)
+
+        {_, after_index} =
+          Enum.find(sources, fn {box, _} ->
+            Map.get(box, :flow_id, box) == Map.get(last, :flow_id, last)
+          end)
+
+        boxes =
+          Enum.reduce([{:break_before, first}, {:break_after, after_index}], boxes, fn {property,
+                                                                                        index},
+                                                                                       boxes ->
+            value = Map.get(style, property, :auto)
+
+            if value in [:avoid, :avoid_page, :avoid_column] do
+              List.update_at(boxes, index, fn box ->
+                if Map.get(box, property, :auto) in [
+                     :page,
+                     :column,
+                     :left,
+                     :right,
+                     :recto,
+                     :verso
+                   ], do: box, else: Map.put(box, property, value)
+              end)
+            else
+              boxes
+            end
+          end)
+
+        case Map.get(style, :margin_break) do
+          nil ->
+            boxes
+
+          policy ->
+            List.update_at(
+              boxes,
+              first,
+              &Map.put(
+                &1,
+                :css_margin_break,
+                {policy, Map.get(Map.get(style, :margin, %{}), :top, 0.0)}
+              )
+            )
+        end
+    end
+  end
+
   defp attach_outline_anchor(block, boxes) do
     heading =
       case block do
         %{outline_anchor: heading} -> heading
-        block -> outline_heading(block)
+        block -> StyledText.heading_anchor(block)
       end
 
     case heading do
@@ -1518,45 +2054,102 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp outline_heading(block) do
-    case block do
-      %{type: :element, tag: <<"h", level>>, children: children}
-      when level in ?1..?6 and is_list(children) ->
-        title = children |> outline_text() |> String.replace(~r/\s+/u, " ") |> String.trim()
+  defp prepare_layout_item(item, child) do
+    item = Map.put(item, :positioned_children, :maps.get(:positioned_children, child, []))
 
-        case title do
-          "" -> nil
-          title -> %{title: title, level: Map.get(block.style, :heading_level, level - ?0)}
+    style = child.style
+
+    orthogonal? =
+      Map.has_key?(style, :_writing_orthogonal) or
+        (Map.get(style, :writing_mode, :horizontal_tb) != :horizontal_tb and
+           not Map.has_key?(style, :_writing_plane))
+
+    item =
+      if orthogonal? and not Map.has_key?(item, :image) do
+        raw = Map.get(child, :_writing_source, child)
+
+        original_style =
+          NativeElixirPdfUtilities.Validators.CssFloatValidator.prepare_item(raw.style)
+
+        raw = %{raw | style: Map.put(original_style, :margin, edges(0.0))}
+
+        source =
+          raw
+          |> Map.put(:_writing_source, raw)
+          |> Map.put(
+            :style,
+            raw.style
+            |> Map.put(:_writing_orthogonal, true)
+            |> Map.put(:_writing_parent, Map.get(style, :_writing_parent, :horizontal_tb))
+          )
+
+        available = Map.get(item, :intrinsic_width, Map.get(item, :main_box, 0.0))
+
+        {:ok, boxes, bottom} =
+          NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.without_page(fn ->
+            FloatLayout.with_context(fn -> layout_block(source, 0.0, 0.0, available) end)
+          end)
+          |> layout_value()
+
+        width = Enum.find_value(boxes, fn box -> get_in(box, [:writing_extent, :width]) end)
+        height = -bottom
+
+        prepared =
+          item
+          |> Map.put(:orthogonal_node, source)
+          |> Map.put(:orthogonal_style, original_style)
+          |> Map.put(:intrinsic_width, width)
+          |> Map.put(:min_content_width, width)
+          |> Map.put(:intrinsic_height, height)
+          |> Map.put(:positioned_children, [])
+
+        case Map.get(item, :main_axis) do
+          nil ->
+            prepared
+
+          axis ->
+            {main, cross} = if axis == :row, do: {width, height}, else: {height, width}
+            property = if axis == :row, do: :width, else: :height
+
+            main =
+              if Map.get(style, :flex_basis, :auto) in [:auto, :content] and
+                   Map.get(style, property) in [nil, :auto],
+                 do: main,
+                 else: item.main_box
+
+            Map.merge(prepared, %{
+              main_box: main,
+              cross_box: cross,
+              content_minimum: main - flex_main_box_size(style, axis),
+              outer_main: main + flex_main_margin_size(item.margin, axis),
+              outer_cross: cross + flex_cross_margin_size(item.margin, axis)
+            })
         end
+      else
+        item
+      end
 
-      _ ->
-        nil
-    end
-  end
-
-  defp preserve_item_outline(item, child) do
-    item = Map.put(item, :positioned_children, Map.get(child, :positioned_children, []))
-
-    case outline_heading(child) do
+    case StyledText.heading_anchor(child) do
       nil -> item
       heading -> Map.put(item, :outline_anchor, heading)
     end
   end
 
-  defp outline_text(children) do
-    Enum.map_join(children, "", fn child ->
-      case child do
-        %{style: %{display: :none}} -> ""
-        %{type: :text, text: text} -> text
-        %{type: :element, tag: "br"} -> " "
-        %{children: nested} when is_list(nested) -> outline_text(nested)
-        _ -> ""
-      end
-    end)
-  end
-
   defp do_layout_block(block, x, y, width) do
     case block do
+      %{style: style}
+      when is_map_key(style, :_writing_orthogonal) or
+             (is_map_key(style, :writing_mode) and style.writing_mode != :horizontal_tb and
+                not is_map_key(style, :_writing_plane)) ->
+        NativeElixirPdfUtilities.HtmlToPdf.WritingModeLayout.layout(
+          block,
+          x,
+          y,
+          width,
+          &do_layout_block/4,
+          fn node, kind -> intrinsic_content_width(node.children, node.style, kind) end
+        )
+
       %{type: :element, style: %{_static_position_anchor: anchor}} ->
         {:ok,
          [
@@ -1603,17 +2196,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           }
           |> Map.merge(metadata)
 
-        {:ok, boxes ++ [marker], box_top - box_height - margin.bottom}
+        boxes =
+          mark_box_geometry(style, boxes ++ [marker], %{
+            x: box_x,
+            top: box_top,
+            width: content_width + horizontal_box_size(style),
+            height: box_height
+          })
+
+        {:ok, boxes, box_top - box_height - margin.bottom}
 
       %{type: :element, style: %{display: :list_item} = style} ->
-        layout_list_item(block, Map.get(style, :list_marker_type, :disc), 1, x, y, width)
+        layout_list_item(block, :maps.get(:list_marker_type, style, :disc), 1, x, y, width)
 
       %{type: :element, style: %{display: :block} = style, children: children}
       when is_list(children) ->
-        with line_height when is_number(line_height) <- Map.get(style, :line_height),
-             font_size when is_number(font_size) <- Map.get(style, :font_size) do
+        with line_height when is_number(line_height) <- :maps.get(:line_height, style, nil),
+             font_size when is_number(font_size) <- :maps.get(:font_size, style, nil) do
           margin =
-            Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
+            Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
 
           padding = Map.get(style, :padding, edges(0.0))
           border_widths = Map.get(style, :border_widths, edges(0.0))
@@ -1636,22 +2237,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             content_width + border_widths.left + padding.left + padding.right +
               border_widths.right
 
-          content_width =
-            if Map.get(style, :form_kind) == :listbox,
-              do: max(content_width - 11.25, 0.0),
-              else: content_width
+          content_width = editor_client_width(style, content_width)
 
           box_x =
-            case Map.get(style, :margin_inline_auto) do
-              %{left: true, right: true} ->
-                box_x + max(available_box_width - box_width, 0.0) / 2
-
-              %{left: true, right: false} ->
-                box_x + max(available_box_width - box_width, 0.0)
-
-              _ ->
-                box_x
-            end
+            box_x +
+              NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
+                style,
+                :width,
+                available_box_width - box_width,
+                :flow
+              )
 
           content_x = box_x + border_widths.left + padding.left
 
@@ -1662,70 +2257,81 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             |> break_metadata()
             |> Map.put(:fragment_lines, true)
             |> Map.put(:flow_id, {:block, box_x, box_top})
-            |> Map.put(:orphans, Map.get(style, :orphans, 2))
-            |> Map.put(:widows, Map.get(style, :widows, 2))
+            |> Map.put(:orphans, :maps.get(:orphans, style, 2))
+            |> Map.put(:widows, :maps.get(:widows, style, 2))
 
           content_metadata =
             flow_metadata
             |> Map.put(:break_before, :auto)
             |> Map.put(:break_after, :auto)
 
-          case layout_popover_contents(
-                 children,
-                 style,
-                 content_x,
-                 content_top,
-                 content_width,
-                 content_metadata
-               ) do
+          result =
+            case block do
+              %{positioned_children: [_ | _] = positioned} ->
+                NativeElixirPdfUtilities.HtmlToPdf.ExclusionLayout.with_scope(
+                  positioned,
+                  style,
+                  content_x,
+                  content_top,
+                  content_width,
+                  fn ->
+                    layout_popover_contents(
+                      children,
+                      style,
+                      content_x,
+                      content_top,
+                      content_width,
+                      content_metadata
+                    )
+                  end
+                )
+
+              _ ->
+                layout_popover_contents(
+                  children,
+                  style,
+                  content_x,
+                  content_top,
+                  content_width,
+                  content_metadata
+                )
+            end
+
+          case result do
             {:ok, content_boxes, content_height, scrollport} ->
               preferred_height =
-                case {Map.get(style, :height), Map.get(style, :aspect_ratio)} do
+                case {:maps.get(:height, style, nil),
+                      NativeElixirPdfUtilities.Validators.CssSizingValidator.preferred_ratio(
+                        style
+                      )} do
                   {height, ratio} when height in [nil, :auto] and is_number(ratio) ->
-                    ratio_height =
-                      case Map.get(style, :box_sizing, :content_box) do
-                        :border_box ->
-                          max(
-                            HtmlValidator.aspect_ratio_dimension(
-                              box_width,
-                              ratio,
-                              :height,
-                              :layout
-                            ) - vertical_box_size(style),
-                            0.0
-                          )
+                    ratio_height = ratio_content_size(style, content_width, ratio, :height)
 
-                        _ ->
-                          HtmlValidator.aspect_ratio_dimension(
-                            content_width,
-                            ratio,
-                            :height,
-                            :layout
-                          )
-                      end
-
-                    max(content_height, ratio_height)
+                    if :maps.get(:min_height, style, :auto) in [nil, :auto] and
+                         not NativeElixirPdfUtilities.Validators.CssOverflowValidator.independent?(
+                           style
+                         ), do: max(content_height, ratio_height), else: ratio_height
 
                   _ ->
                     content_height
                 end
 
               content_box_height =
-                if is_number(Map.get(style, :height)) and
+                if is_number(:maps.get(:height, style, nil)) and
                      Enum.any?(children, fn child ->
-                       Map.get(Map.get(child, :style, %{}), :display) == :inline_block
+                       Map.get(:maps.get(:style, child, %{}), :display) == :inline_block
                      end) do
                   rounded_content_size(
                     style,
                     :height,
-                    Map.get(style, :_containing_height),
+                    :maps.get(:_containing_height, style, nil),
                     preferred_height
                   )
                 else
                   resolved_content_size(
                     style,
                     :height,
-                    Map.get(style, :_containing_height),
+                    :maps.get(:_containing_height, style, nil),
                     preferred_height
                   )
                 end
@@ -1734,9 +2340,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 border_widths.top + padding.top + content_box_height + padding.bottom +
                   border_widths.bottom
 
+              {box_height, content_box_height, content_boxes, step_margin} =
+                case style do
+                  %{block_step_size: step} when is_number(step) and step > 0 ->
+                    {inside, lead, outside} =
+                      NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.block_step(
+                        style,
+                        box_height,
+                        margin.top + margin.bottom
+                      )
+
+                    {box_height + inside, max(content_box_height + inside, 0.0),
+                     shift_layout_boxes(content_boxes, 0.0, -lead), outside}
+
+                  _ ->
+                    {box_height, content_box_height, content_boxes, 0.0}
+                end
+
               paint_height =
-                case {Map.get(style, :height), Map.get(style, :background_color),
-                      content_height > Map.get(style, :line_height, 0) * 1.5} do
+                case {:maps.get(:height, style, nil), :maps.get(:background_color, style, nil),
+                      content_height > :maps.get(:line_height, style, 0) * 1.5} do
                   {height, color, true} when height in [nil, :auto] and not is_nil(color) ->
                     # Multiline backgrounds cover the final fractional CSS pixel;
                     # the flow height still follows the unsnapped content box.
@@ -1771,15 +2394,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               # their trailing padding with the last content fragment, as the
               # embedded viewport already preserves the complete block extent.
               content_boxes =
-                if Map.get(block, :tag) == "body" and
-                     Map.get(style, :_root_body_fragmentation, false) and padding.bottom > 0 and
-                     Map.get(style, :height) in [nil, :auto] and
+                if :maps.get(:tag, block, nil) == "body" and
+                     :maps.get(:_root_body_fragmentation, style, false) and padding.bottom > 0 and
+                     :maps.get(:height, style, nil) in [nil, :auto] and
                      Map.get(ResourceContext.current() || %{}, :depth, 0) == 0 do
                   case content_boxes
                        |> Enum.with_index()
                        |> Enum.reverse()
                        |> Enum.find(fn {box, _index} ->
-                         box.type != :page_break and not Map.get(box, :out_of_flow, false)
+                         box.type != :page_break and not :maps.get(:out_of_flow, box, false)
                        end) do
                     {%{flow_id: _} = last, index} ->
                       marker =
@@ -1843,18 +2466,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
               reserved_content_height =
                 if Enum.any?(content_boxes, fn box ->
-                     box.type != :page_break and not Map.get(box, :out_of_flow, false) and
-                       Map.get(box, :role) != :embedded_extent
+                     box.type != :page_break and not :maps.get(:out_of_flow, box, false) and
+                       :maps.get(:role, box, nil) != :embedded_extent
                    end),
                    do: content_height,
                    else: 0.0
 
               trailing_space =
                 if content_box_height > reserved_content_height and
-                     Map.get(style, :overflow, :visible) in [:visible, :hidden] and
+                     :maps.get(:overflow, style, :visible) in [:visible, :hidden] and
                      not Map.has_key?(style, :form_kind) and
                      not Map.has_key?(style, :embedded_document) and
-                     Map.get(style, :position, :static) not in [:absolute, :fixed] and
+                     :maps.get(:position, style, :static) not in [:absolute, :fixed] and
                      Map.get(ResourceContext.current() || %{}, :depth, 0) == 0 do
                   [
                     %{
@@ -1879,19 +2502,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   []
                 end
 
-              next_y = box_top - box_height - margin.bottom
+              next_y = box_top - box_height - margin.bottom - step_margin
 
               page_break_box = fn position ->
+                value =
+                  Map.fetch!(
+                    flow_metadata,
+                    if(position == :before, do: :break_before, else: :break_after)
+                  )
+
                 %{
-                  type: HtmlValidator.reserve_layout_box(:page_break),
+                  type:
+                    HtmlValidator.reserve_layout_box(
+                      if(value in [:column, :region], do: :flow_marker, else: :page_break)
+                    ),
                   x: box_x,
                   y: if(position == :before, do: box_top, else: next_y),
                   width: box_width,
                   height: 0.0
                 }
                 |> Map.merge(%{
-                  break_before: if(position == :before, do: :page, else: :auto),
-                  break_after: if(position == :after, do: :page, else: :auto),
+                  break_before: if(position == :before, do: value, else: :auto),
+                  break_after: if(position == :after, do: value, else: :auto),
                   break_inside: :auto,
                   flow_id: {:page_break, position, box_x, box_top}
                 })
@@ -1899,8 +2531,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
               extents =
                 cond do
-                  children != [] or is_number(Map.get(style, :width)) or
-                      is_number(Map.get(style, :height)) ->
+                  children != [] or is_number(:maps.get(:width, style, nil)) or
+                      is_number(:maps.get(:height, style, nil)) ->
                     embedded_extent_boxes(
                       box_x,
                       box_top,
@@ -1910,7 +2542,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                       content_metadata
                     )
 
-                  Map.get(block, :tag) == "body" ->
+                  :maps.get(:tag, block, nil) == "body" ->
                     # An empty body's leading margin still contributes to the
                     # document scrolling area; its trailing zero-area margins do not.
                     embedded_extent_boxes(
@@ -1961,23 +2593,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 |> then(&attach_html_target(style, &1, box_x, box_top))
 
               boxes =
-                case Map.get(flow_metadata, :break_before) do
-                  :page -> [page_break_box.(:before) | boxes]
-                  _ -> boxes
+                case :maps.get(:break_before, flow_metadata, nil) do
+                  value when value in [:page, :column, :region, :left, :right, :recto, :verso] ->
+                    [page_break_box.(:before) | boxes]
+
+                  _ ->
+                    boxes
                 end
 
               boxes =
-                case Map.get(flow_metadata, :break_after) do
-                  :page -> boxes ++ [page_break_box.(:after)]
-                  _ -> boxes
+                case :maps.get(:break_after, flow_metadata, nil) do
+                  value when value in [:page, :column, :region, :left, :right, :recto, :verso] ->
+                    boxes ++ [page_break_box.(:after)]
+
+                  _ ->
+                    boxes
                 end
 
               boxes =
-                if trailing_space != [] and Map.get(style, :break_inside, :auto) == :avoid do
+                if trailing_space != [] and :maps.get(:break_inside, style, :auto) == :avoid do
                   {boxes, _} =
                     Enum.map_reduce(boxes, false, fn box, marked ->
                       if not marked and box.type != :page_break and
-                           not Map.get(box, :out_of_flow, false) do
+                           not :maps.get(:out_of_flow, box, false) do
                         {Map.put(box, :block_placement_height, box_height), true}
                       else
                         {box, marked}
@@ -1990,7 +2628,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 end
 
               boxes =
-                CssTransformValidator.mark_border_box(style, boxes, %{
+                mark_box_geometry(style, boxes, %{
                   x: box_x,
                   top: box_top,
                   width: box_width,
@@ -2013,8 +2651,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       when is_list(children) ->
         layout_list(style, children, x, y, width)
 
-      %{type: :element, style: %{display: :table} = style, children: children}
-      when is_list(children) ->
+      %{type: :element, style: %{display: display} = style, children: children}
+      when display in [:table, :inline_table] and is_list(children) ->
         layout_table(style, children, x, y, width)
 
       %{type: :element, style: %{display: display} = style, children: children}
@@ -2045,7 +2683,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     reserved_space? = Enum.any?(members, &(Map.get(&1, :role) == :explicit_block_space))
 
     if paints != [] and (fragment_count > 1 or reserved_space?) and height > 0 and
-         (Map.get(style, :height) in [nil, :auto] or reserved_space?) and
+         (:maps.get(:height, style, nil) in [nil, :auto] or reserved_space?) and
          not Map.has_key?(style, :form_kind) and not Map.has_key?(style, :embedded_document) and
          not Map.has_key?(style, :_gauge) and
          not Enum.any?(paints, &(&1.type == :layout_error)) do
@@ -2061,15 +2699,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           |> Map.put(:fieldset_paint_id, id)
           |> Map.put(:fieldset_bounds, %{top: top - paint.y, bottom: top - height - paint.y})
           |> Map.put(:role, :block_fragment_paint)
+          |> Map.put(:box_decoration_break, Map.get(style, :box_decoration_break, "slice"))
           |> then(fn paint ->
-            if Map.get(first, :role) == :explicit_block_space,
+            if :maps.get(:role, first, nil) == :explicit_block_space,
               do: Map.put(paint, :flow_id, {:block_fragment_start, id}),
               else: paint
           end)
         end)
 
       content =
-        if Map.get(last, :role) == :explicit_block_space do
+        if :maps.get(:role, last, nil) == :explicit_block_space do
           # The divisible source reservation already reaches the actual bottom
           # border. A separate zero-height ending would duplicate its group.
           content
@@ -2129,7 +2768,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     box_x =
       x + margin.left +
-        case Map.get(style, :margin_inline_auto) do
+        case :maps.get(:margin_inline_auto, style, nil) do
           %{left: true, right: true} -> free_space / 2
           %{left: true, right: false} -> free_space
           _ -> 0.0
@@ -2140,9 +2779,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     {preceding, following} =
       Enum.split_while(block.children, fn child ->
-        not (Map.get(child, :tag) == "legend" and
-               Map.get(Map.get(child, :style, %{}), :display) != :none and
-               Map.get(Map.get(child, :style, %{}), :position, :static) not in [:absolute, :fixed])
+        not (:maps.get(:tag, child, nil) == "legend" and
+               Map.get(:maps.get(:style, child, %{}), :display) != :none and
+               Map.get(:maps.get(:style, child, %{}), :position, :static) not in [
+                 :absolute,
+                 :fixed
+               ])
       end)
 
     {legend, children} =
@@ -2168,6 +2810,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         |> Map.put(:border_styles, edges(:none))
         |> Map.put(:background_color, nil)
         |> Map.put(:background_image, nil)
+        |> Map.delete(:background_images)
 
       proxy_style =
         Enum.reduce([:height, :min_height, :max_height], proxy_style, fn property, acc ->
@@ -2232,7 +2875,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         boxes =
           Enum.map(boxes, &Map.delete(&1, :css_transform_border_box))
           |> then(
-            &CssTransformValidator.mark_border_box(style, &1, %{
+            &mark_box_geometry(style, &1, %{
               x: box_x,
               top: border_top,
               width: box_width,
@@ -2257,7 +2900,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         content_width =
           max(
-            if(Map.get(style, :width) in [nil, :auto], do: minimum, else: 0.0),
+            if(:maps.get(:width, style, nil) in [nil, :auto], do: minimum, else: 0.0),
             resolved_content_size(
               style,
               :width,
@@ -2273,7 +2916,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         free_space = max(width - box_width - margin.left - margin.right, 0.0)
 
         offset =
-          case Map.get(style, :margin_inline_auto) do
+          case :maps.get(:margin_inline_auto, style, nil) do
             %{left: true, right: true} ->
               free_space / 2
 
@@ -2281,7 +2924,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               free_space
 
             _ ->
-              case Map.get(style, :justify_self, :flex_start) do
+              case :maps.get(:justify_self, style, :flex_start) do
                 :center -> free_space / 2
                 :flex_end -> free_space
                 _ -> 0.0
@@ -2314,7 +2957,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  @compile {:inline, mark_box_geometry: 3}
+  defp mark_box_geometry(style, boxes, bounds) do
+    if is_map_key(style, :_query_container) do
+      zoom = Map.get(style, :_zoom_factor, 1.0)
+
+      NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.measure(
+        style,
+        (bounds.width - horizontal_box_size(style)) / zoom,
+        (bounds.height - vertical_box_size(style)) / zoom
+      )
+    end
+
+    boxes =
+      case style do
+        %{anchor_name: [_ | _]} ->
+          NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.mark(style, boxes, bounds)
+
+        _ ->
+          boxes
+      end
+
+    CssTransformValidator.mark_border_box(style, boxes, bounds)
+  end
+
   defp intrinsic_content_width(children, style, kind) do
+    placeholder =
+      if is_map_key(style, :contain) or is_map_key(style, :container_type) or
+           is_map_key(style, :_html_content_skipped) do
+        NativeElixirPdfUtilities.Validators.CssContainmentValidator.intrinsic(style, :width)
+      end
+
+    placeholder || measure_intrinsic_content_width(children, style, kind)
+  end
+
+  defp measure_intrinsic_content_width(children, style, kind) do
     case inline_runs(children, style) do
       {:ok, runs} ->
         case kind do
@@ -2365,7 +3042,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          used_bounds
        ) do
     style = Map.fetch!(block, :style)
-    positioned_children = Map.get(block, :positioned_children, [])
+    positioned_children = :maps.get(:positioned_children, block, [])
 
     case positioned_children do
       [] ->
@@ -2375,11 +3052,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         with {:ok, containing_block} <-
                positioned_containing_block(
                  style,
-                 x,
-                 y,
-                 available_width,
-                 next_y,
-                 used_bounds || Enum.find_value(boxes, &Map.get(&1, :css_transform_border_box))
+                 used_bounds,
+                 Enum.any?(
+                   positioned_children,
+                   &NativeElixirPdfUtilities.Validators.CssMotionValidator.active?(&1.style)
+                 )
                ),
              {:ok, positioned_boxes} <-
                positioned_child_boxes(positioned_children, containing_block, boxes) do
@@ -2398,7 +3075,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             end)
 
           positioned_boxes =
-            if Map.get(style, :_root_body_fragmentation, false) and
+            if :maps.get(:_root_body_fragmentation, style, false) and
                  Map.get(ResourceContext.current() || %{}, :depth, 0) == 0 do
               Enum.map(positioned_boxes, fn entry ->
                 %{entry | boxes: Enum.map(entry.boxes, &Map.put(&1, :position_anchor, :root))}
@@ -2411,8 +3088,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             if Enum.any?(boxes, &(Map.get(&1, :role) == :explicit_block_space)) and
                  not Enum.any?(boxes, fn box ->
                    not Map.has_key?(box, :fieldset_paint_id) and
-                     Map.get(box, :role) not in [:explicit_block_space, :explicit_block_start] and
-                     box.type != :page_break and not Map.get(box, :out_of_flow, false)
+                     :maps.get(:role, box, nil) not in [
+                       :explicit_block_space,
+                       :explicit_block_start
+                     ] and
+                     box.type != :page_break and not :maps.get(:out_of_flow, box, false)
                  end) do
               {trailing_space, source_boxes} =
                 Enum.split_with(boxes, &(Map.get(&1, :role) == :explicit_block_space))
@@ -2429,7 +3109,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                       |> Map.take([:flow_id, :fragment_id, :fieldset_ancestors])
                       |> Map.put(:positioned_fragment_owner, owner.fieldset_paint_id)
 
-                    %{entry | boxes: Enum.map(entry.boxes, &Map.merge(&1, metadata))}
+                    %{
+                      entry
+                      | boxes:
+                          Enum.map(entry.boxes, fn box ->
+                            # The positioned subtree has complete used paint
+                            # geometry. Its enclosing fragment owns repetition;
+                            # internal backgrounds must not fragment again.
+                            box
+                            |> Map.drop([:fieldset_paint_id, :fieldset_bounds])
+                            |> Map.merge(metadata)
+                          end)
+                    }
                   end)
                 end
 
@@ -2441,7 +3132,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           boxes =
             (boxes
              |> mark_container_background(style, x, y, available_width, next_y)
-             |> stack_positioned_boxes(positioned_boxes, is_integer(Map.get(style, :z_index)))) ++
+             |> stack_positioned_boxes(
+               positioned_boxes,
+               is_integer(:maps.get(:z_index, style, nil))
+             )) ++
               trailing_space
 
           {:ok, relatively_shifted_boxes(boxes, style, x, y, available_width, next_y), next_y}
@@ -2449,47 +3143,91 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp positioned_containing_block(style, x, y, available_width, next_y, used_bounds) do
-    display = Map.get(style, :display)
+  # Absolute offsets resolve against the used padding box, including tables
+  # and list items. Box layout exports the border box before relative movement.
+  defp positioned_containing_block(style, bounds, motion?) do
+    border = Map.get(style, :border_widths, edges(0.0))
 
-    case used_bounds != nil or display in [:block, :flex, :inline_flex, :grid, :inline_grid] do
-      true ->
-        margin = Map.get(style, :margin, edges(0.0))
-        border_widths = Map.get(style, :border_widths, edges(0.0))
-        box_x = if used_bounds == nil, do: x + margin.left, else: used_bounds.x
-        box_top = if used_bounds == nil, do: y - margin.top, else: used_bounds.top
+    {:ok,
+     %{
+       direction: :maps.get(:direction, style, :ltr),
+       writing_mode: :maps.get(:writing_mode, style, :horizontal_tb),
+       x: bounds.x + border.left,
+       top: bounds.top - border.top,
+       width: max(bounds.width - border.left - border.right, 0.0),
+       height: max(bounds.height - border.top - border.bottom, 0.0)
+     }
+     |> then(fn box ->
+       if motion?,
+         do:
+           Map.put(
+             box,
+             :offset_reference,
+             Map.merge(bounds, %{
+               offset_box_style:
+                 Map.take(style, [:border_widths, :padding, :margin, :border_radius]),
+               offset_position_box: :padding_box
+             })
+           ),
+         else: box
+     end)}
+  end
 
-        box_width =
-          if used_bounds == nil,
-            do: positioned_element_border_width(style, available_width),
-            else: used_bounds.width
+  defp resolve_fit_content_style(block, available_width) do
+    block = prepare_textarea_client(block, available_width)
 
-        box_height =
-          if used_bounds == nil,
-            do: max(box_top - next_y - margin.bottom, 0.0),
-            else: used_bounds.height
+    case block do
+      %{style: style, children: children} ->
+        if match?(%{width: {:css_intrinsic_size, _}}, style) or
+             match?(%{min_width: {:css_intrinsic_size, _}}, style) or
+             match?(%{max_width: {:css_intrinsic_size, _}}, style) do
+          sizes = %{
+            min_content:
+              intrinsic_content_width(children, style, :min) +
+                if(:maps.get(:box_sizing, style, nil) == :border_box,
+                  do: horizontal_box_size(style),
+                  else: 0.0
+                ),
+            max_content:
+              intrinsic_content_width(children, style, :max) +
+                if(:maps.get(:box_sizing, style, nil) == :border_box,
+                  do: horizontal_box_size(style),
+                  else: 0.0
+                ),
+            auto:
+              max(
+                available_width -
+                  if(:maps.get(:box_sizing, style, nil) == :border_box,
+                    do: 0.0,
+                    else: horizontal_box_size(style)
+                  ) -
+                  Map.get(:maps.get(:margin, style, %{}), :left, 0) -
+                  Map.get(:maps.get(:margin, style, %{}), :right, 0),
+                0
+              )
+          }
 
-        {:ok,
-         %{
-           x: box_x + border_widths.left,
-           top: box_top - border_widths.top,
-           width: max(box_width - border_widths.left - border_widths.right, 0.0),
-           height: max(box_height - border_widths.top - border_widths.bottom, 0.0)
-         }}
+          sizes = Map.put(sizes, :stretch, sizes.auto)
+          %{block | style: Map.put(style, :_intrinsic_widths, sizes)}
+        else
+          resolve_ua_fit_content_style(block, available_width)
+        end
 
-      false ->
-        {:error, :invalid_layout}
+      _ ->
+        block
     end
   end
 
-  # Reuse ordinary inline/block intrinsic measurement for HTML's fit-content UA width.
-  defp resolve_fit_content_style(block, available_width) do
+  defp resolve_ua_fit_content_style(block, available_width) do
     case block do
       %{style: %{width: :fit_content, display: display} = style, children: children}
       when display != :image ->
         available = max(available_width - horizontal_box_size(style), 0.0)
         minimum = intrinsic_content_width(children, style, :min)
         maximum = intrinsic_content_width(children, style, :max)
+
+        minimum = editor_intrinsic_size(style, :width, minimum)
+        maximum = editor_intrinsic_size(style, :width, maximum)
 
         style =
           style
@@ -2507,13 +3245,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     margin = Map.get(style, :margin, edges(0.0))
     available_box_width = available_width - margin.left - margin.right
 
-    case Map.get(style, :display) do
+    case :maps.get(:display, style, nil) do
       :image ->
         {content_width, _content_height} =
           image_content_size(
             style,
             available_width,
-            Map.get(style, :_containing_height)
+            :maps.get(:_containing_height, style, nil)
           )
 
         content_width + horizontal_box_size(style)
@@ -2560,7 +3298,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp positioned_child_boxes(positioned_children, containing_block, normal_boxes) do
     static_positions =
       Enum.reduce(normal_boxes, %{}, fn box, positions ->
-        case Map.get(box, :_static_position_anchor) do
+        case :maps.get(:_static_position_anchor, box, nil) do
           nil ->
             positions
 
@@ -2573,19 +3311,74 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     containing_block = Map.put(containing_block, :static_positions, static_positions)
 
+    anchors =
+      if Enum.any?(positioned_children, &is_map_key(&1.style, :_anchor_source_order)),
+        do: NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.collect(normal_boxes)
+
     positioned_children
     |> Enum.with_index()
-    |> Enum.reduce_while({:ok, []}, fn {child, index}, {:ok, entries} ->
-      case positioned_child_box(child, containing_block, index) do
-        {:ok, entry} -> {:cont, {:ok, entries ++ [entry]}}
-        {:error, reason} -> {:halt, {:error, reason}}
+    |> Enum.reduce_while({:ok, [], anchors}, fn {child, index}, {:ok, entries, anchors} ->
+      result =
+        if is_map_key(child.style, :_anchor_source_order) do
+          NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.place(
+            child,
+            containing_block,
+            anchors,
+            &positioned_child_box(&1, &2, index)
+          )
+        else
+          positioned_child_box(child, containing_block, index)
+        end
+
+      case result do
+        {:ok, entry} ->
+          anchors =
+            case child.style do
+              %{anchor_name: [_ | _]} ->
+                {registered, scopes} = anchors
+
+                {new, new_scopes} =
+                  NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.collect(entry.boxes)
+
+                {new ++ registered, new_scopes ++ scopes}
+
+              _ ->
+                anchors
+            end
+
+          {:cont, {:ok, [entry | entries], anchors}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
       end
     end)
+    |> case do
+      {:ok, entries, _anchors} -> {:ok, Enum.reverse(entries)}
+      error -> error
+    end
   end
 
   defp positioned_child_box(%{type: :element, style: style} = child, containing_block, index) do
+    style =
+      case NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve_edges(
+             style,
+             containing_block.width
+           ) do
+        {:ok, style} -> style
+        error -> throw({:render_resource_limit, error})
+      end
+
+    child =
+      collapse_child_margins(
+        %{child | style: style},
+        nil,
+        if(deferred_box_edges?(child), do: containing_block.width)
+      )
+
+    style = child.style
+
     {child, style} =
-      case Map.get(style, :_math_box) do
+      case :maps.get(:_math_box, style, nil) do
         nil ->
           {child, style}
 
@@ -2606,23 +3399,67 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     style =
-      case Map.get(style, :display) do
+      case :maps.get(:display, style, nil) do
         display when display in [:inline, :inline_block] -> Map.put(style, :display, :block)
         :inline_flex -> Map.put(style, :display, :flex)
         :inline_grid -> Map.put(style, :display, :grid)
+        :inline_table -> Map.put(style, :display, :table)
         _ -> style
       end
 
-    case Map.get(style, :display) in [:block, :image, :flex, :grid] do
+    case :maps.get(:display, style, nil) in [:block, :image, :flex, :grid, :table, :list_item] do
       true ->
         offsets = Map.get(style, :offsets, edges(:auto))
 
         style = resolve_fit_content_style(%{child | style: style}, containing_block.width).style
 
         style =
+          if NativeElixirPdfUtilities.Validators.CssMotionValidator.active?(style),
+            do:
+              style
+              |> Map.put(
+                :_offset_reference,
+                Map.get(containing_block, :offset_reference, containing_block)
+              )
+              |> Map.put(:_offset_reference_pending, true),
+            else: style
+
+        style =
           style
           |> Map.put(:_containing_height, containing_block.height)
+          |> Map.put(:_containing_direction, :maps.get(:direction, containing_block, :ltr))
+          |> Map.put(
+            :_containing_writing_mode,
+            :maps.get(:writing_mode, containing_block, :horizontal_tb)
+          )
           |> stretch_positioned_style(offsets, containing_block)
+
+        style =
+          if :maps.get(:width, style, nil) in [nil, :auto] and
+               :maps.get(:display, style, nil) != :image and
+               not Map.has_key?(style, :embedded_document) do
+            left = resolved_offset(offsets.left, containing_block.width) || 0.0
+            right = resolved_offset(offsets.right, containing_block.width) || 0.0
+
+            available =
+              max(
+                containing_block.width - left - right - horizontal_margin_size(style) -
+                  horizontal_box_size(style),
+                0.0
+              )
+
+            minimum = intrinsic_content_width(child.children, style, :min)
+            maximum = intrinsic_content_width(child.children, style, :max)
+            width = min(max(minimum, available), maximum)
+
+            Map.put(
+              style,
+              :width,
+              declared_size_for_border_box(style, :width, width + horizontal_box_size(style))
+            )
+          else
+            style
+          end
 
         child = Map.put(child, :style, style)
 
@@ -2639,12 +3476,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             {static_x, static_top} =
               Map.get(
                 containing_block.static_positions,
-                Map.get(child, :_static_position_anchor),
+                :maps.get(:_static_position_anchor, child, nil),
                 {containing_block.x, containing_block.top}
               )
 
+            {static_x, static_top} =
+              if is_map_key(containing_block, :anchor_alignment) do
+                NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.align(
+                  containing_block,
+                  style,
+                  border_width,
+                  border_height,
+                  margin
+                )
+              else
+                {static_x, static_top}
+              end
+
+            axes = NativeElixirPdfUtilities.Validators.CssLogicalValidator.axes(containing_block)
+
+            horizontal_start =
+              if axes.inline_size == :width, do: axes.inline_start, else: axes.block_start
+
+            vertical_start =
+              if axes.inline_size == :height, do: axes.inline_start, else: axes.block_start
+
             target_x =
               cond do
+                is_number(right) and is_number(left) and
+                  horizontal_start == :right and
+                    NativeElixirPdfUtilities.Validators.CssSizingValidator.margin_flags(
+                      style,
+                      :width
+                    ) == {false, false} ->
+                  containing_block.x + containing_block.width - right - margin.right -
+                    border_width
+
                 is_number(left) ->
                   containing_block.x + left + margin.left
 
@@ -2658,6 +3525,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
             target_top =
               cond do
+                is_number(top) and is_number(bottom) and vertical_start == :bottom and
+                    NativeElixirPdfUtilities.Validators.CssSizingValidator.margin_flags(
+                      style,
+                      :height
+                    ) == {false, false} ->
+                  containing_block.top - containing_block.height + bottom + margin.bottom +
+                    border_height
+
                 is_number(top) ->
                   containing_block.top - top - margin.top
 
@@ -2673,7 +3548,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               if is_number(left) and is_number(right),
                 do:
                   NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
-                    style,
+                    Map.put(
+                      style,
+                      :direction,
+                      if(horizontal_start == :right, do: :rtl, else: :ltr)
+                    ),
                     :width,
                     containing_block.width - left - right - border_width - margin.left -
                       margin.right,
@@ -2694,16 +3573,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 else: 0.0
 
             existing_margin_offset =
-              case Map.get(style, :margin_inline_auto) do
-                %{left: true, right: true} ->
-                  max(containing_block.width - border_width - margin.left - margin.right, 0.0) / 2
-
-                %{left: true, right: false} ->
-                  max(containing_block.width - border_width - margin.left - margin.right, 0.0)
-
-                _ ->
-                  0.0
-              end
+              NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
+                style,
+                :width,
+                containing_block.width - border_width - margin.left - margin.right,
+                :flow
+              )
 
             delta_x = target_x + auto_margin_offset - margin.left - existing_margin_offset
             delta_y = target_top - block_margin_offset - -margin.top
@@ -2713,16 +3588,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               |> shift_layout_boxes(delta_x, delta_y)
               |> Enum.map(&Map.put(&1, :out_of_flow, true))
 
-            z_index = Map.get(style, :z_index, :auto)
+            z_index = :maps.get(:z_index, style, :auto)
 
             {:ok,
              %{
                z_index: z_index,
                index: index,
                boxes: boxes,
+               bounds: %{
+                 x: target_x + auto_margin_offset - margin.left,
+                 top: target_top - block_margin_offset + margin.top,
+                 width: border_width + margin.left + margin.right,
+                 height: border_height + margin.top + margin.bottom
+               },
                dialog_anchor:
-                 if(Map.get(style, :_dialog, false), do: Map.get(child, :_static_position_anchor)),
-               position: Map.get(style, :position, :static)
+                 if(:maps.get(:_dialog, style, false),
+                   do: :maps.get(:_static_position_anchor, child, nil)
+                 ),
+               position: :maps.get(:position, style, :static)
              }}
 
           {:error, reason} ->
@@ -2735,13 +3618,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp stretch_positioned_style(style, offsets, containing_block) do
-    if Map.get(style, :display) == :image or Map.has_key?(style, :embedded_document) do
+    if :maps.get(:display, style, nil) == :image or Map.has_key?(style, :embedded_document) do
       style
     else
       style =
-        case {Map.get(style, :width), resolved_offset(offsets.left, containing_block.width),
+        case {:maps.get(:width, style, nil),
+              resolved_offset(offsets.left, containing_block.width),
               resolved_offset(offsets.right, containing_block.width)} do
-          {nil, left, right} when is_number(left) and is_number(right) ->
+          {auto, left, right}
+          when auto in [nil, :auto] and is_number(left) and is_number(right) ->
             target =
               max(
                 containing_block.width - left - right -
@@ -2755,9 +3640,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             style
         end
 
-      case {Map.get(style, :height), resolved_offset(offsets.top, containing_block.height),
+      case {:maps.get(:height, style, nil), resolved_offset(offsets.top, containing_block.height),
             resolved_offset(offsets.bottom, containing_block.height)} do
-        {nil, top, bottom} when is_number(top) and is_number(bottom) ->
+        {auto, top, bottom} when auto in [nil, :auto] and is_number(top) and is_number(bottom) ->
           target =
             max(
               containing_block.height - top - bottom - vertical_margin_size(style),
@@ -2773,7 +3658,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp declared_size_for_border_box(style, property, size) do
-    case {Map.get(style, :box_sizing, :content_box), property} do
+    case {:maps.get(:box_sizing, style, :content_box), property} do
       {:border_box, _property} -> size
       {_box_sizing, :width} -> max(size - horizontal_box_size(style), 0.0)
       {_box_sizing, :height} -> max(size - vertical_box_size(style), 0.0)
@@ -2781,16 +3666,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp relatively_shifted_boxes(boxes, style, _x, _y, available_width, _next_y) do
-    case Map.get(style, :position, :static) do
+    case :maps.get(:position, style, :static) do
       :relative ->
-        offsets = Map.get(style, :offsets, edges(:auto))
-        containing_height = Map.get(style, :_containing_height)
-        left = resolved_offset(offsets.left, available_width)
-        right = resolved_offset(offsets.right, available_width)
-        top = resolved_offset(offsets.top, containing_height)
-        bottom = resolved_offset(offsets.bottom, containing_height)
-        delta_x = if(is_number(left), do: left, else: if(is_number(right), do: -right, else: 0.0))
-        delta_y = if(is_number(top), do: -top, else: if(is_number(bottom), do: bottom, else: 0.0))
+        {delta_x, delta_y} =
+          relative_translation(style, available_width, :maps.get(:_containing_height, style, nil))
 
         shifted =
           boxes
@@ -2799,10 +3678,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         # This private marker records flow geometry before the table's own
         # relative paint movement. Ancestor translations still move it normally.
-        case Map.get(style, :_measure_table_reference) do
+        case :maps.get(:_measure_table_reference, style, nil) do
           reference when is_reference(reference) ->
             Enum.zip_with(boxes, shifted, fn source, moved ->
-              if Map.get(source, :table_measurement) == reference, do: source, else: moved
+              if :maps.get(:table_measurement, source, nil) == reference, do: source, else: moved
             end)
 
           _ ->
@@ -2919,8 +3798,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # content width, while the authored outer box keeps the same dimensions.
   defp layout_popover_contents(children, style, x, top, width, metadata, previous \\ nil) do
     scrolling? =
-      Map.get(style, :_popover, false) and Map.get(style, :overflow) == :auto and
-        Map.get(style, :form_kind) not in [:text, :textarea, :select, :listbox]
+      :maps.get(:_popover, style, false) and :maps.get(:overflow, style, nil) == :auto and
+        :maps.get(:form_kind, style, nil) not in [:text, :textarea, :select, :listbox]
 
     available_width =
       if previous != nil and previous.vertical,
@@ -2938,7 +3817,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           resolved_content_size(
             style,
             :height,
-            Map.get(style, :_containing_height),
+            :maps.get(:_containing_height, style, nil),
             preferred_height
           )
 
@@ -2968,7 +3847,144 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp prepare_regions(tree) do
+    NativeElixirPdfUtilities.HtmlToPdf.RegionLayout.prepare(tree, fn nodes, style, width ->
+      {nodes, positioned} = collect_positioned_children(nodes)
+
+      if positioned == [] do
+        metadata = %{flow_id: {:region, make_ref()}, orphans: 2, widows: 2}
+
+        style =
+          style
+          |> Map.drop([:flow_from, :height, :region_fragment, :box_sizing])
+          |> Map.put(:_flow_root, true)
+
+        layout_block_content(nodes, style, 0.0, 0.0, width, metadata)
+      else
+        Diagnostics.error(:layout, :not_implemented, "named flows require in-flow content",
+          module: __MODULE__,
+          source: "flow-into"
+        )
+      end
+    end)
+  end
+
   defp layout_block_content(children, style, x, y, width, metadata) do
+    case style do
+      %{_region_paint: paint} ->
+        NativeElixirPdfUtilities.HtmlToPdf.RegionLayout.place(paint, x, y)
+
+      %{line_grid: :create} ->
+        NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.with_grid(style, y, fn ->
+          flow_block_content(children, style, x, y, width, metadata)
+        end)
+
+      _ ->
+        flow_block_content(children, style, x, y, width, metadata)
+    end
+  end
+
+  defp flow_block_content(children, style, x, y, width, metadata) do
+    if NativeElixirPdfUtilities.Validators.CssDisplayValidator.independent?(style) do
+      FloatLayout.with_context(fn ->
+        layout_owned_block_content(children, style, x, y, width, metadata)
+      end)
+    else
+      layout_owned_block_content(children, style, x, y, width, metadata)
+    end
+  end
+
+  defp layout_owned_block_content(children, style, x, y, width, metadata) do
+    result =
+      LineClamp.layout(
+        style,
+        fn ->
+          layout_scoped_block_content(children, style, x, y, width, metadata)
+        end,
+        discard_region(style, y)
+      )
+
+    case result do
+      {:ok, boxes, height} -> {:ok, boxes, FloatLayout.content_height(style, y, height)}
+      error -> error
+    end
+  end
+
+  defp discard_region(style, top) do
+    if :maps.get(:continue, style, nil) == :discard do
+      basis = :maps.get(:_containing_height, style, nil)
+      height = resolved_content_size(style, :height, basis, nil)
+
+      height =
+        if height == nil do
+          maximum = resolved_constraint_size(style, :max_height, basis)
+
+          if is_number(maximum),
+            do:
+              resolved_content_size(
+                style,
+                :height,
+                basis,
+                if(:maps.get(:box_sizing, style, nil) == :border_box,
+                  do: max(maximum - vertical_box_size(style), 0.0),
+                  else: maximum
+                )
+              )
+        else
+          height
+        end
+
+      if is_number(height), do: %{top: top, height: height}
+    end
+  end
+
+  defp layout_scoped_block_content(children, style, x, y, width, metadata) do
+    children = used_edge_children(children, style, width)
+
+    children =
+      if Enum.any?(
+           children,
+           &NativeElixirPdfUtilities.Validators.CssMotionValidator.active?(&1.style)
+         ) do
+        reference = %{
+          x: x,
+          top: y,
+          width: width,
+          height:
+            resolved_content_size(
+              style,
+              :height,
+              Map.get(style, :_containing_height),
+              Map.get(style, :_containing_height, 0.0)
+            ) || 0.0
+        }
+
+        border = Map.get(style, :border_widths, edges(0.0))
+        padding = Map.get(style, :padding, edges(0.0))
+
+        reference =
+          %{
+            reference
+            | x: reference.x - border.left - padding.left,
+              top: reference.top + border.top + padding.top,
+              width: reference.width + border.left + border.right + padding.left + padding.right,
+              height: reference.height + border.top + border.bottom + padding.top + padding.bottom
+          }
+          |> Map.put(
+            :offset_box_style,
+            Map.take(style, [:border_widths, :padding, :margin, :border_radius])
+          )
+          |> Map.put(:offset_position_box, :content_box)
+
+        Enum.map(children, fn child ->
+          if NativeElixirPdfUtilities.Validators.CssMotionValidator.active?(child.style),
+            do: %{child | style: Map.put(child.style, :_offset_reference, reference)},
+            else: child
+        end)
+      else
+        children
+      end
+
     key = {__MODULE__, :svg_containing_height}
     previous = Process.get(key)
     height = resolved_content_size(style, :height, previous, nil)
@@ -2976,7 +3992,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     try do
       resolved =
-        if Map.get(style, :_math_flow_requires_inline_size, false),
+        if :maps.get(:_math_flow_requires_inline_size, style, false),
           do: MathLayout.resolve_block_flow(children, width),
           else: {:ok, children}
 
@@ -2990,16 +4006,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   # Block, inline and flex hosts place the same validated child viewport in the
   # allocated content box; the child's clip and resource/link scope stay local.
-  defp layout_embedded_document(surface, x, top, width, height, metadata) do
+  defp layout_embedded_document(surface, x, top, width, height, metadata, style) do
     with {:ok, group} <- EmbeddedViewport.layout(surface, width, height) do
       group =
         group
-        |> Map.put(:viewport_paint_role, Map.get(group, :role))
+        |> Map.put(:viewport_paint_role, :maps.get(:role, group, nil))
         |> Map.put(:role, :embedded_viewport_host)
         |> Map.put(:x, x)
         |> Map.put(:y, top - height)
         |> Map.put(:transform, {1, 0, 0, 1, x, top - height})
         |> Map.merge(metadata)
+        |> NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(style)
 
       {:ok, [group], height}
     end
@@ -3010,7 +4027,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       Map.put(
         style,
         :_inline_available_height,
-        resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+        definite_content_height(style, width, :maps.get(:_containing_height, style, nil))
       )
 
     cond do
@@ -3024,13 +4041,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           resolved_content_size(
             style,
             :height,
-            Map.get(style, :_containing_height),
+            :maps.get(:_containing_height, style, nil),
             elem(EmbeddedViewportValidator.intrinsic_size(), 1)
           )
 
-        layout_embedded_document(surface, x, y, width, height, metadata)
+        layout_embedded_document(surface, x, y, width, height, metadata, style)
 
-      Map.get(style, :_fieldset, false) ->
+      NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.enabled?(style) ->
+        NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.layout(
+          children,
+          style,
+          x,
+          y,
+          width,
+          fn children, style, x, y, width ->
+            FloatLayout.with_context(fn ->
+              if is_map_key(style, :line_grid) or is_map_key(style, :line_snap) do
+                NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.reset_origin(fn ->
+                  do_layout_block_content(children, style, x, y, width, metadata)
+                end)
+              else
+                do_layout_block_content(children, style, x, y, width, metadata)
+              end
+            end)
+          end,
+          &column_rule_boxes/4
+        )
+
+      :maps.get(:_fieldset, style, false) ->
         padding = Map.get(style, :padding, edges(0.0))
         border = Map.get(style, :border_widths, edges(0.0))
         used_style = style |> Map.put(:margin, edges(0.0)) |> Map.delete(:margin_inline_auto)
@@ -3045,7 +4083,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           {:ok, boxes, y + border.top + padding.top - next_y - vertical_box_size(style)}
         end
 
-      Map.get(style, :_fieldset_content_display) in [:flex, :grid] ->
+      :maps.get(:_fieldset_content_display, style, nil) in [:flex, :grid] ->
         display = style._fieldset_content_display
 
         inner_style =
@@ -3073,73 +4111,231 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             {:ok, boxes, content_height}
 
           {:error, _reason} ->
-            with {:ok, boxes, next_y} <- layout_block_flow(children, style, x, y, width) do
-              {:ok, boxes, y - next_y}
+            {normal, floats} = FloatLayout.extract_inline(children)
+
+            case if(floats != [], do: inline_runs(normal, style), else: :block_flow) do
+              {:ok, runs} ->
+                layout_inline_floats(floats, runs, style, x, y, width, metadata)
+
+              _ ->
+                with {:ok, boxes, next_y} <- layout_block_flow(children, style, x, y, width) do
+                  {:ok, boxes, y - next_y}
+                end
             end
         end
     end
   end
 
+  # A source float can begin on the current inline line. Its insertion prefix
+  # uses the same fitter and metrics as the final paragraph, including exclusions
+  # from earlier floats. Native source runs remain in their original order.
+  defp layout_inline_floats(floats, runs, style, x, y, width, metadata) do
+    float_boxes =
+      Enum.flat_map(floats, fn entry ->
+        prefix = inline_runs(entry.prefix, style) |> layout_value()
+
+        prefix =
+          FloatLayout.inherit_exclusions(prefix, style, x, y, width, fn line ->
+            inline_line_height(line, style, width)
+          end)
+
+        lines = if prefix == [], do: [], else: inline_lines(prefix, width)
+        last = List.last(lines) || []
+        height = if lines == [], do: 0.0, else: inline_content_height(prefix, lines, style, width)
+        line_height = if lines == [], do: 0.0, else: inline_line_height(last, style, width)
+
+        clearances =
+          Enum.reduce(lines, 0.0, fn line, total ->
+            total +
+              Enum.find_value(line, 0.0, fn run ->
+                case Map.get(run, :_float_line) do
+                  %{clearance: clearance} -> clearance
+                  nil -> nil
+                end
+              end)
+          end)
+
+        top = y - height + line_height - clearances
+        preceding = if last == [], do: 0.0, else: inline_line_width(last, width)
+
+        float_style =
+          entry.node.style
+          |> Map.put(:_float_preceding_width, preceding)
+          |> Map.put(:_float_line_height, max(line_height, style.line_height))
+
+        {:ok, paint, _} =
+          layout_block(%{entry.node | style: float_style}, x, top, width) |> layout_value()
+
+        paint
+      end)
+
+    {text_boxes, height} = inline_text_boxes(runs, style, x, y, width, metadata)
+    {:ok, float_boxes ++ text_boxes, height}
+  end
+
   defp layout_block_flow(children, style, x, y, width) do
     result =
       children
-      |> group_inline_flow_children(Map.get(style, :_inline_available_height))
-      |> Enum.reduce_while({:ok, [], y, nil, 0.0}, fn child,
-                                                      {:ok, boxes, current_y,
-                                                       previous_margin_bottom,
-                                                       previous_line_clearance} ->
-        {margin_top, margin_bottom} = flow_child_vertical_margins(child, style)
-
-        collapsed_margin =
-          if not is_nil(get_in(child, [:style, :_static_position_anchor])),
-            do: 0.0,
-            else: collapsed_sibling_margin(previous_margin_bottom, margin_top)
-
-        clearance =
-          max(
-            (previous_margin_bottom || Map.get(style, :_ruby_clearance, 0.0)) + margin_top -
-              collapsed_margin + previous_line_clearance,
-            0.0
-          )
-
-        child =
-          case child do
-            %{style: child_style} ->
-              %{child | style: Map.put(child_style, :_ruby_clearance, clearance)}
-
-            child ->
-              child
-          end
-
-        flow_style = Map.put(style, :_ruby_clearance, clearance)
-
-        case layout_flow_child(child, flow_style, x, current_y + collapsed_margin, width) do
-          {:ok, child_boxes, next_y} ->
-            next_margin_bottom =
-              if child_boxes != [] and
-                   Enum.all?(child_boxes, &Map.has_key?(&1, :_static_position_anchor)),
-                 do: previous_margin_bottom,
-                 else:
-                   following_sibling_margin(
-                     child_boxes,
-                     previous_margin_bottom,
-                     margin_top,
-                     margin_bottom
-                   )
-
-            boxes = keep_interrupted_inline_start(boxes, child_boxes, next_y)
-            line_clearance = following_ruby_clearance(child_boxes, next_y + margin_bottom)
-
-            {:cont,
-             {:ok, Enum.reverse(child_boxes, boxes), next_y, next_margin_bottom, line_clearance}}
-
-          {:error, reason} ->
-            {:halt, {:error, reason}}
+      |> group_inline_flow_children(:maps.get(:_inline_available_height, style, nil))
+      |> NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.forward_pseudo(style)
+      |> then(fn children ->
+        if is_map_key(style, :_reading_scope) do
+          Enum.with_index(children, fn child, index -> Map.put(child, :_reading_index, index) end)
+        else
+          children
         end
       end)
+      |> Enum.reduce_while(
+        {:ok, [], y, nil, 0.0, :maps.get(:_initial_exclusion_region, style, nil)},
+        fn child,
+           {:ok, boxes, current_y, previous_margin_bottom, previous_line_clearance, exclusion} ->
+          if LineClamp.exhausted?() do
+            LineClamp.discard(child)
+
+            {:cont,
+             {:ok, boxes, current_y, previous_margin_bottom, previous_line_clearance, exclusion}}
+          else
+            {margin_top, margin_bottom} = flow_child_vertical_margins(child, style)
+
+            collapsed_margin =
+              if not is_nil(get_in(child, [:style, :_static_position_anchor])) or
+                   FloatLayout.floating?(Map.get(child, :style, %{})),
+                 do: 0.0,
+                 else:
+                   collapsed_sibling_margin(
+                     previous_margin_bottom,
+                     MarginGeometry.edge(:maps.get(:style, child, %{}), :top)
+                   )
+
+            clearance =
+              max(
+                MarginGeometry.distance(
+                  previous_margin_bottom || :maps.get(:_ruby_clearance, style, 0.0)
+                ) + margin_top -
+                  collapsed_margin + previous_line_clearance,
+                0.0
+              )
+
+            child =
+              case child do
+                %{style: child_style} ->
+                  %{child | style: Map.put(child_style, :_ruby_clearance, clearance)}
+
+                child ->
+                  child
+              end
+
+            flow_style = Map.put(style, :_ruby_clearance, clearance)
+            child_style = Map.get(child, :style, flow_style)
+
+            {child_style, flow_y} =
+              NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.flow_context(
+                child_style,
+                exclusion,
+                current_y + collapsed_margin
+              )
+
+            child = if Map.has_key?(child, :style), do: %{child | style: child_style}, else: child
+
+            flow_style =
+              if Map.has_key?(child_style, :_initial_exclusion_region),
+                do:
+                  Map.put(
+                    flow_style,
+                    :_initial_exclusion_region,
+                    child_style._initial_exclusion_region
+                  ),
+                else: Map.delete(flow_style, :_initial_exclusion_region)
+
+            result =
+              NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.with_prefix(
+                boxes,
+                fn ->
+                  layout_flow_child(child, flow_style, x, flow_y, width)
+                end,
+                true
+              )
+
+            case result do
+              {:ok, child_boxes, next_y} ->
+                child_boxes =
+                  case child do
+                    %{_reading_index: index} ->
+                      NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.attach(
+                        child_boxes,
+                        style,
+                        %{style: child_style, index: index},
+                        :block
+                      )
+
+                    _ ->
+                      child_boxes
+                  end
+
+                {next_y, next_margin_bottom} =
+                  cond do
+                    child_boxes != [] and
+                        Enum.all?(child_boxes, &Map.has_key?(&1, :_static_position_anchor)) ->
+                      {next_y, previous_margin_bottom}
+
+                    FloatLayout.floating?(child_style) ->
+                      {current_y, previous_margin_bottom}
+
+                    get_in(child, [:style, :_collapses_through]) == true ->
+                      child_style = child.style
+
+                      strut =
+                        MarginGeometry.join(
+                          previous_margin_bottom || 0.0,
+                          MarginGeometry.join(
+                            MarginGeometry.edge(child_style, :top),
+                            MarginGeometry.edge(child_style, :bottom)
+                          )
+                        )
+
+                      {current_y + MarginGeometry.distance(previous_margin_bottom || 0.0) -
+                         MarginGeometry.distance(strut), strut}
+
+                    true ->
+                      {next_y,
+                       following_sibling_margin(
+                         child_boxes,
+                         previous_margin_bottom,
+                         MarginGeometry.edge(:maps.get(:style, child, %{}), :top),
+                         MarginGeometry.edge(:maps.get(:style, child, %{}), :bottom)
+                       )}
+                  end
+
+                boxes = keep_interrupted_inline_start(boxes, child_boxes, next_y)
+                line_clearance = following_ruby_clearance(child_boxes, next_y + margin_bottom)
+
+                exclusion =
+                  NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.following_exclusion(
+                    child_boxes,
+                    next_y,
+                    exclusion
+                  )
+
+                {:cont,
+                 {:ok, Enum.reverse(child_boxes, boxes), next_y, next_margin_bottom,
+                  line_clearance, exclusion}}
+
+              {:error, reason} ->
+                {:halt, {:error, reason}}
+            end
+          end
+        end
+      )
 
     case result do
-      {:ok, boxes, next_y, _margin_bottom, _line_clearance} ->
+      {:ok, boxes, next_y, _margin_bottom, _line_clearance, exclusion} ->
+        next_y =
+          if exclusion != nil and
+               (:maps.get(:_root_element, style, false) or
+                  NativeElixirPdfUtilities.Validators.CssDisplayValidator.independent?(style)),
+             do: min(next_y, exclusion.bottom),
+             else: next_y
+
         {:ok, position_split_inline_contexts(Enum.reverse(boxes), width), next_y}
 
       {:error, reason} ->
@@ -3156,7 +4352,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp following_ruby_clearance(boxes, flow_bottom) do
     bottom =
       Enum.reduce(boxes, nil, fn box, lowest ->
-        if Map.get(box, :out_of_flow, false) or box.type == :flow_marker do
+        if :maps.get(:out_of_flow, box, false) or box.type == :flow_marker do
           lowest
         else
           bottom =
@@ -3209,7 +4405,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flow_child_vertical_margins(child, parent_style) do
-    case {Map.get(parent_style, :display), child} do
+    case {:maps.get(:display, parent_style, nil), child} do
       {parent_display, %{type: :element, style: %{display: display} = style}}
       when parent_display in [:block, :table_cell] and
              display not in [:none, :inline, :line_break, :soft_break] ->
@@ -3222,24 +4418,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp collapsed_sibling_margin(previous_margin_bottom, margin_top) do
-    case previous_margin_bottom do
-      previous when is_number(previous) ->
-        collapsed = max(max(previous, margin_top), 0.0) + min(min(previous, margin_top), 0.0)
-        previous + margin_top - collapsed
-
-      _ ->
-        0.0
+    if previous_margin_bottom == nil do
+      0.0
+    else
+      MarginGeometry.distance(previous_margin_bottom) + MarginGeometry.distance(margin_top) -
+        MarginGeometry.distance(MarginGeometry.join(previous_margin_bottom, margin_top))
     end
   end
 
   defp following_sibling_margin(child_boxes, previous_margin_bottom, margin_top, margin_bottom) do
     case child_boxes do
       [] ->
-        margins =
-          [previous_margin_bottom, margin_top, margin_bottom]
-          |> Enum.reject(&is_nil/1)
-
-        max(Enum.max(margins), 0.0) + min(Enum.min(margins), 0.0)
+        MarginGeometry.join(
+          previous_margin_bottom || 0.0,
+          MarginGeometry.join(margin_top, margin_bottom)
+        )
 
       _ ->
         margin_bottom
@@ -3253,7 +4446,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           layout_inline_flow(children, style, x, y, width)
 
         %{style: child_style} ->
-          case Map.get(style, :_inline_available_height) do
+          child = %{child | style: with_containing_axes(child_style, style)}
+
+          child_style = child.style
+
+          case :maps.get(:_inline_available_height, style, nil) do
             height when is_number(height) ->
               layout_block(
                 %{child | style: Map.put(child_style, :_containing_height, height)},
@@ -3269,9 +4466,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     case result do
       {:ok, boxes, next_y} ->
-        boxes = inherit_split_inline_contexts(boxes, Map.get(child, :split_inline_contexts, []))
+        atomic? =
+          case child do
+            %{style: %{display: :image}} ->
+              true
 
-        {:ok, boxes, next_y}
+            %{style: style} ->
+              Map.has_key?(style, :svg_scene) or Map.has_key?(style, :embedded_document)
+
+            _ ->
+              false
+          end
+
+        if not atomic? or LineClamp.place_atomic(y, next_y) do
+          boxes =
+            inherit_split_inline_contexts(boxes, :maps.get(:split_inline_contexts, child, []))
+
+          {:ok, boxes, next_y}
+        else
+          {:ok, [], y}
+        end
 
       error ->
         error
@@ -3300,7 +4514,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end)
       |> position_inline_contexts(width)
       |> Enum.map(fn box ->
-        if Map.get(box, :role) == :inline_context_fragment,
+        if :maps.get(:role, box, nil) == :inline_context_fragment,
           do: box |> Map.put(:width, 0.0) |> Map.drop([:link_url, :link_destination]),
           else: box
       end)
@@ -3341,7 +4555,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     id: make_ref(),
                     split_inline: true,
                     style: Map.put(inline_style, :_containing_height, containing_height),
-                    positioned_children: Map.get(child, :positioned_children, [])
+                    positioned_children: :maps.get(:positioned_children, child, [])
                   }
 
                   nested_groups =
@@ -3379,15 +4593,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                               |> Map.delete(:positioned_children)
 
                             fragment =
-                              if Map.get(inline_style, :background_image) == nil,
-                                do: fragment,
-                                else:
-                                  fragment
-                                  |> Map.put(:split_inline_background_id, context.id)
-                                  |> Map.put(:split_inline_source_style, inline_style)
+                              if :maps.get(:background_image, inline_style, nil) == nil and
+                                   not Map.has_key?(inline_style, :background_images),
+                                 do: fragment,
+                                 else:
+                                   fragment
+                                   |> Map.put(:split_inline_background_id, context.id)
+                                   |> Map.put(:split_inline_source_style, inline_style)
 
                             fragment =
-                              if Map.get(inline_style, :position, :static) == :relative,
+                              if :maps.get(:position, inline_style, :static) == :relative,
                                 do:
                                   fragment
                                   |> Map.put(:split_inline_contexts, [context])
@@ -3402,7 +4617,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
                       group =
                         if group.type != :inline_flow and
-                             Map.get(inline_style, :position, :static) == :relative do
+                             :maps.get(:position, inline_style, :static) == :relative do
                           Map.update(group, :split_inline_contexts, [context], &[context | &1])
                         else
                           group
@@ -3434,10 +4649,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # Neutral ancestors already pass inherited text properties to their real
   # descendants. Only an observable owner needs distinct inline box fragments.
   defp inline_fragments_need_box?(style) do
-    Map.get(style, :background_color) != nil or Map.get(style, :background_image) != nil or
-      Map.get(style, :position, :static) != :static or
-      Map.get(style, :vertical_align, :baseline) != :baseline or
-      Enum.any?([:link_url, :link_destination, :html_target], &(Map.get(style, &1) != nil)) or
+    :maps.get(:background_color, style, nil) != nil or
+      :maps.get(:background_image, style, nil) != nil or Map.has_key?(style, :background_images) or
+      :maps.get(:position, style, :static) != :static or
+      :maps.get(:vertical_align, style, :baseline) != :baseline or
+      Enum.any?(
+        [:link_url, :link_destination, :html_target, :publishing_anchor],
+        &(Map.get(style, &1) != nil)
+      ) or
       Enum.any?([:padding, :margin, :border_widths], fn key ->
         Enum.any?(Map.get(style, key, edges(0.0)), fn {_side, value} -> value != 0 end)
       end)
@@ -3479,6 +4698,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           :inline_block,
           :inline_flex,
           :inline_grid,
+          :inline_table,
           :line_break,
           :soft_break,
           :none
@@ -3486,17 +4706,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  # CSS 2.1 §8.3.1. A preserved segment break creates a line box even
+  # when there is no ink. Margin collapse and inline layout must agree.
+  defp line_forming_text?(text, style) do
+    text != "" and
+      (HtmlValidator.trim_ascii_whitespace(text) != "" or
+         case NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.collapse_mode(style) do
+           mode when mode in [:preserve, :preserve_spaces, :break_spaces] -> true
+           :preserve_breaks -> String.contains?(text, ["\r", "\n"])
+           _ -> false
+         end)
+  end
+
   defp layout_inline_flow(children, style, x, y, width, metadata \\ %{}) do
     with {:ok, runs} <- inline_runs(children, style) do
       case Enum.any?(runs, fn run ->
-             Map.get(run, :type) in [
+             :maps.get(:type, run, nil) in [
                :inline_block,
                :inline_image,
                :inline_positioning_marker,
                :soft_break
              ] or
-               Map.get(run, :hard_break, false) or
-               HtmlValidator.trim_ascii_whitespace(run.text) != ""
+               :maps.get(:hard_break, run, false) or
+               line_forming_text?(run.text, run.style)
            end) do
         true ->
           metadata = Map.merge(%{flow_id: {:inline_flow, x, y}, fragment_lines: true}, metadata)
@@ -3577,7 +4809,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 image
               )
               |> Enum.map(fn box ->
-                if Map.get(style, :link_url) != nil or Map.get(style, :link_destination) != nil do
+                if :maps.get(:link_url, style, nil) != nil or
+                     :maps.get(:link_destination, style, nil) != nil do
                   box
                   |> Map.merge(Map.take(style, [:link_url, :link_destination]))
                   |> Map.put(
@@ -3602,12 +4835,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_image(style, x, y, width) do
-    margin = Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
+    margin = Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
     padding = Map.get(style, :padding, edges(0.0))
     border_widths = Map.get(style, :border_widths, edges(0.0))
 
     {content_width, content_height} =
-      image_content_size(style, width, Map.get(style, :_containing_height))
+      image_content_size(style, width, :maps.get(:_containing_height, style, nil))
 
     box_x = x + margin.left
     box_top = y - margin.top
@@ -3621,7 +4854,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     available_box_width = width - margin.left - margin.right
 
     box_x =
-      case Map.get(style, :margin_inline_auto) do
+      case :maps.get(:margin_inline_auto, style, nil) do
         %{left: true, right: true} -> box_x + max(available_box_width - box_width, 0.0) / 2
         %{left: true, right: false} -> box_x + max(available_box_width - box_width, 0.0)
         _ -> box_x
@@ -3644,11 +4877,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         box_top - border_widths.top - padding.top - content_height,
         content_width,
         content_height,
-        Map.get(style, :image, :deferred)
+        :maps.get(:image, style, :deferred)
       )
       |> tag_boxes(flow_metadata)
       |> Enum.map(fn box ->
-        if is_binary(Map.get(style, :link_url)) do
+        if is_binary(:maps.get(:link_url, style, nil)) do
           box
           |> Map.put(:link_url, style.link_url)
           |> Map.put(:link_rect, %{
@@ -3668,7 +4901,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     boxes =
       attach_html_target(style, background_box ++ image_boxes ++ extents, box_x, box_top)
       |> then(
-        &CssTransformValidator.mark_border_box(style, &1, %{
+        &mark_box_geometry(style, &1, %{
           x: box_x,
           top: box_top,
           width: box_width,
@@ -3701,35 +4934,113 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  # A definite inline size transfers through the preferred ratio before child
+  # percentages resolve, even when the parent's authored height is automatic.
+  defp definite_content_height(style, content_width, containing_height) do
+    height = resolved_content_size(style, :height, containing_height, nil)
+
+    if height == nil and :maps.get(:aspect_ratio, style, nil) not in [nil, :auto] do
+      ratio = NativeElixirPdfUtilities.Validators.CssSizingValidator.preferred_ratio(style)
+      fallback = ratio_content_size(style, content_width, ratio, :height)
+      resolved_content_size(style, :height, containing_height, fallback)
+    else
+      height
+    end
+  end
+
+  defp ratio_content_size(style, size, ratio, target_axis) do
+    if NativeElixirPdfUtilities.Validators.CssSizingValidator.ratio_box(style) == :border_box do
+      {source_decoration, target_decoration} =
+        if target_axis == :height,
+          do: {horizontal_box_size(style), vertical_box_size(style)},
+          else: {vertical_box_size(style), horizontal_box_size(style)}
+
+      max(
+        HtmlValidator.aspect_ratio_dimension(
+          size + source_decoration,
+          ratio,
+          target_axis,
+          :layout
+        ) - target_decoration,
+        0.0
+      )
+    else
+      HtmlValidator.aspect_ratio_dimension(size, ratio, target_axis, :layout)
+    end
+  end
+
   defp image_content_size(style) do
     image_content_size(style, nil, nil)
   end
 
   defp image_content_size(style, available_width, available_height) do
     {natural_width, natural_height, natural_ratio} =
-      case Map.get(style, :image) do
+      case :maps.get(:image, style, nil) do
         nil ->
           # HTML auto-sizes applies size containment: the UA intrinsic fallback
           # is 300 by 150 CSS pixels, without an intrinsic aspect ratio.
           {225.0, 112.5, nil}
 
         image ->
+          dimensions = image_view_box(style, image)
+
+          {natural_width, natural_height} =
+            case dimensions do
+              nil -> {image.width, image.height}
+              {_left, _top, width, height} -> {width, height}
+            end
+
           ratio =
             cond do
-              Map.has_key?(image, :svg_document_image) and (image.width == 0 or image.height == 0) ->
+              Map.has_key?(image, :svg_document_image) and
+                  (natural_width == 0 or natural_height == 0) ->
                 nil
 
-              image.height == 0 ->
+              natural_height == 0 and dimensions != nil ->
+                nil
+
+              natural_height == 0 ->
                 image.width_px / image.height_px
 
               true ->
-                image.width / image.height
+                natural_width / natural_height
             end
 
-          {image.width, image.height, ratio}
+          {natural_width, natural_height, ratio}
       end
 
-    ratio = Map.get(style, :aspect_ratio, natural_ratio)
+    ratio =
+      NativeElixirPdfUtilities.Validators.CssSizingValidator.preferred_ratio(style, natural_ratio)
+
+    style =
+      if Enum.any?(
+           [:width, :height, :min_width, :max_width, :min_height, :max_height],
+           &match?({:css_intrinsic_size, _}, Map.get(style, &1))
+         ) do
+        definite_width = resolved_content_size(style, :width, available_width, nil)
+        definite_height = resolved_content_size(style, :height, available_height, nil)
+
+        intrinsic_width =
+          if is_number(definite_height) and is_number(ratio),
+            do: ratio_content_size(style, definite_height, ratio, :width),
+            else: natural_width
+
+        intrinsic_height =
+          if is_number(definite_width) and is_number(ratio),
+            do: ratio_content_size(style, definite_width, ratio, :height),
+            else: natural_height
+
+        border_box? = :maps.get(:box_sizing, style, nil) == :border_box
+        width = intrinsic_width + if(border_box?, do: horizontal_box_size(style), else: 0.0)
+        height = intrinsic_height + if(border_box?, do: vertical_box_size(style), else: 0.0)
+
+        style
+        |> Map.put(:_intrinsic_widths, %{min_content: width, max_content: width, auto: width})
+        |> Map.put(:_intrinsic_heights, %{min_content: height, max_content: height, auto: height})
+      else
+        style
+      end
+
     width = resolved_content_size(style, :width, available_width, nil)
     height = resolved_content_size(style, :height, available_height, nil)
 
@@ -3742,13 +5053,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           {width,
            if(is_nil(ratio),
              do: natural_height,
-             else: HtmlValidator.aspect_ratio_dimension(width, ratio, :height, :layout)
+             else: ratio_content_size(style, width, ratio, :height)
            )}
 
         {_width, height} when is_number(height) ->
           {if(is_nil(ratio),
              do: natural_width,
-             else: HtmlValidator.aspect_ratio_dimension(height, ratio, :width, :layout)
+             else: ratio_content_size(style, height, ratio, :width)
            ), height}
 
         _ ->
@@ -3767,7 +5078,198 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_grid(style, children, x, y, width, previous \\ nil) do
-    margin = Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
+    case style do
+      %{_grid_lanes: true} -> layout_grid_lanes(style, children, x, y, width)
+      _ -> layout_grid_tracks(style, children, x, y, width, previous)
+    end
+  end
+
+  defp layout_grid_lanes(style, children, x, top, available) do
+    margin = style.margin
+    padding = style.padding
+    border = style.border_widths
+    box_x = x + margin.left
+    box_top = top - margin.top
+    x = box_x + padding.left + border.left
+    y = box_top - padding.top - border.top
+    available = available - margin.left - margin.right
+
+    width =
+      resolved_content_size(style, :width, available, available - horizontal_box_size(style))
+
+    height = resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+    style = GridTracks.expand(style, width, height)
+
+    axis =
+      if Map.get(style, :grid_template_columns, []) == [] and
+           Map.get(style, :grid_template_rows, []) != [],
+         do: :row,
+         else: :column
+
+    with {:ok, items} <- grid_items(children) do
+      items = Enum.map(items, &GridTracks.place_lines(&1, style))
+      {items, style} = GridTracks.prepend_implicit(items, style)
+
+      {starts, ends, track_gap, stack_gap, basis, measure} =
+        case axis do
+          :column ->
+            {:column_start, :column_end, grid_column_gap(style), grid_row_gap(style), width,
+             &place_column_lane_item/8}
+
+          :row ->
+            {:row_start, :row_end, grid_row_gap(style), grid_column_gap(style), height,
+             &place_row_lane_item/8}
+        end
+
+      count =
+        length(
+          Map.get(
+            style,
+            if(axis == :column, do: :grid_template_columns, else: :grid_template_rows),
+            []
+          )
+        )
+
+      items =
+        Enum.map(items, fn item ->
+          start = Map.fetch!(item, starts)
+          finish = Map.fetch!(item, ends)
+          span = grid_axis_span(start, finish)
+          start = grid_line_start(start, finish)
+          Map.merge(item, %{lane_start: start, lane_span: span})
+        end)
+        |> Enum.sort_by(fn item -> {Map.get(item.style, :order, 0), item.index} end)
+
+      count =
+        Enum.reduce(items, max(count, 1), fn item, count ->
+          start = if is_integer(item.lane_start), do: item.lane_start, else: 1
+          max(count, start + item.lane_span - 1)
+        end)
+
+      HtmlValidator.reserve_render_resource(:max_entries, count, :layout)
+      tracks = grid_tracks(style, axis, count)
+
+      # An auto item contributes to every lane it could occupy, independently
+      # of its eventual placement. Definite placements contribute only there.
+      candidates =
+        Enum.flat_map(items, fn item ->
+          starts_at =
+            if is_integer(item.lane_start),
+              do: [item.lane_start],
+              else: 1..(count - item.lane_span + 1)
+
+          Enum.map(starts_at, fn first ->
+            Map.merge(item, %{starts => first, ends => first + item.lane_span})
+          end)
+        end)
+
+      HtmlValidator.reserve_render_resource(:max_work, length(candidates), :layout)
+      intrinsics = grid_axis_intrinsics(candidates, tracks, track_gap, axis)
+      sizes = resolve_grid_track_sizes(tracks, intrinsics, basis, track_gap, axis)
+      grid_size = grid_tracks_size(sizes, track_gap)
+      track_basis = basis || grid_size
+
+      tolerance =
+        case Map.get(style, :fit_tolerance) do
+          nil ->
+            style.font_size
+
+          :infinite ->
+            :infinite
+
+          {:percent, ratio} ->
+            ratio * track_basis
+
+          length when is_number(length) ->
+            length
+
+          length ->
+            layout_value(
+              NativeElixirPdfUtilities.Validators.CssLengthValidator.resolve(
+                length,
+                track_basis,
+                style
+              )
+            )
+        end
+
+      {items, stack_size} =
+        NativeElixirPdfUtilities.HtmlToPdf.GridLanes.place(
+          items,
+          count,
+          stack_gap,
+          tolerance,
+          fn item, line, offset ->
+            measure.(item, line, offset, sizes, track_gap, style, x, y)
+          end
+        )
+
+      content_height =
+        height || if(axis == :column, do: stack_size, else: grid_size)
+
+      box_height = content_height + vertical_box_size(style)
+      box_width = width + horizontal_box_size(style)
+
+      metadata = style |> break_metadata() |> Map.put(:flow_id, {:grid_lanes, box_x, box_top})
+
+      background =
+        tag_boxes(
+          background_box(style, box_x, box_top - box_height, box_width, box_height),
+          metadata
+        )
+
+      rtl? = :maps.get(:direction, style, :ltr) == :rtl
+
+      rules =
+        if is_map_key(style, :row_rule_style) or is_map_key(style, :column_rule_style) do
+          area = %{x: x, top: y, width: width, height: content_height, rtl?: rtl?}
+
+          NativeElixirPdfUtilities.HtmlToPdf.GridGapPaint.lanes(
+            style,
+            items,
+            area,
+            axis,
+            sizes,
+            track_gap,
+            stack_gap
+          )
+          |> tag_boxes(metadata)
+        else
+          []
+        end
+
+      items =
+        if rtl?,
+          do: Enum.map(items, &%{&1 | x: x + width - (&1.x - x) - &1.box_width}),
+          else: items
+
+      parts =
+        Enum.flat_map(items, fn item ->
+          boxes = layout_value(flex_item_boxes(item, :row))
+
+          item_metadata =
+            Map.put(metadata, :parallel_item_bounds, {item.y, item.y - item.box_height})
+
+          boxes = tag_atomic_boxes(boxes, item_metadata)
+          attach_outline_anchor(item, attach_html_target(item.style, boxes, item.x, item.y))
+        end)
+
+      boxes = background ++ rules ++ parts
+
+      boxes =
+        mark_box_geometry(style, boxes, %{
+          x: box_x,
+          top: box_top,
+          width: box_width,
+          height: box_height
+        })
+
+      {:ok, boxes, box_top - box_height - margin.bottom}
+    end
+  end
+
+  defp layout_grid_tracks(style, children, x, y, width, previous) do
+    margin = Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
     padding = Map.get(style, :padding, edges(0.0))
     border_widths = Map.get(style, :border_widths, edges(0.0))
     available_box_width = width - margin.left - margin.right
@@ -3795,16 +5297,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     content_x = box_x + border_widths.left + padding.left
     content_top = box_top - border_widths.top - padding.top
 
+    source_style = style
+
+    style =
+      GridTracks.expand(
+        style,
+        content_width,
+        resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
+      )
+
     with {:ok, items} <- grid_items(children) do
+      items = Enum.map(items, &GridTracks.place_lines(&1, style))
+      {items, style} = GridTracks.prepend_implicit(items, style)
       placed_items = place_grid_items(items, style)
+      {placed_items, style} = GridTracks.collapse_auto_fit(placed_items, style)
       column_count = grid_axis_count(placed_items, style, :column)
       row_count = grid_axis_count(placed_items, style, :row)
-      HtmlValidator.reserve_render_resource(:max_grid_tracks, column_count + row_count, :layout)
+      HtmlValidator.reserve_render_resource(:max_entries, column_count + row_count, :layout)
       column_tracks = grid_tracks(style, :column, column_count)
       row_tracks = grid_tracks(style, :row, row_count)
 
       column_intrinsics =
-        grid_axis_intrinsics(placed_items, column_tracks, grid_column_gap(style), :column)
+        grid_axis_intrinsics(
+          grid_subgrid_intrinsic_items(placed_items, style, :column),
+          column_tracks,
+          grid_column_gap(style),
+          :column
+        )
 
       column_sizes =
         resolve_grid_columns(
@@ -3812,7 +5331,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           column_intrinsics,
           content_width,
           grid_column_gap(style),
-          Map.get(style, :justify_content, :stretch)
+          :maps.get(:justify_content, style, :stretch)
         )
 
       placed_items =
@@ -3823,10 +5342,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           grid_column_gap(style)
         )
 
-      row_intrinsics = grid_axis_intrinsics(placed_items, row_tracks, grid_row_gap(style), :row)
+      placed_items =
+        grid_baseline_groups(placed_items, style, column_sizes, grid_column_gap(style))
+
+      row_intrinsics =
+        grid_axis_intrinsics(
+          grid_subgrid_intrinsic_items(placed_items, style, :row),
+          row_tracks,
+          grid_row_gap(style),
+          :row
+        )
 
       available_height =
-        resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+        resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
 
       available_height =
         if is_number(available_height),
@@ -3839,7 +5367,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           row_intrinsics,
           grid_row_gap(style),
           available_height,
-          Map.get(style, :align_content, :stretch)
+          :maps.get(:align_content, style, :stretch)
         )
 
       content_height =
@@ -3848,7 +5376,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             resolved_content_size(
               style,
               :height,
-              Map.get(style, :_containing_height),
+              :maps.get(:_containing_height, style, nil),
               grid_tracks_size(row_sizes, grid_row_gap(style)) + horizontal_gutter
             ) - horizontal_gutter,
             0.0
@@ -3862,9 +5390,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               row_tracks,
               grid_row_gap(style),
               content_height,
-              Map.get(style, :align_content, :stretch)
+              :maps.get(:align_content, style, :stretch)
             ),
           else: row_sizes
+
+      style =
+        NativeElixirPdfUtilities.Validators.CssBoxAlignmentValidator.used_gaps(
+          Map.put(style, :row_gap, Map.get(source_style, :row_gap, 0.0)),
+          content_width,
+          content_height
+        )
 
       flow_metadata =
         style
@@ -3890,7 +5425,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                content_height,
                column_sizes,
                row_sizes,
-               flow_metadata.flow_id
+               flow_metadata
              ) do
         content = %{
           x: content_x,
@@ -3905,7 +5440,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             next_y = box_top - box_height - margin.bottom
 
             boxes =
-              CssTransformValidator.mark_border_box(style, background_box ++ item_boxes, %{
+              mark_box_geometry(style, background_box ++ item_boxes, %{
                 x: box_x,
                 top: box_top,
                 width: box_width,
@@ -3921,8 +5456,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp place_column_lane_item(item, line, offset, sizes, gap, style, x, y) do
+    item = %{
+      item
+      | column_start: line,
+        column_end: line + item.lane_span,
+        row_start: 1,
+        row_end: 2
+    }
+
+    item = grid_item_with_resolved_height(item, style, sizes, gap)
+    height = item.intrinsic_height + item.margin.top + item.margin.bottom
+    item = position_grid_item(item, style, x, y - offset, sizes, [height], gap, 0.0)
+    {item, height}
+  end
+
+  defp place_row_lane_item(item, line, offset, sizes, gap, style, x, y) do
+    item = %{
+      item
+      | row_start: line,
+        row_end: line + item.lane_span,
+        column_start: 1,
+        column_end: 2
+    }
+
+    width = item.intrinsic_width + item.margin.left + item.margin.right
+    item = position_grid_item(item, style, x + offset, y, [width], sizes, 0.0, gap)
+    {item, width}
+  end
+
   defp settle_popover_items(style, boxes, content, previous) do
-    if Map.get(style, :_popover, false) and Map.get(style, :overflow) == :auto do
+    if :maps.get(:_popover, style, false) and :maps.get(:overflow, style, nil) == :auto do
       case NativeElixirPdfUtilities.Validators.ScrollbarValidator.popover_geometry(
              boxes,
              content,
@@ -3945,17 +5509,32 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           {:relayout, geometry}
       end
     else
-      {:paint, boxes}
+      if (is_map_key(style, :contain) or is_map_key(style, :content_visibility)) and
+           :paint in NativeElixirPdfUtilities.Validators.CssContainmentValidator.effects(style) do
+        padding = style.padding
+
+        clip = %{
+          x: content.x - padding.left,
+          y: content.top - content.height - padding.bottom,
+          width: content.width + padding.left + padding.right,
+          height: content.height + padding.top + padding.bottom
+        }
+
+        {:paint, clip_overflow_contents(boxes, style, clip)}
+      else
+        {:paint, boxes}
+      end
     end
   end
 
   defp grid_items(children) do
     children
+    |> anonymous_layout_children()
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, []}, fn {child, index}, {:ok, acc} ->
       case grid_item(child, index) do
         {:ok, nil} -> {:cont, {:ok, acc}}
-        {:ok, item} -> {:cont, {:ok, [preserve_item_outline(item, child) | acc]}}
+        {:ok, item} -> {:cont, {:ok, [prepare_layout_item(item, child) | acc]}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
@@ -3966,6 +5545,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp grid_item(child, index) do
+    child = %{
+      child
+      | style: NativeElixirPdfUtilities.Validators.CssFloatValidator.prepare_item(child.style)
+    }
+
     case child do
       %{type: :text, text: text} when is_binary(text) ->
         text = normalize_inline_whitespace(text, child.style)
@@ -4011,6 +5595,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp build_grid_item(style, runs, index) do
     margin = Map.get(style, :margin, edges(0.0))
     text_width = intrinsic_inline_line_width(runs, nil)
+    minimum_width = inline_minimum_content_width(runs)
+    style = layout_intrinsic_style(style, minimum_width, text_width)
     content_width = resolved_content_size(style, :width, nil, text_width)
 
     content_height =
@@ -4020,7 +5606,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         nil,
         if(Enum.any?(runs, &(Map.get(&1, :type) == :inline_image)),
           do: inline_content_height(runs, content_width, style),
-          else: Map.get(style, :line_height, 14.4)
+          else: :maps.get(:line_height, style, 14.4)
         )
       )
 
@@ -4028,19 +5614,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       index: index,
       style: style,
       runs: runs,
+      min_content_width:
+        resolved_content_size(style, :width, nil, minimum_width) + horizontal_box_size(style),
       intrinsic_width: content_width + horizontal_box_size(style),
       intrinsic_height: content_height + vertical_box_size(style),
       margin: margin,
-      row_start: Map.get(style, :grid_row_start, :auto),
-      row_end: Map.get(style, :grid_row_end, :auto),
-      column_start: Map.get(style, :grid_column_start, :auto),
-      column_end: Map.get(style, :grid_column_end, :auto)
+      row_start: :maps.get(:grid_row_start, style, :auto),
+      row_end: :maps.get(:grid_row_end, style, :auto),
+      column_start: :maps.get(:grid_column_start, style, :auto),
+      column_end: :maps.get(:grid_column_end, style, :auto)
     }
   end
 
   defp build_grid_block_item(style, children, index) do
     margin = Map.get(style, :margin, edges(0.0))
     intrinsic_width = flex_block_intrinsic_width(children)
+    minimum_width = intrinsic_content_width(children, style, :min)
+    style = layout_intrinsic_style(style, minimum_width, intrinsic_width)
     content_width = resolved_content_size(style, :width, nil, intrinsic_width)
 
     case layout_container_content_height(style, children, max(content_width, 0.0)) do
@@ -4052,13 +5642,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
            index: index,
            style: style,
            children: children,
+           min_content_width:
+             resolved_content_size(style, :width, nil, minimum_width) + horizontal_box_size(style),
            intrinsic_width: content_width + horizontal_box_size(style),
            intrinsic_height: content_height + vertical_box_size(style),
            margin: margin,
-           row_start: Map.get(style, :grid_row_start, :auto),
-           row_end: Map.get(style, :grid_row_end, :auto),
-           column_start: Map.get(style, :grid_column_start, :auto),
-           column_end: Map.get(style, :grid_column_end, :auto)
+           row_start: :maps.get(:grid_row_start, style, :auto),
+           row_end: :maps.get(:grid_row_end, style, :auto),
+           column_start: :maps.get(:grid_column_start, style, :auto),
+           column_end: :maps.get(:grid_column_end, style, :auto)
          }}
 
       {:error, reason} ->
@@ -4073,18 +5665,50 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     %{
       index: index,
       style: style,
-      image: Map.get(style, :image, :deferred),
+      image: :maps.get(:image, style, :deferred),
+      min_content_width: content_width + horizontal_box_size(style),
       intrinsic_width: content_width + horizontal_box_size(style),
       intrinsic_height: content_height + vertical_box_size(style),
       margin: margin,
-      row_start: Map.get(style, :grid_row_start, :auto),
-      row_end: Map.get(style, :grid_row_end, :auto),
-      column_start: Map.get(style, :grid_column_start, :auto),
-      column_end: Map.get(style, :grid_column_end, :auto)
+      row_start: :maps.get(:grid_row_start, style, :auto),
+      row_end: :maps.get(:grid_row_end, style, :auto),
+      column_start: :maps.get(:grid_column_start, style, :auto),
+      column_end: :maps.get(:grid_column_end, style, :auto)
     }
   end
 
   defp place_grid_items(items, style) do
+    if :maps.get(:grid_auto_flow, style, :row) in [:column, :column_dense] do
+      transposed =
+        Enum.map(items, fn item ->
+          %{
+            item
+            | row_start: item.column_start,
+              row_end: item.column_end,
+              column_start: item.row_start,
+              column_end: item.row_end
+          }
+        end)
+
+      transposed_style =
+        style |> Map.put(:grid_template_columns, Map.get(style, :grid_template_rows, []))
+
+      place_grid_rows(transposed, transposed_style)
+      |> Enum.map(fn item ->
+        %{
+          item
+          | row_start: item.column_start,
+            row_end: item.column_end,
+            column_start: item.row_start,
+            column_end: item.row_end
+        }
+      end)
+    else
+      place_grid_rows(items, style)
+    end
+  end
+
+  defp place_grid_rows(items, style) do
     explicit_count = style |> Map.get(:grid_template_columns, []) |> length() |> max(1)
 
     column_count =
@@ -4099,19 +5723,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         row = grid_line_start(item.row_start, item.row_end)
         column = grid_line_start(item.column_start, item.column_end)
 
-        cond do
-          is_integer(row) and is_integer(column) -> 0
-          is_integer(row) -> 1
-          true -> 2
-        end
+        phase =
+          cond do
+            is_integer(row) and is_integer(column) -> 0
+            is_integer(row) -> 1
+            true -> 2
+          end
+
+        {phase, Map.get(item.style, :order, 0), item.index}
       end)
 
     {_occupied, _cursor, placed} =
       Enum.reduce(ordered_items, {MapSet.new(), {1, 1}, []}, fn item, {occupied, cursor, acc} ->
+        cursor =
+          if :maps.get(:grid_auto_flow, style, :row) in [:row_dense, :column_dense],
+            do: {1, 1},
+            else: cursor
+
         placement = grid_item_placement(item, column_count, occupied, cursor)
 
         HtmlValidator.reserve_render_resource(
-          :max_grid_occupied_cells,
+          :max_work,
           (placement.row_end - placement.row_start) *
             (placement.column_end - placement.column_start),
           :layout
@@ -4132,7 +5764,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {occupied, cursor, [Map.merge(item, placement) | acc]}
       end)
 
-    Enum.sort_by(placed, & &1.index)
+    Enum.sort_by(placed, &{Map.get(&1.style, :order, 0), &1.index})
   end
 
   defp grid_item_placement(item, column_count, occupied, {cursor_row, cursor_column} = cursor) do
@@ -4179,7 +5811,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         line
 
       {_start_line, line} when is_integer(line) ->
-        max(line - grid_axis_span(start_line, end_line), 1)
+        line - grid_axis_span(start_line, end_line)
 
       _ ->
         :auto
@@ -4230,7 +5862,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       column =
         1..max(column_count - column_span + 1, 1)
         |> Enum.find(fn column ->
-          HtmlValidator.reserve_render_resource(:max_grid_placement_work, 1, :layout)
+          HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
 
           (row > cursor_row or column >= cursor_column) and
             grid_cells_free?(occupied, row, column, row_span, column_span)
@@ -4245,7 +5877,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp grid_cells_free?(occupied, row_start, column_start, row_span, column_span) do
     HtmlValidator.reserve_render_resource(
-      :max_grid_placement_work,
+      :max_work,
       row_span * column_span,
       :layout
     )
@@ -4281,21 +5913,181 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     {template, auto_track} =
       case axis do
         :column ->
-          {Map.get(style, :grid_template_columns, []), Map.get(style, :grid_auto_columns, :auto)}
+          {:maps.get(:grid_template_columns, style, []),
+           :maps.get(:grid_auto_columns, style, :auto)}
 
         :row ->
-          {Map.get(style, :grid_template_rows, []), Map.get(style, :grid_auto_rows, :auto)}
+          {:maps.get(:grid_template_rows, style, []), :maps.get(:grid_auto_rows, style, :auto)}
       end
 
     missing = max(count - length(template), 0)
-    template ++ List.duplicate(auto_track, missing)
+
+    case auto_track do
+      {:track_cycle, tracks} ->
+        template ++
+          if missing > 0,
+            do: Enum.map(0..(missing - 1), &Enum.at(tracks, rem(&1, length(tracks)))),
+            else: []
+
+      track ->
+        template ++ List.duplicate(track, missing)
+    end
   end
 
   defp grid_axis_intrinsics(items, tracks, gap, axis) do
+    minimums = grid_axis_intrinsics(items, tracks, gap, axis, :min)
+    maximums = grid_axis_intrinsics(items, tracks, gap, axis, :max)
+    automatic = grid_axis_intrinsics(items, tracks, gap, axis, :auto)
+
+    Enum.zip([minimums, maximums, automatic])
+    |> Enum.map(fn {minimum, maximum, auto} ->
+      %{min: minimum, max: max(maximum, minimum), auto: auto}
+    end)
+  end
+
+  # Subgrid descendants contribute directly to the parent's shared tracks.
+  # Keep the owning item's edges as a separate spanning contribution.
+  defp grid_subgrid_intrinsic_items(items, style, axis) do
+    Enum.flat_map(items, fn item ->
+      subgrid? =
+        Enum.any?(
+          [:grid_template_columns, :grid_template_rows],
+          &match?([{:subgrid, _}], Map.get(item.style, &1))
+        )
+
+      inherited = if subgrid?, do: GridTracks.inherit(item, style, nil, nil)
+
+      mapping =
+        if inherited, do: inherited.subgrid_axes[axis], else: %{axis: axis, reverse?: false}
+
+      property = if mapping.axis == :column, do: :grid_template_columns, else: :grid_template_rows
+
+      case {Map.get(item.style, property), Map.get(item, :children)} do
+        {[{:subgrid, _}], children} when is_list(children) ->
+          child_style = GridTracks.expand(inherited.style, 0.0, nil)
+          nested = grid_items(children) |> layout_value()
+
+          nested =
+            nested
+            |> Enum.map(&GridTracks.place_lines(&1, child_style))
+            |> place_grid_items(child_style)
+
+          nested = grid_subgrid_intrinsic_items(nested, child_style, mapping.axis)
+
+          {leading, trailing} = Map.get(inherited.subgrid_insets, axis, {0.0, 0.0})
+
+          {parent_first, parent_last} =
+            if axis == :column,
+              do: {item.column_start, item.column_end},
+              else: {item.row_start, item.row_end}
+
+          nested =
+            Enum.map(nested, fn child ->
+              {first, last} =
+                if mapping.axis == :column,
+                  do: {child.column_start, child.column_end},
+                  else: {child.row_start, child.row_end}
+
+              count = parent_last - parent_first
+
+              {first, last} =
+                if mapping.reverse?,
+                  do: {count + 2 - last, count + 2 - first},
+                  else: {first, last}
+
+              first = min(parent_first + first - 1, parent_last - 1)
+              last = min(parent_first + last - 1, parent_last)
+
+              child =
+                if Map.has_key?(item, :orthogonal_node) and
+                     Map.get(style, :_writing_plane, :horizontal_tb) != :horizontal_tb do
+                  prepared_style =
+                    NativeElixirPdfUtilities.HtmlToPdf.WritingModeLayout.normalize_style(
+                      child.style,
+                      style._writing_plane
+                    )
+
+                  Map.merge(child, %{
+                    style: prepared_style,
+                    margin: prepared_style.margin,
+                    intrinsic_width: child.intrinsic_height,
+                    min_content_width: child.intrinsic_height,
+                    intrinsic_height: child.intrinsic_width
+                  })
+                else
+                  child
+                end
+
+              extra_before = if first == parent_first, do: leading, else: 0.0
+              extra_after = if last == parent_last, do: trailing, else: 0.0
+
+              {before_key, after_key} =
+                if axis == :column, do: {:left, :right}, else: {:top, :bottom}
+
+              margin =
+                child.margin
+                |> Map.update!(before_key, &(&1 + extra_before))
+                |> Map.update!(after_key, &(&1 + extra_after))
+
+              child = %{child | margin: margin}
+
+              if axis == :column,
+                do: %{child | column_start: first, column_end: last},
+                else: %{child | row_start: first, row_end: last}
+            end)
+
+          item =
+            if axis == :column do
+              size =
+                resolved_content_size(item.style, :width, nil, 0.0) +
+                  horizontal_box_size(item.style)
+
+              Map.merge(item, %{intrinsic_width: size, min_content_width: size})
+            else
+              size =
+                resolved_content_size(item.style, :height, nil, 0.0) +
+                  vertical_box_size(item.style)
+
+              Map.put(item, :intrinsic_height, size)
+            end
+
+          edges =
+            [{parent_first, leading}, {parent_last - 1, trailing}]
+            |> Enum.flat_map(fn {line, size} ->
+              if size > 0 do
+                edge =
+                  Map.merge(item, %{
+                    style: %{min_width: size},
+                    margin: edges(0.0),
+                    intrinsic_width: size,
+                    min_content_width: size,
+                    intrinsic_height: size
+                  })
+
+                [
+                  if(axis == :column,
+                    do: %{edge | column_start: line, column_end: line + 1},
+                    else: %{edge | row_start: line, row_end: line + 1}
+                  )
+                ]
+              else
+                []
+              end
+            end)
+
+          [item | nested ++ edges]
+
+        _ ->
+          [item]
+      end
+    end)
+  end
+
+  defp grid_axis_intrinsics(items, tracks, gap, axis, kind) do
     count = length(tracks)
 
     HtmlValidator.reserve_render_resource(
-      :max_grid_placement_work,
+      :max_work,
       count * length(items),
       :layout
     )
@@ -4305,7 +6097,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         case axis do
           :column ->
             {item.column_start - 1, item.column_end - item.column_start,
-             item.intrinsic_width + item.margin.left + item.margin.right}
+             case kind do
+               :min -> Map.get(item, :min_content_width, item.intrinsic_width)
+               :max -> item.intrinsic_width
+               :auto -> grid_automatic_minimum(item, tracks)
+             end + item.margin.left + item.margin.right}
 
           :row ->
             {item.row_start - 1, item.row_end - item.row_start,
@@ -4356,7 +6152,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
       increases =
         Enum.reduce(items, %{}, fn {start, span, contribution}, increases ->
-          HtmlValidator.reserve_render_resource(:max_grid_placement_work, span, :layout)
+          HtmlValidator.reserve_render_resource(:max_work, span, :layout)
           spanned = Enum.map(start..(start + span - 1), &{&1, elem(data, &1)})
 
           occupied =
@@ -4377,16 +6173,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 intrinsic_tracks =
                   Enum.filter(spanned, fn {_index, {track, _size}} ->
                     case track do
-                      :auto -> true
-                      {:minmax, :auto, _maximum} -> true
-                      {:minmax, _minimum, :auto} -> true
-                      _ -> false
+                      value when value in [:auto, :min_content, :max_content] ->
+                        true
+
+                      {:fit_content, _} ->
+                        true
+
+                      {:minmax, minimum, maximum} ->
+                        minimum in [:auto, :min_content, :max_content] or
+                          maximum in [:auto, :min_content, :max_content]
+
+                      _ ->
+                        false
                     end
                   end)
 
                 growing_tracks =
                   Enum.filter(intrinsic_tracks, fn {_index, {track, _size}} ->
-                    track == :auto or match?({:minmax, _, :auto}, track)
+                    track in [:auto, :min_content, :max_content] or
+                      match?({:fit_content, _}, track) or match?({:minmax, _, :auto}, track)
                   end)
 
                 # A fixed maximum is already included in occupied space. Grow
@@ -4444,22 +6249,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp grid_item_with_resolved_height(item, container_style, column_sizes, column_gap) do
+    original = item
+    item = GridTracks.inherit(item, container_style, column_sizes, nil)
     area_width = grid_track_span(column_sizes, column_gap, item.column_start, item.column_end)
     justify = grid_item_justify(item, container_style)
     box_width = grid_aligned_box_size(item, :width, justify, area_width)
     content_width = max(box_width - horizontal_box_size(item.style), 0.0)
 
-    content_height = grid_item_content_height(item, content_width)
-    Map.put(item, :intrinsic_height, content_height + vertical_box_size(item.style))
+    content_height = layout_item_content_height(item, content_width)
+    # Keep subgrid syntax on the owner until the row tracks are also resolved.
+    Map.put(original, :intrinsic_height, content_height + vertical_box_size(item.style))
   end
 
-  defp grid_item_content_height(item, content_width) do
+  defp layout_item_content_height(item, content_width) do
     cond do
+      Map.has_key?(item, :orthogonal_node) ->
+        resolved_content_size(
+          item.style,
+          :height,
+          Map.get(item.style, :_containing_height),
+          max(item.intrinsic_height - vertical_box_size(item.style), 0.0)
+        )
+
       Map.has_key?(item, :runs) ->
         resolved_content_size(
           item.style,
           :height,
-          nil,
+          :maps.get(:_containing_height, item.style, nil),
           inline_content_height(item.runs, content_width, item.style)
         )
 
@@ -4467,12 +6283,65 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {:ok, content_height} =
           layout_container_content_height(item.style, item.children, content_width)
 
-        resolved_content_size(item.style, :height, nil, content_height)
+        resolved_content_size(
+          item.style,
+          :height,
+          :maps.get(:_containing_height, item.style, nil),
+          content_height
+        )
 
       Map.has_key?(item, :image) ->
         {_content_width, content_height} = image_content_size(item.style, content_width, nil)
         content_height
     end
+  end
+
+  defp grid_baseline_groups(items, style, column_sizes, column_gap) do
+    {items, groups} =
+      Enum.map_reduce(items, %{}, fn item, groups ->
+        align = grid_item_align(item, style)
+
+        auto? =
+          NativeElixirPdfUtilities.Validators.CssSizingValidator.margin_flags(item.style, :height) !=
+            {false, false}
+
+        if not auto? and align in [:baseline, :first_baseline, :last_baseline] do
+          area = grid_track_span(column_sizes, column_gap, item.column_start, item.column_end)
+          width = grid_aligned_box_size(item, :width, grid_item_justify(item, style), area)
+          {first, last} = layout_item_baselines(item, width)
+          group = if align == :last_baseline, do: :last, else: :first
+          line = if group == :last, do: item.row_end, else: item.row_start
+          depth = item.margin.top + if(group == :last, do: last, else: first)
+          descent = item.intrinsic_height + item.margin.top + item.margin.bottom - depth
+          key = {group, line}
+          {above, below} = Map.get(groups, key, {0.0, 0.0})
+
+          {Map.put(item, :alignment_baseline, {key, depth}),
+           Map.put(groups, key, {max(above, depth), max(below, descent)})}
+        else
+          {item, groups}
+        end
+      end)
+
+    Enum.map(items, fn item ->
+      case Map.get(item, :alignment_baseline) do
+        {{group, _} = key, depth} ->
+          {above, below} = Map.fetch!(groups, key)
+
+          item
+          |> Map.put(:alignment_baseline, {group, depth, above, below})
+          |> Map.put(
+            :intrinsic_height,
+            max(
+              item.intrinsic_height,
+              above + below - item.margin.top - item.margin.bottom
+            )
+          )
+
+        nil ->
+          item
+      end
+    end)
   end
 
   defp resolve_grid_rows(tracks, row_intrinsics, gap, available_height, align_content) do
@@ -4492,15 +6361,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         %{
           fixed_size: grid_fixed_track_size(track, intrinsic),
+          max_content: grid_intrinsic(intrinsic, :max),
           fraction: fraction,
           index: index,
           minimum:
             case fraction do
-              nil -> 0.0
+              nil -> grid_track_base_size(track, intrinsic)
               _fraction -> grid_flexible_track_minimum(track, intrinsic, axis)
             end
         }
       end)
+
+    track_data = grow_intrinsic_grid_tracks(track_data, available_size, gap)
 
     fixed_total =
       Enum.reduce(track_data, 0.0, fn data, total ->
@@ -4528,7 +6400,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         # must accommodate every flexible track's intrinsic minimum.
         fraction_unit =
           flexible_tracks
-          |> Enum.map(&(&1.minimum / max(&1.fraction, 1.0)))
+          |> Enum.map(&(max(&1.minimum, &1.max_content) / max(&1.fraction, 1.0)))
           |> Enum.max(fn -> 0.0 end)
 
         Map.new(flexible_tracks, fn track ->
@@ -4552,13 +6424,63 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp grid_track_base_size(track, intrinsic) do
+    case track do
+      {:length, value} -> value
+      :max_content -> grid_intrinsic(intrinsic, :max)
+      value when value in [:auto, :min_content] -> grid_intrinsic(intrinsic, :min)
+      {:fit_content, _} -> grid_intrinsic(intrinsic, :min)
+      {:minmax, minimum, _} -> grid_minimum_track_size(minimum, intrinsic)
+    end
+  end
+
+  # Maximize intrinsic tracks only through the available free space and each
+  # growth limit. Sorting by capacity implements equal shares with freezing
+  # without repeatedly scanning tracks or depending on their source order.
+  defp grow_intrinsic_grid_tracks(tracks, available, gap) do
+    if is_number(available) do
+      occupied = Enum.reduce(tracks, gap * max(length(tracks) - 1, 0), &(&1.minimum + &2))
+
+      intrinsic =
+        tracks
+        |> Enum.filter(&is_nil(&1.fraction))
+        |> Enum.sort_by(&max(&1.fixed_size - &1.minimum, 0.0))
+
+      {sizes, _, _} =
+        Enum.reduce(intrinsic, {%{}, max(available - occupied, 0.0), length(intrinsic)}, fn track,
+                                                                                            {sizes,
+                                                                                             remaining,
+                                                                                             count} ->
+          addition = min(max(track.fixed_size - track.minimum, 0.0), remaining / count)
+          {Map.put(sizes, track.index, track.minimum + addition), remaining - addition, count - 1}
+        end)
+
+      Enum.map(tracks, fn track ->
+        if is_nil(track.fraction),
+          do: %{track | fixed_size: Map.fetch!(sizes, track.index)},
+          else: track
+      end)
+    else
+      tracks
+    end
+  end
+
   defp grid_fixed_track_size(track, intrinsic) do
     case track do
       {:length, length} ->
         length
 
-      :auto ->
-        intrinsic
+      value when value in [:auto, :max_content] ->
+        grid_intrinsic(intrinsic, :max)
+
+      :min_content ->
+        grid_intrinsic(intrinsic, :min)
+
+      {:fit_content, limit} ->
+        max(
+          grid_intrinsic(intrinsic, :min),
+          min(grid_intrinsic(intrinsic, :max), limit || grid_intrinsic(intrinsic, :max))
+        )
 
       {:fr, _fraction} ->
         0.0
@@ -4567,22 +6489,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         minimum_size = grid_minimum_track_size(minimum, intrinsic)
 
         case maximum do
-          {:length, length} -> max(minimum_size, length)
-          :auto -> max(minimum_size, intrinsic)
-          {:fr, _fraction} -> minimum_size
+          {:length, length} ->
+            max(minimum_size, length)
+
+          :min_content ->
+            max(minimum_size, grid_intrinsic(intrinsic, :min))
+
+          maximum when maximum in [:auto, :max_content] ->
+            max(minimum_size, grid_intrinsic(intrinsic, :max))
+
+          {:fr, _fraction} ->
+            minimum_size
         end
+    end
+  end
+
+  defp grid_intrinsic(intrinsic, kind) do
+    case intrinsic do
+      %{min: minimum, max: maximum} -> if(kind == :min, do: minimum, else: maximum)
+      value -> value
     end
   end
 
   defp grid_flexible_track_minimum(track, intrinsic, axis) do
     minimum =
       case track do
-        {:fr, _fraction} -> 0.0
+        {:fr, _fraction} -> grid_minimum_track_size(:auto, intrinsic)
         {:minmax, minimum, {:fr, _fraction}} -> grid_minimum_track_size(minimum, intrinsic)
       end
 
     case axis do
-      :row -> max(minimum, intrinsic)
+      :row -> max(minimum, grid_intrinsic(intrinsic, :min))
       :column -> minimum
     end
   end
@@ -4590,12 +6527,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp grid_minimum_track_size(minimum, intrinsic) do
     case minimum do
       {:length, length} -> length
-      :auto -> intrinsic
+      :auto -> if is_map(intrinsic), do: intrinsic.auto, else: intrinsic
+      :min_content -> grid_intrinsic(intrinsic, :min)
+      :max_content -> grid_intrinsic(intrinsic, :max)
+    end
+  end
+
+  defp grid_automatic_minimum(item, tracks) do
+    edges = horizontal_box_size(item.style)
+
+    case resolved_constraint_size(item.style, :min_width, nil) do
+      minimum when is_number(minimum) ->
+        if :maps.get(:box_sizing, item.style, nil) == :border_box,
+          do: max(minimum, edges),
+          else: minimum + edges
+
+      _ ->
+        flexible_span? =
+          item.column_end - item.column_start > 1 and
+            tracks
+            |> Enum.slice(item.column_start - 1, item.column_end - item.column_start)
+            |> Enum.any?(&(grid_track_fraction(&1) != nil))
+
+        if flexible_span? or
+             :maps.get(:overflow_x, item.style, :visible) in [:auto, :scroll, :hidden],
+           do: edges,
+           else: Map.get(item, :min_content_width, item.intrinsic_width)
     end
   end
 
   defp distribute_flexible_grid_tracks(tracks, available_size) do
-    HtmlValidator.reserve_render_resource(:max_grid_placement_work, length(tracks), :layout)
+    HtmlValidator.reserve_render_resource(:max_work, length(tracks), :layout)
 
     {zero_fraction_tracks, flexible_tracks} =
       Enum.split_with(tracks, &(&1.fraction <= 0))
@@ -4703,18 +6665,30 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          content_height,
          column_sizes,
          row_sizes,
-         container_flow_id
+         container_flow_metadata
        ) do
     column_gap = grid_column_gap(style)
     row_gap = grid_row_gap(style)
     grid_width = grid_tracks_size(column_sizes, column_gap)
     grid_height = grid_tracks_size(row_sizes, row_gap)
+    rtl? = Map.get(style, :direction, :ltr) == :rtl
+
+    alignment_style =
+      if rtl? do
+        case Map.get(style, :justify_content) do
+          :left -> Map.put(style, :justify_content, :end)
+          :right -> Map.put(style, :justify_content, :start)
+          _ -> style
+        end
+      else
+        style
+      end
 
     {content_x, content_gap} =
       content_distribution(
-        style,
+        alignment_style,
         :justify_content,
-        max(content_width - grid_width, 0.0),
+        content_width - grid_width,
         column_gap,
         length(column_sizes)
       )
@@ -4723,12 +6697,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       content_distribution(
         style,
         :align_content,
-        max(content_height - grid_height, 0.0),
+        content_height - grid_height,
         row_gap,
         length(row_sizes)
       )
 
-    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+    rules =
+      case style do
+        style when is_map_key(style, :row_rule_style) or is_map_key(style, :column_rule_style) ->
+          NativeElixirPdfUtilities.HtmlToPdf.GridGapPaint.grid(
+            style,
+            items,
+            %{x: x + content_x, top: y - content_y, width: content_width, rtl?: rtl?},
+            {column_sizes, content_gap},
+            {row_sizes, row_gap}
+          )
+          |> tag_boxes(container_flow_metadata)
+
+        _ ->
+          []
+      end
+
+    Enum.reduce_while(items, {:ok, rules}, fn item, {:ok, acc} ->
       item =
         position_grid_item(
           item,
@@ -4741,11 +6731,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           row_gap
         )
 
+      item = GridTracks.inherit(item, style, column_sizes, row_sizes)
+
+      item =
+        if rtl?, do: %{item | x: x + content_width - (item.x - x) - item.box_width}, else: item
+
       {:ok, boxes} = flex_item_boxes(item, :row)
-      tagged_boxes = tag_atomic_boxes(boxes, %{flow_id: container_flow_id})
+
+      tagged_boxes =
+        tag_atomic_boxes(
+          boxes,
+          Map.put(
+            container_flow_metadata,
+            :parallel_item_bounds,
+            {item.y, item.y - item.box_height}
+          )
+        )
 
       anchored_boxes =
         attach_outline_anchor(item, attach_html_target(item.style, tagged_boxes, item.x, item.y))
+
+      anchored_boxes =
+        if is_map_key(style, :_reading_scope),
+          do:
+            NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.attach(
+              anchored_boxes,
+              style,
+              item,
+              :grid
+            ),
+          else: anchored_boxes
 
       {:cont, {:ok, acc ++ anchored_boxes}}
     end)
@@ -4815,7 +6830,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             area_height - box_height - item.margin.top - item.margin.bottom,
             :flow
           ),
-        else: grid_axis_position(align, box_height, area_height)
+        else:
+          (case Map.get(item, :alignment_baseline) do
+             {:first, depth, above, _} ->
+               above - depth - item.margin.top
+
+             {:last, depth, _, below} ->
+               area_height - below - depth - item.margin.top
+
+             nil ->
+               grid_axis_position(
+                 align,
+                 box_height + item.margin.top + item.margin.bottom,
+                 area_height
+               )
+           end)
 
     Map.merge(item, %{
       x: area_x + x_offset + item.margin.left,
@@ -4827,6 +6856,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp content_distribution(style, property, free_space, gap, count) do
     case Map.get(style, property, :flex_start) do
+      {safety, position} when safety in [:safe, :unsafe] ->
+        {box_alignment_offset({safety, position}, free_space), gap}
+
       alignment when alignment in [:end, :flex_end] ->
         {free_space, gap}
 
@@ -4853,7 +6885,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp grid_track_offset(sizes, gap, start_line) do
-    HtmlValidator.reserve_render_resource(:max_grid_placement_work, start_line - 1, :layout)
+    HtmlValidator.reserve_render_resource(:max_work, start_line - 1, :layout)
 
     sizes
     |> Enum.take(start_line - 1)
@@ -4865,7 +6897,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     span_count = max(end_line - start_line, 1)
 
     HtmlValidator.reserve_render_resource(
-      :max_grid_placement_work,
+      :max_work,
       start_line - 1 + span_count,
       :layout
     )
@@ -4907,41 +6939,90 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp grid_axis_position(align, box_size, area_size) do
-    case align do
-      :flex_end -> max(area_size - box_size, 0.0)
-      :center -> max((area_size - box_size) / 2, 0.0)
-      _ -> 0.0
+    box_alignment_offset(align, area_size - box_size)
+  end
+
+  # Flex and grid use the same overflow-position rule. Only flex-relative
+  # start/end reverse with an axis; logical start/end keep the writing axis.
+  defp box_alignment_offset(alignment, free, reverse \\ false) do
+    case alignment do
+      {:safe, _} when free < 0 ->
+        0.0
+
+      {safety, position} when safety in [:safe, :unsafe] ->
+        box_alignment_offset(position, free, reverse)
+
+      position when position in [:end, :self_end, :right, :last_baseline] ->
+        free
+
+      :flex_end ->
+        if reverse, do: 0.0, else: free
+
+      :flex_start ->
+        if reverse, do: free, else: 0.0
+
+      :center ->
+        free / 2
+
+      _ ->
+        0.0
     end
   end
 
   defp grid_item_align(item, container_style) do
-    case Map.get(item.style, :align_self, :auto) do
-      :auto -> Map.get(container_style, :align_items, :stretch)
+    case :maps.get(:align_self, item.style, :auto) do
+      :auto -> :maps.get(:align_items, container_style, :stretch)
       align -> align
     end
   end
 
   defp grid_item_justify(item, container_style) do
-    case Map.get(item.style, :justify_self, :auto) do
-      :auto -> Map.get(container_style, :justify_items, :stretch)
-      justify -> justify
+    alignment =
+      case :maps.get(:justify_self, item.style, :auto) do
+        :auto -> :maps.get(:justify_items, container_style, :stretch)
+        justify -> justify
+      end
+
+    position =
+      case alignment do
+        {_, position} -> position
+        position -> position
+      end
+
+    opposite? =
+      Map.get(item.style, :direction, :ltr) != Map.get(container_style, :direction, :ltr)
+
+    position =
+      case {position, opposite?, Map.get(container_style, :direction, :ltr)} do
+        {:self_start, true, _} -> :end
+        {:self_end, true, _} -> :start
+        {:left, _, :rtl} -> :end
+        {:right, _, :rtl} -> :start
+        _ -> position
+      end
+
+    case alignment do
+      {safety, _} -> {safety, position}
+      _ -> position
     end
   end
 
   defp grid_column_gap(style) do
-    Map.get(style, :column_gap, 0.0)
+    :maps.get(:column_gap, style, 0.0)
   end
 
   defp grid_row_gap(style) do
-    Map.get(style, :row_gap, 0.0)
+    :maps.get(:row_gap, style, 0.0)
   end
 
   defp layout_flex(style, children, x, y, width, previous \\ nil) do
-    margin = Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
+    margin = Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
 
     rounded_rows? =
-      flex_main_axis(style) == :row and Map.get(style, :flex_wrap, :nowrap) == :wrap and
-        is_number(resolved_content_size(style, :height, Map.get(style, :_containing_height), nil))
+      flex_main_axis(style) == :row and :maps.get(:flex_wrap, style, :nowrap) != :nowrap and
+        is_number(
+          resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
+        )
 
     padding = Map.get(style, :padding, edges(0.0))
 
@@ -4991,13 +7072,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     containing_height =
       if rounded_rows?,
-        do: rounded_content_size(style, :height, Map.get(style, :_containing_height), nil),
-        else: resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+        do: rounded_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil),
+        else:
+          resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
 
     containing_height =
       if is_number(containing_height),
         do: max(containing_height - horizontal_gutter, 0.0),
         else: nil
+
+    style =
+      NativeElixirPdfUtilities.Validators.CssBoxAlignmentValidator.used_gaps(
+        style,
+        content_width,
+        containing_height
+      )
 
     {available_main, available_cross} =
       case main_axis do
@@ -5010,7 +7099,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       case items do
         [] ->
           content_height =
-            resolved_content_size(style, :height, Map.get(style, :_containing_height), 0.0)
+            resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), 0.0)
 
           box_height = content_height + vertical_box_size(style)
 
@@ -5018,7 +7107,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             background_box(style, box_x, box_top - box_height, box_width, box_height)
 
           boxes =
-            CssTransformValidator.mark_border_box(
+            mark_box_geometry(
               style,
               tag_boxes(background_box, break_metadata(style)),
               %{x: box_x, top: box_top, width: box_width, height: box_height}
@@ -5035,7 +7124,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               resolved_content_size(
                 style,
                 :height,
-                Map.get(style, :_containing_height),
+                :maps.get(:_containing_height, style, nil),
                 natural_height + horizontal_gutter
               )
             else
@@ -5066,7 +7155,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                    content_top,
                    content_width,
                    content_height,
-                   flow_metadata.flow_id
+                   flow_metadata
                  ) do
             content = %{
               x: content_x,
@@ -5081,7 +7170,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 next_y = box_top - box_height - margin.bottom
 
                 boxes =
-                  CssTransformValidator.mark_border_box(style, background_box ++ item_boxes, %{
+                  mark_box_geometry(style, background_box ++ item_boxes, %{
                     x: box_x,
                     top: box_top,
                     width: box_width,
@@ -5100,12 +7189,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp flex_items(children, main_axis, available_main, available_cross) do
     children
+    |> anonymous_layout_children()
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, []}, fn {child, index}, {:ok, acc} ->
       case flex_item(child, index, main_axis, available_main, available_cross) do
-        {:ok, nil} -> {:cont, {:ok, acc}}
-        {:ok, item} -> {:cont, {:ok, acc ++ [preserve_item_outline(item, child)]}}
-        {:error, reason} -> {:halt, {:error, reason}}
+        {:ok, nil} ->
+          {:cont, {:ok, acc}}
+
+        {:ok, item} ->
+          {:cont,
+           {:ok,
+            acc ++ [prepare_layout_item(Map.put(item, :cross_basis, available_cross), child)]}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
       end
     end)
     |> case do
@@ -5114,9 +7211,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp anonymous_layout_children(children) do
+    children
+    |> Enum.chunk_by(&(Map.get(&1, :type) == :text))
+    |> Enum.flat_map(fn group ->
+      first = hd(group)
+
+      if first.type == :text and length(group) > 1 do
+        if Enum.all?(group, &(HtmlValidator.trim_ascii_whitespace(&1.text) == "")) do
+          []
+        else
+          [
+            %{
+              type: :element,
+              tag: nil,
+              children: group,
+              style: first.style |> text_style() |> Map.put(:display, :block)
+            }
+          ]
+        end
+      else
+        group
+      end
+    end)
+  end
+
   defp flex_item(child, index, main_axis, available_main, available_cross) do
     height = if main_axis == :row, do: available_cross, else: available_main
-    child = %{child | style: Map.put(child.style, :_containing_height, height)}
+
+    child = %{
+      child
+      | style:
+          child.style
+          |> NativeElixirPdfUtilities.Validators.CssFloatValidator.prepare_item()
+          |> Map.put(:_containing_height, height)
+    }
 
     case child do
       %{type: :text, text: text} when is_binary(text) ->
@@ -5165,10 +7294,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           Map.put(
             style,
             :_inline_available_height,
-            resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+            resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
           )
 
-        case inline_runs(children, style) do
+        case if(NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.enabled?(style),
+               do: {:error, :column_context},
+               else: inline_runs(children, style)
+             ) do
           {:ok, runs} ->
             item = build_flex_item(style, runs, index, main_axis, available_main, available_cross)
             {:ok, Map.put(item, :inline_children, children)}
@@ -5190,9 +7322,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     margin = Map.get(style, :margin, edges(0.0))
 
     text_width =
-      intrinsic_inline_line_width(runs, available_main)
+      runs
+      |> inline_lines(nil, false)
+      |> Enum.map(&intrinsic_inline_line_width(&1, available_main))
+      |> Enum.max()
 
-    {content_main, content_cross} =
+    minimum_width = inline_minimum_content_width(runs)
+    style = layout_intrinsic_style(style, minimum_width, text_width)
+
+    {content_main, content_cross, content_minimum} =
       case main_axis do
         :row ->
           content_main = flex_basis(style, :width, available_main, text_width)
@@ -5202,19 +7340,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
            resolved_content_size(
              style,
              :height,
-             Map.get(style, :_containing_height),
+             :maps.get(:_containing_height, style, nil),
              content_height
-           )}
+           ), minimum_width}
 
         :column ->
           content_width = resolved_content_size(style, :width, available_cross, text_width)
 
-          content_height =
-            if Enum.any?(runs, &(Map.get(&1, :type) == :inline_image)),
-              do: inline_content_height(runs, content_width, style),
-              else: Map.get(style, :line_height, 14.4)
+          content_height = inline_content_height(runs, content_width, style)
 
-          {flex_basis(style, :height, available_main, content_height), content_width}
+          {flex_basis(style, :height, available_main, content_height), content_width,
+           content_height}
       end
 
     main_box = content_main + flex_main_box_size(style, main_axis)
@@ -5224,12 +7360,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       index: index,
       style: style,
       runs: runs,
-      order: Map.get(style, :order, 0),
-      flex_grow: Map.get(style, :flex_grow, 0.0),
-      flex_shrink: Map.get(style, :flex_shrink, 1.0),
+      order: :maps.get(:order, style, 0),
+      flex_grow: :maps.get(:flex_grow, style, 0.0),
+      flex_shrink: :maps.get(:flex_shrink, style, 1.0),
       main_axis: main_axis,
       main_box: main_box,
       cross_box: cross_box,
+      content_minimum: content_minimum,
       outer_main: main_box + flex_main_margin_size(margin, main_axis),
       outer_cross: cross_box + flex_cross_margin_size(margin, main_axis),
       margin: margin
@@ -5244,13 +7381,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         do: elem(EmbeddedViewportValidator.intrinsic_size(), 0),
         else: flex_block_intrinsic_width(children)
 
+    minimum_width = intrinsic_content_width(children, style, :min)
+    style = layout_intrinsic_style(style, minimum_width, intrinsic_width)
+
     content_width =
       case main_axis do
         :row ->
           default_width =
             if Map.has_key?(style, :embedded_document),
               do: intrinsic_width,
-              else: min(intrinsic_width, available_main)
+              else: intrinsic_width
 
           flex_basis(style, :width, available_main, default_width)
 
@@ -5269,7 +7409,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                resolved_content_size(
                  style,
                  :height,
-                 Map.get(style, :_containing_height),
+                 :maps.get(:_containing_height, style, nil),
                  content_height
                )}
 
@@ -5285,12 +7425,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
            index: index,
            style: style,
            children: children,
-           order: Map.get(style, :order, 0),
-           flex_grow: Map.get(style, :flex_grow, 0.0),
-           flex_shrink: Map.get(style, :flex_shrink, 1.0),
+           order: :maps.get(:order, style, 0),
+           flex_grow: :maps.get(:flex_grow, style, 0.0),
+           flex_shrink: :maps.get(:flex_shrink, style, 1.0),
            main_axis: main_axis,
            main_box: main_box,
            cross_box: cross_box,
+           content_minimum: if(main_axis == :row, do: minimum_width, else: content_height),
            outer_main: main_box + flex_main_margin_size(margin, main_axis),
            outer_cross: cross_box + flex_cross_margin_size(margin, main_axis),
            margin: margin
@@ -5302,13 +7443,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_container_content_height(style, children, content_width) do
+    NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.without_page(fn ->
+      FloatLayout.with_context(fn ->
+        measure_container_content_height(style, children, content_width)
+      end)
+    end)
+  end
+
+  defp measure_container_content_height(style, children, content_width) do
     case style do
       %{embedded_document: _surface} ->
         {:ok,
          resolved_content_size(
            style,
            :height,
-           Map.get(style, :_containing_height),
+           :maps.get(:_containing_height, style, nil),
            elem(EmbeddedViewportValidator.intrinsic_size(), 1)
          )}
 
@@ -5356,13 +7505,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         :column -> {available_cross, available_main}
       end
 
-    {content_width, content_height} = image_content_size(style, available_width, available_height)
+    property = if main_axis == :row, do: :width, else: :height
 
-    {content_main, content_cross} =
+    constraints =
+      if main_axis == :row, do: [:min_width, :max_width], else: [:min_height, :max_height]
+
+    intrinsic_style = Map.drop(style, [property | constraints])
+
+    {content_width, content_height} =
+      image_content_size(intrinsic_style, available_width, available_height)
+
+    {content_main, _intrinsic_cross} =
       case main_axis do
         :row -> {content_width, content_height}
         :column -> {content_height, content_width}
       end
+
+    content_minimum = content_main
+    content_main = flex_basis(style, property, available_main, content_main)
+
+    {preferred_width, preferred_height} =
+      image_content_size(Map.drop(style, constraints), available_width, available_height)
+
+    content_cross = if main_axis == :row, do: preferred_height, else: preferred_width
 
     main_box = content_main + flex_main_box_size(style, main_axis)
     cross_box = content_cross + flex_cross_box_size(style, main_axis)
@@ -5370,13 +7535,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     %{
       index: index,
       style: style,
-      image: Map.get(style, :image, :deferred),
-      order: Map.get(style, :order, 0),
-      flex_grow: Map.get(style, :flex_grow, 0.0),
-      flex_shrink: Map.get(style, :flex_shrink, 1.0),
+      image: :maps.get(:image, style, :deferred),
+      order: :maps.get(:order, style, 0),
+      flex_grow: :maps.get(:flex_grow, style, 0.0),
+      flex_shrink: :maps.get(:flex_shrink, style, 1.0),
       main_axis: main_axis,
       main_box: main_box,
       cross_box: cross_box,
+      content_minimum: content_minimum,
       outer_main: main_box + flex_main_margin_size(margin, main_axis),
       outer_cross: cross_box + flex_cross_margin_size(margin, main_axis),
       margin: margin
@@ -5384,10 +7550,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flex_basis(style, size_property, available_size, intrinsic_size) do
-    case Map.get(style, :flex_basis, :auto) do
-      :auto -> resolved_content_size(style, size_property, available_size, intrinsic_size)
-      basis when is_number(basis) -> basis
+    constraints =
+      if size_property == :width,
+        do: [:min_width, :max_width],
+        else: [:min_height, :max_height]
+
+    # The flex base ignores main-axis min/max constraints. Those apply to the
+    # hypothetical size and to each proposed size in the freezing algorithm.
+    unconstrained = Map.drop(style, constraints)
+
+    cross_property = if size_property == :width, do: :height, else: :width
+
+    cross =
+      resolved_content_size(
+        unconstrained,
+        cross_property,
+        Map.get(style, :_containing_height),
+        nil
+      )
+
+    ratio = NativeElixirPdfUtilities.Validators.CssSizingValidator.preferred_ratio(style)
+
+    intrinsic_size =
+      if is_number(cross) and is_number(ratio),
+        do: ratio_content_size(unconstrained, cross, ratio, size_property),
+        else: intrinsic_size
+
+    case :maps.get(:flex_basis, style, :auto) do
+      :auto ->
+        resolved_content_size(unconstrained, size_property, available_size, intrinsic_size)
+
+      :content ->
+        intrinsic_size
+
+      basis ->
+        unconstrained
+        |> Map.put(size_property, basis)
+        |> resolved_content_size(size_property, available_size, intrinsic_size)
     end
+  end
+
+  # Both inline and block flex items use these measurements for intrinsic basis
+  # keywords and explicit intrinsic min/max sizes, with the same box-sizing basis.
+  defp layout_intrinsic_style(style, minimum, maximum) do
+    edges =
+      if :maps.get(:box_sizing, style, nil) == :border_box,
+        do: horizontal_box_size(style),
+        else: 0.0
+
+    Map.put(style, :_intrinsic_widths, %{
+      min_content: minimum + edges,
+      max_content: maximum + edges,
+      auto: maximum + edges
+    })
   end
 
   defp flex_lines(items, style, content_width) do
@@ -5397,33 +7612,103 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     constraint_available_main =
       case main_axis do
-        :row -> available_main
-        :column -> resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+        :row ->
+          available_main
+
+        :column ->
+          resolved_content_size(style, :height, :maps.get(:_containing_height, style, nil), nil)
       end
 
-    wrap = Map.get(style, :flex_wrap, :nowrap)
+    wrap = :maps.get(:flex_wrap, style, :nowrap)
 
     lines =
       Enum.reduce(items, [], fn item, lines ->
+        {minimum, maximum} = flex_main_constraints(item, constraint_available_main)
+        hypothetical = constrain_flex_main(item.main_box, minimum, maximum)
+
+        item =
+          Map.put(
+            item,
+            :hypothetical_outer_main,
+            hypothetical + flex_main_margin_size(item.margin, main_axis)
+          )
+
         append_flex_item_to_lines(lines, item, wrap, available_main, gap)
       end)
 
-    lines
-    |> Enum.map(&resolve_flex_line(&1, available_main, constraint_available_main, gap))
+    lines =
+      Enum.map(
+        lines,
+        &resolve_flex_line(&1, available_main, constraint_available_main, gap, style)
+      )
+
+    if Enum.any?(items, &(Map.get(&1.style, :visibility) == :collapse)) do
+      content_height = flex_content_height(lines, style)
+      {distributed, _, _} = flex_cross_distribution(lines, style, content_width, content_height)
+
+      struts =
+        for line <- distributed,
+            item <- line.items,
+            :maps.get(:visibility, item.style, nil) == :collapse,
+            into: %{},
+            do:
+              {item.index,
+               if(wrap != :nowrap,
+                 do: line.cross,
+                 else: if(main_axis == :row, do: content_height, else: content_width)
+               )}
+
+      visible = Enum.reject(items, &Map.has_key?(struts, &1.index))
+      available_main = flex_available_main(style, main_axis, content_width, visible, gap)
+
+      restarted =
+        Enum.reduce(items, [], fn item, lines ->
+          collapsed? = Map.has_key?(struts, item.index)
+          item = if collapsed?, do: %{item | outer_main: 0.0}, else: item
+
+          line_gap =
+            if collapsed? or lines == [] or
+                 Enum.all?(List.last(lines).items, &Map.has_key?(struts, &1.index)),
+               do: 0.0,
+               else: gap
+
+          append_flex_item_to_lines(lines, item, wrap, available_main, line_gap)
+        end)
+
+      Enum.map(restarted, fn line ->
+        {collapsed, visible} = Enum.split_with(line.items, &Map.has_key?(struts, &1.index))
+
+        resolved =
+          resolve_flex_line(
+            %{line | items: visible},
+            available_main,
+            constraint_available_main,
+            gap,
+            style
+          )
+
+        cross = Enum.reduce(collapsed, resolved.cross, &max(Map.fetch!(struts, &1.index), &2))
+        %{resolved | cross: cross}
+      end)
+    else
+      lines
+    end
   end
 
   defp append_flex_item_to_lines(lines, item, wrap, available_main, gap) do
+    outer_main = Map.get(item, :hypothetical_outer_main, item.outer_main)
+
     case lines do
       [] ->
-        [%{items: [item], base_main: item.outer_main}]
+        [%{items: [item], base_main: outer_main}]
 
       lines ->
         [line | previous] = Enum.reverse(lines)
-        next_base = line.base_main + gap + item.outer_main
+        next_base = line.base_main + gap + outer_main
 
-        case wrap == :wrap and line.items != [] and next_base > available_main do
+        case wrap != :nowrap and line.items != [] and next_base > available_main do
           true ->
-            Enum.reverse(previous) ++ [line, %{items: [item], base_main: item.outer_main}]
+            Enum.reverse(previous) ++ [line, %{items: [item], base_main: outer_main}]
 
           false ->
             Enum.reverse(previous) ++
@@ -5432,29 +7717,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp resolve_flex_line(line, available_main, constraint_available_main, gap) do
+  defp resolve_flex_line(line, available_main, constraint_available_main, gap, style) do
     item_gap_total = gap * max(length(line.items) - 1, 0)
     base_without_gap = Enum.reduce(line.items, 0.0, &(&1.outer_main + &2))
 
     free_space = available_main - base_without_gap - item_gap_total
 
+    resolved = resolve_flex_item_sizes(line.items, free_space, constraint_available_main)
+
     items =
-      line.items
-      |> resolve_flex_item_sizes(free_space, constraint_available_main)
-      |> Enum.map(fn item ->
-        case {item.main_axis, Map.get(item, :runs)} do
-          {:row, runs} when is_list(runs) ->
+      Enum.zip_with(line.items, resolved, fn original, item ->
+        case item.main_axis do
+          :row when not is_map_key(item, :image) and item.main_box != original.main_box ->
             content_width = max(item.main_box - flex_main_box_size(item.style, :row), 0.0)
-            content_height = inline_content_height(runs, content_width, item.style)
 
             cross_box =
-              resolved_content_size(
-                item.style,
-                :height,
-                Map.get(item.style, :_containing_height),
-                content_height
-              ) +
-                flex_cross_box_size(item.style, :row)
+              layout_item_content_height(item, content_width) + vertical_box_size(item.style)
 
             %{
               item
@@ -5463,14 +7741,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             }
 
           _ ->
-            item
+            resolve_flex_image_cross_size(item)
         end
       end)
 
     outer_main = Enum.reduce(items, 0.0, &(&1.outer_main + &2)) + item_gap_total
-    cross = items |> Enum.map(& &1.outer_cross) |> Enum.max(fn -> 0.0 end)
+    {items, cross} = flex_baseline_groups(items, style)
 
     %{items: items, main: outer_main, cross: cross}
+  end
+
+  defp resolve_flex_image_cross_size(item) do
+    property = if item.main_axis == :row, do: :height, else: :width
+
+    if Map.has_key?(item, :image) and Map.get(item.style, property) in [nil, :auto] do
+      main_property = if item.main_axis == :row, do: :width, else: :height
+
+      constraints =
+        if item.main_axis == :row, do: [:min_width, :max_width], else: [:min_height, :max_height]
+
+      style =
+        item.style
+        |> Map.drop(constraints)
+        |> Map.put(
+          main_property,
+          declared_size_for_border_box(item.style, main_property, item.main_box)
+        )
+
+      {width_basis, height_basis} =
+        if item.main_axis == :row, do: {nil, item.cross_basis}, else: {item.cross_basis, nil}
+
+      {width, height} = image_content_size(style, width_basis, height_basis)
+      cross = if item.main_axis == :row, do: height, else: width
+      cross_box = cross + flex_cross_box_size(item.style, item.main_axis)
+
+      %{
+        item
+        | cross_box: cross_box,
+          outer_cross: cross_box + flex_cross_margin_size(item.margin, item.main_axis)
+      }
+    else
+      item
+    end
   end
 
   defp resolve_flex_item_sizes(items, free_space, available_main) do
@@ -5597,7 +7909,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     constraint_box_size = fn property, fallback ->
       case resolved_constraint_size(item.style, property, available_main) do
         constraint when is_number(constraint) ->
-          case Map.get(item.style, :box_sizing, :content_box) do
+          case :maps.get(:box_sizing, item.style, :content_box) do
             :border_box -> max(constraint, box_size)
             :content_box -> constraint + box_size
           end
@@ -5607,7 +7919,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
     end
 
-    minimum = constraint_box_size.(minimum_property, box_size)
+    automatic_minimum =
+      if Map.get(item.style, minimum_property, :auto) in [nil, :auto] and
+           :maps.get(:overflow_x, item.style, :visible) not in [:auto, :scroll, :hidden] and
+           :maps.get(:overflow_y, item.style, :visible) not in [:auto, :scroll, :hidden] do
+        content = Map.get(item, :content_minimum, 0.0)
+        property = if item.main_axis == :row, do: :width, else: :height
+
+        specified =
+          item.style
+          |> Map.drop([minimum_property, maximum_property])
+          |> resolved_content_size(property, available_main, nil)
+
+        cross_property = if item.main_axis == :row, do: :height, else: :width
+
+        cross =
+          resolved_content_size(
+            item.style,
+            cross_property,
+            Map.get(item.style, :_containing_height),
+            nil
+          )
+
+        natural_ratio =
+          case Map.get(item, :image) do
+            %{width: width, height: height} when height > 0 -> width / height
+            _ -> nil
+          end
+
+        ratio =
+          NativeElixirPdfUtilities.Validators.CssSizingValidator.preferred_ratio(
+            item.style,
+            natural_ratio
+          )
+
+        content =
+          if is_number(cross) and is_number(ratio) do
+            transferred = ratio_content_size(item.style, cross, ratio, property)
+
+            if Map.has_key?(item, :image),
+              do: min(content, transferred),
+              else: max(content, transferred)
+          else
+            content
+          end
+
+        content = if is_number(specified), do: min(content, specified), else: content
+        maximum = constraint_box_size.(maximum_property, nil)
+        if is_number(maximum), do: min(content + box_size, maximum), else: content + box_size
+      else
+        box_size
+      end
+
+    minimum = constraint_box_size.(minimum_property, automatic_minimum)
     maximum = constraint_box_size.(maximum_property, nil)
 
     case maximum do
@@ -5630,11 +7994,81 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     %{item | main_box: main_box, outer_main: outer_main}
   end
 
-  defp flex_line_boxes(lines, style, x, y, content_width, content_height, container_flow_id) do
+  defp flex_baseline_groups(items, style) do
+    {items, groups} =
+      Enum.map_reduce(items, %{}, fn item, groups ->
+        align = flex_item_align(item, style)
+
+        auto? =
+          NativeElixirPdfUtilities.Validators.CssSizingValidator.margin_flags(item.style, :height) !=
+            {false, false}
+
+        if item.main_axis == :row and not auto? and
+             align in [:baseline, :first_baseline, :last_baseline] do
+          {first, last} = layout_item_baselines(item, item.main_box)
+          group = if align == :last_baseline, do: :last, else: :first
+          depth = item.margin.top + if(group == :last, do: last, else: first)
+          descent = item.outer_cross - depth
+          {above, below} = Map.get(groups, group, {0.0, 0.0})
+
+          {Map.put(item, :alignment_baseline, {group, depth}),
+           Map.put(groups, group, {max(above, depth), max(below, descent)})}
+        else
+          {item, groups}
+        end
+      end)
+
+    cross = Enum.reduce(items, 0.0, &max(&1.outer_cross, &2))
+
+    cross =
+      Enum.reduce(groups, cross, fn {_, {above, below}}, size -> max(size, above + below) end)
+
+    {Enum.map(items, fn item ->
+       case Map.get(item, :alignment_baseline) do
+         {group, depth} ->
+           {above, below} = Map.fetch!(groups, group)
+           Map.put(item, :alignment_baseline, {group, depth, above, below})
+
+         nil ->
+           item
+       end
+     end), cross}
+  end
+
+  # Reuse the inline atomic measurement owner for first/last flow baselines,
+  # including nested block, flex, grid and table descendants. Empty/replaced
+  # boxes synthesize their baseline at the appropriate border edge.
+  defp layout_item_baselines(item, width) do
+    if Map.has_key?(item, :image) or Map.has_key?(item, :orthogonal_node) do
+      height = Map.get(item, :cross_box, Map.get(item, :intrinsic_height))
+      {height, height}
+    else
+      display =
+        case Map.get(item.style, :display) do
+          display when display in [:flex, :inline_flex] -> :inline_flex
+          display when display in [:grid, :inline_grid] -> :inline_grid
+          display when display in [:table, :inline_table] -> :inline_table
+          _ -> :inline_block
+        end
+
+      style =
+        item.style
+        |> Map.put(:display, display)
+        |> Map.put(:width, declared_size_for_border_box(item.style, :width, width))
+
+      run =
+        item |> Map.take([:runs, :children]) |> Map.merge(%{type: :inline_block, style: style})
+
+      measured = measure_inline_block(run, width)
+      {measured._inline_first_baseline_depth, measured._inline_baseline_depth}
+    end
+  end
+
+  defp flex_cross_distribution(lines, style, content_width, content_height) do
     main_axis = flex_main_axis(style)
     cross_gap = flex_cross_gap(style)
     line_count = length(lines)
-    wrapped? = Map.get(style, :flex_wrap, :nowrap) == :wrap
+    wrapped? = :maps.get(:flex_wrap, style, :nowrap) != :nowrap
 
     {lines, cross_start, cross_gap} =
       if wrapped? do
@@ -5646,7 +8080,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         free_space = available_cross - occupied_cross
 
         {lines, free_space} =
-          if Map.get(style, :align_content, :stretch) == :stretch and free_space > 0 do
+          if :maps.get(:align_content, style, :stretch) == :stretch and free_space > 0 do
             {lines, _remaining} =
               Enum.map_reduce(Enum.with_index(lines), free_space, fn {line, index}, remaining ->
                 extra =
@@ -5668,10 +8102,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {offset, gap} =
           content_distribution(style, :align_content, free_space, cross_gap, line_count)
 
+        alignment = Map.get(style, :align_content, :none)
+
+        position =
+          case alignment do
+            {_, position} -> position
+            position -> position
+          end
+
+        physical? =
+          position in [:start, :end, :self_start, :self_end] or
+            (match?({:safe, _}, alignment) and free_space < 0)
+
+        offset =
+          if Map.get(style, :flex_wrap) == :wrap_reverse and physical?,
+            do: free_space - offset,
+            else: offset
+
         {lines, offset, gap}
       else
         {lines, 0.0, cross_gap}
       end
+
+    {lines, cross_start, cross_gap}
+  end
+
+  defp flex_line_boxes(lines, style, x, y, content_width, content_height, container_flow_metadata) do
+    main_axis = flex_main_axis(style)
+    wrapped? = :maps.get(:flex_wrap, style, :nowrap) != :nowrap
+
+    {lines, cross_start, cross_gap} =
+      flex_cross_distribution(lines, style, content_width, content_height)
 
     {lines, _cross_offset} =
       Enum.reduce(lines, {[], cross_start}, fn line, {acc, cross_offset} ->
@@ -5682,6 +8143,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             true -> resolved_content_size(style, :width, nil, line.cross)
           end
 
+        physical_cross_offset =
+          if :maps.get(:flex_wrap, style, :nowrap) == :wrap_reverse do
+            available_cross = if main_axis == :row, do: content_height, else: content_width
+            available_cross - cross_offset - line_cross
+          else
+            cross_offset
+          end
+
         positioned =
           flex_position_line(
             line,
@@ -5690,7 +8159,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             y,
             content_width,
             content_height,
-            cross_offset,
+            physical_cross_offset,
             line_cross
           )
 
@@ -5700,13 +8169,32 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     Enum.reduce_while(lines, {:ok, []}, fn item, {:ok, acc} ->
       case flex_item_boxes(item, main_axis) do
         {:ok, boxes} ->
-          tagged_boxes = tag_atomic_boxes(boxes, %{flow_id: container_flow_id})
+          tagged_boxes =
+            tag_atomic_boxes(
+              boxes,
+              Map.put(
+                container_flow_metadata,
+                :parallel_item_bounds,
+                {item.y, item.y - item.box_height}
+              )
+            )
 
           anchored_boxes =
             attach_outline_anchor(
               item,
               attach_html_target(item.style, tagged_boxes, item.x, item.y)
             )
+
+          anchored_boxes =
+            if is_map_key(style, :_reading_scope),
+              do:
+                NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.attach(
+                  anchored_boxes,
+                  style,
+                  item,
+                  :flex
+                ),
+              else: anchored_boxes
 
           {:cont, {:ok, acc ++ anchored_boxes}}
 
@@ -5811,20 +8299,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     align = if cross_auto, do: :flex_start, else: align
 
     available_cross =
-      if main_axis == :column and Map.get(style, :flex_wrap, :nowrap) == :nowrap,
+      if main_axis == :column and :maps.get(:flex_wrap, style, :nowrap) == :nowrap,
         do: content_width,
         else: line_cross
 
     cross_position =
-      if cross_auto,
-        do:
+      cond do
+        cross_auto ->
           NativeElixirPdfUtilities.Validators.CssSizingValidator.auto_margin_offset(
             item.style,
             cross_dimension,
             available_cross - item.outer_cross,
             :flow
-          ),
-        else: flex_cross_position(align, item.outer_cross, line_cross)
+          )
+
+        Map.has_key?(item, :alignment_baseline) ->
+          case item.alignment_baseline do
+            {:first, depth, above, _below} -> above - depth
+            {:last, depth, _above, below} -> line_cross - below - depth
+          end
+
+        true ->
+          box_alignment_offset(
+            align,
+            line_cross - item.outer_cross,
+            :maps.get(:flex_wrap, style, :nowrap) == :wrap_reverse
+          )
+      end
 
     case main_axis do
       :row ->
@@ -5854,20 +8355,56 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flex_item_boxes(item, main_axis) do
+    FloatLayout.with_context(fn -> layout_flex_grid_item(item, main_axis) end)
+  end
+
+  defp layout_flex_grid_item(item, main_axis) do
     style = item.style
     padding = Map.get(style, :padding, edges(0.0))
     border_widths = Map.get(style, :border_widths, edges(0.0))
 
     result =
-      case Map.get(item, :image) do
+      case Map.get(item, :orthogonal_node) do
         nil ->
-          case Map.get(item, :children) do
-            nil -> flex_text_item_boxes(item, main_axis, style, padding, border_widths)
-            children -> flex_block_item_boxes(item, style, padding, border_widths, children)
+          case :maps.get(:image, item, nil) do
+            nil ->
+              case :maps.get(:children, item, nil) do
+                nil -> flex_text_item_boxes(item, main_axis, style, padding, border_widths)
+                children -> flex_block_item_boxes(item, style, padding, border_widths, children)
+              end
+
+            image ->
+              flex_image_item_boxes(item, main_axis, style, padding, border_widths, image)
           end
 
-        image ->
-          flex_image_item_boxes(item, main_axis, style, padding, border_widths, image)
+        source ->
+          inherited =
+            Map.take(style, [:grid_template_columns, :grid_template_rows, :column_gap, :row_gap])
+
+          raw = source._writing_source
+
+          sized_item =
+            if Map.get(source.style, :_writing_parent, :horizontal_tb) == :horizontal_tb,
+              do: item,
+              else: %{item | box_width: item.box_height, box_height: item.box_width}
+
+          raw_style = Map.merge(raw.style, inherited) |> nested_flex_item_style(sized_item)
+          raw = %{raw | style: raw_style}
+
+          source = %{
+            source
+            | _writing_source: raw,
+              style:
+                raw_style
+                |> Map.put(:_writing_orthogonal, true)
+                |> Map.put(
+                  :_writing_parent,
+                  Map.get(source.style, :_writing_parent, :horizontal_tb)
+                )
+          }
+
+          with {:ok, boxes, _} <- layout_block(source, item.x, item.y, item.box_width),
+               do: {:ok, boxes}
       end
 
     bounds = %{x: item.x, top: item.y, width: item.box_width, height: item.box_height}
@@ -5878,7 +8415,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
            position_container_contents(
              %{
                style: positioned_style,
-               positioned_children: Map.get(item, :positioned_children, [])
+               positioned_children: :maps.get(:positioned_children, item, [])
              },
              boxes,
              item.y - item.box_height,
@@ -5890,7 +8427,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       boxes =
         Enum.map(boxes, &Map.delete(&1, :css_transform_border_box))
         |> then(
-          &CssTransformValidator.mark_border_box(style, &1, %{
+          &mark_box_geometry(style, &1, %{
             x: item.x,
             top: item.y,
             width: item.box_width,
@@ -5924,6 +8461,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     runs =
       case Map.fetch(item, :inline_children) do
         {:ok, children} ->
+          children = used_edge_children(children, style, max(content_width, 0.0))
           {:ok, runs} = inline_runs(children, style)
           runs
 
@@ -5932,7 +8470,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     {text_boxes, _content_height} =
-      inline_text_boxes(runs, style, content_x, content_top, max(content_width, 0.0), %{})
+      inline_text_boxes(
+        runs,
+        style,
+        content_x,
+        content_top,
+        max(content_width, 0.0),
+        layout_line_metadata(style, {:parallel_source, make_ref()})
+      )
 
     {:ok,
      case main_axis do
@@ -5942,7 +8487,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flex_block_item_boxes(item, style, padding, border_widths, children) do
-    case Map.get(style, :_fieldset, false) do
+    children =
+      used_edge_children(children, style, max(item.box_width - horizontal_box_size(style), 0.0))
+
+    case :maps.get(:_fieldset, style, false) do
       true ->
         style = nested_flex_item_style(style, item)
 
@@ -5956,20 +8504,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
              do: {:ok, boxes}
 
       false ->
-        case Map.get(style, :display) do
+        case :maps.get(:display, style, nil) do
           :list_item ->
             nested_style = nested_flex_item_style(style, item)
             node = %{type: :element, tag: "li", style: nested_style, children: children}
 
             with {:ok, boxes, _} <-
-                   layout_list_item(
-                     node,
-                     Map.get(style, :list_marker_type, :disc),
-                     1,
-                     item.x,
-                     item.y,
-                     item.box_width
-                   ) do
+                   layout_block(node, item.x, item.y, item.box_width) do
               {:ok, boxes}
             end
 
@@ -6005,7 +8546,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp nested_flex_item_style(style, item) do
     style
-    |> Map.delete(:css_transform)
+    |> Map.drop([:css_transform, :css_translate, :css_rotate, :css_scale])
     |> Map.put(:margin, edges(0.0))
     |> Map.put(:width, declared_size_for_border_box(style, :width, item.box_width))
     |> Map.put(:height, declared_size_for_border_box(style, :height, item.box_height))
@@ -6034,7 +8575,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             content_top,
             max(content_width, 0.0),
             content_height,
-            %{}
+            %{},
+            style
           )
 
         :error ->
@@ -6044,7 +8586,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             content_x,
             content_top,
             max(content_width, 0.0),
-            %{}
+            layout_line_metadata(style, {:parallel_source, make_ref()})
           )
       end
 
@@ -6068,9 +8610,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           %{
             main_axis: main_axis,
             alignment: alignment,
-            containing_height: Map.get(style, :_containing_height),
+            containing_height: :maps.get(:_containing_height, style, nil),
             height:
-              resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+              resolved_content_size(
+                style,
+                :height,
+                :maps.get(:_containing_height, style, nil),
+                nil
+              )
           }
 
         _ ->
@@ -6109,9 +8656,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           Enum.reduce(lines, 0.0, &max(&1.main, &2))
       end
 
-    if flex_main_axis(style) == :row and Map.get(style, :flex_wrap, :nowrap) == :wrap,
-      do: rounded_content_size(style, :height, Map.get(style, :_containing_height), intrinsic),
-      else: resolved_content_size(style, :height, Map.get(style, :_containing_height), intrinsic)
+    if flex_main_axis(style) == :row and :maps.get(:flex_wrap, style, :nowrap) != :nowrap,
+      do:
+        rounded_content_size(
+          style,
+          :height,
+          :maps.get(:_containing_height, style, nil),
+          intrinsic
+        ),
+      else:
+        resolved_content_size(
+          style,
+          :height,
+          :maps.get(:_containing_height, style, nil),
+          intrinsic
+        )
   end
 
   defp flex_position_available_main(main_axis, content_width, content_height) do
@@ -6124,10 +8683,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp flex_main_distribution(style, line, available_main, gap) do
     free_space = available_main - line.main
     count = length(line.items)
-    reversed = Map.get(style, :flex_direction, :row) in [:row_reverse, :column_reverse]
+    reversed = :maps.get(:flex_direction, style, :row) in [:row_reverse, :column_reverse]
     start_offset = if reversed, do: free_space, else: 0.0
 
-    case Map.get(style, :justify_content, :flex_start) do
+    case :maps.get(:justify_content, style, :flex_start) do
+      {safety, position} when safety in [:safe, :unsafe] ->
+        {box_alignment_offset({safety, position}, free_space, reversed), gap}
+
       :start ->
         {0.0, gap}
 
@@ -6159,14 +8721,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp flex_cross_position(align, item_outer_cross, line_cross) do
-    case align do
-      :flex_end -> max(line_cross - item_outer_cross, 0.0)
-      :center -> max((line_cross - item_outer_cross) / 2, 0.0)
-      _ -> 0.0
-    end
-  end
-
   defp flex_aligned_cross_box(item, align, line_cross, main_axis) do
     cross_property =
       case main_axis do
@@ -6177,7 +8731,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     # Flex stretch applies only when the computed cross size is auto.
     case {align, Map.get(item.style, cross_property)} do
       {:stretch, auto} when auto in [nil, :auto] ->
-        max(line_cross - flex_cross_margin_size(item.margin, main_axis), 0.0)
+        edges = flex_cross_box_size(item.style, main_axis)
+
+        resolved_content_size(
+          item.style,
+          cross_property,
+          line_cross,
+          max(line_cross - flex_cross_margin_size(item.margin, main_axis) - edges, 0.0)
+        ) + edges
 
       _ ->
         item.cross_box
@@ -6185,14 +8746,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flex_item_align(item, container_style) do
-    case Map.get(item.style, :align_self, :auto) do
-      :auto -> Map.get(container_style, :align_items, :stretch)
+    case :maps.get(:align_self, item.style, :auto) do
+      :auto -> :maps.get(:align_items, container_style, :stretch)
       align -> align
     end
   end
 
   defp flex_direction_items(items, style) do
-    case Map.get(style, :flex_direction, :row) do
+    case :maps.get(:flex_direction, style, :row) do
       direction when direction in [:row_reverse, :column_reverse] -> Enum.reverse(items)
       _ -> items
     end
@@ -6204,7 +8765,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         content_width
 
       :column ->
-        case resolved_content_size(style, :height, Map.get(style, :_containing_height), nil) do
+        case resolved_content_size(
+               style,
+               :height,
+               :maps.get(:_containing_height, style, nil),
+               nil
+             ) do
           height when is_number(height) ->
             height
 
@@ -6215,7 +8781,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp flex_main_axis(style) do
-    case Map.get(style, :flex_direction, :row) do
+    case :maps.get(:flex_direction, style, :row) do
       direction when direction in [:column, :column_reverse] -> :column
       _ -> :row
     end
@@ -6223,15 +8789,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp flex_main_gap(style) do
     case flex_main_axis(style) do
-      :row -> Map.get(style, :column_gap, 0.0)
-      :column -> Map.get(style, :row_gap, 0.0)
+      :row -> :maps.get(:column_gap, style, 0.0)
+      :column -> :maps.get(:row_gap, style, 0.0)
     end
   end
 
   defp flex_cross_gap(style) do
     case flex_main_axis(style) do
-      :row -> Map.get(style, :row_gap, 0.0)
-      :column -> Map.get(style, :column_gap, 0.0)
+      :row -> :maps.get(:row_gap, style, 0.0)
+      :column -> :maps.get(:column_gap, style, 0.0)
     end
   end
 
@@ -6313,20 +8879,84 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp resolved_size(style, property, available_size, default) do
-    size = resolve_size_value(Map.get(style, property), available_size, style) || default
+    style =
+      if property == :height and is_number(default) and
+           (match?(%{height: {:css_intrinsic_size, _}}, style) or
+              match?(%{min_height: {:css_intrinsic_size, _}}, style) or
+              match?(%{max_height: {:css_intrinsic_size, _}}, style)),
+         do:
+           Map.put_new(style, :_intrinsic_heights, %{
+             min_content: default,
+             max_content: default,
+             auto: default
+           }),
+         else: style
+
+    value = Map.get(style, property)
+
+    size =
+      if match?({:css_intrinsic_size, _}, value),
+        do: resolve_intrinsic_size(value, property, available_size, style, default),
+        else: resolved_size_value(value, available_size, style)
+
+    size = size || default
 
     apply_size_constraints(style, property, size, available_size)
   end
 
-  @doc "Resolves a validator-prepared CSS box content dimension with the shared min/max and box-sizing rules."
+  @doc """
+  Resolves a prepared CSS content dimension in points, applying min/max and box-sizing rules.
+
+  Returns a number, `nil` for an unresolved dimension, or
+  `{:error, {reason, diagnostic}}` when the calculation fails.
+  """
   @spec resolve_content_size(map(), :width | :height, number() | nil, number() | nil) ::
-          number() | nil
+          number() | nil | {:error, Diagnostics.detailed_error()}
   def resolve_content_size(style, property, available_size, default) do
     resolved_content_size(style, property, available_size, default)
+  catch
+    {:render_resource_limit, {:error, _} = error} -> error
   end
 
-  defp resolved_content_size(style, property, available_size, default) do
-    case {Map.get(style, :box_sizing, :content_box), property} do
+  defp editor_intrinsic_size(style, property, default) do
+    # The editor has a one-pixel caret width. Empty values and final newlines
+    # reserve one additional line without emitting any synthetic text.
+    case {style, property, default} do
+      {%{_textarea_caret_line: caret}, :height, n} when is_number(n) ->
+        n + if(caret, do: style.line_height, else: 0.0) + style._textarea_horizontal_gutter
+
+      {%{_textarea_gutter: gutter}, :width, n} when is_number(n) ->
+        max(n, @css_pixel_points) + gutter
+
+      _ ->
+        default
+    end
+  end
+
+  # Layout callers propagate sizing failures to the enclosing render operation
+  # before using a measurement in arithmetic or applying a fallback.
+  @doc false
+  @spec resolved_content_size(
+          map(),
+          :width | :height | :min_height | :max_height,
+          number() | nil,
+          number() | nil
+        ) ::
+          number() | nil
+  def resolved_content_size(style, property, available_size, default) do
+    default = editor_intrinsic_size(style, property, default)
+
+    default =
+      if property == :height and is_number(default) and
+           (is_map_key(style, :contain) or is_map_key(style, :container_type) or
+              is_map_key(style, :_html_content_skipped)) do
+        NativeElixirPdfUtilities.Validators.CssContainmentValidator.intrinsic(style, :height) ||
+          default
+      else
+        default
+      end
+
+    case {:maps.get(:box_sizing, style, :content_box), property} do
       {:border_box, :width} ->
         box_size = horizontal_box_size(style)
         default = if is_number(default), do: default + box_size, else: default
@@ -6344,7 +8974,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp resolve_size_value(value, available_size, style \\ %{}) do
+  @doc """
+  Resolves a prepared paint or layout size against its containing axis in points.
+
+  Returns a number, `nil` for an unresolved size, or
+  `{:error, {reason, diagnostic}}` when the calculation fails.
+  """
+  @spec resolve_size_value(term(), number() | nil, map()) ::
+          number() | nil | {:error, Diagnostics.detailed_error()}
+  def resolve_size_value(value, available_size, style \\ %{}) do
+    resolved_size_value(value, available_size, style)
+  catch
+    {:render_resource_limit, {:error, _} = error} -> error
+  end
+
+  @doc false
+  @spec resolved_size_value(term(), number() | nil, map()) :: number() | nil
+  def resolved_size_value(value, available_size, style \\ %{}) do
     case value do
       {:css_size_math, _} = calculation ->
         case NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(
@@ -6358,9 +9004,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
       {:min, sizes} when is_list(sizes) ->
         sizes
-        |> Enum.map(&resolve_size_value(&1, available_size, style))
-        |> Enum.reject(&is_nil/1)
-        |> Enum.min(fn -> nil end)
+        |> Enum.map(&resolved_size_value(&1, available_size, style))
+        |> then(fn sizes -> if Enum.any?(sizes, &is_nil/1), do: nil, else: Enum.min(sizes) end)
 
       {:percent, ratio} when is_number(available_size) ->
         max(available_size * ratio, 0.0)
@@ -6405,9 +9050,30 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp resolved_constraint_size(style, property, available_size) do
-    style
-    |> Map.get(property)
-    |> resolve_size_value(available_size, style)
+    value = Map.get(style, property)
+
+    if match?({:css_intrinsic_size, _}, value),
+      do: resolve_intrinsic_size(value, property, available_size, style, nil),
+      else: resolved_size_value(value, available_size, style)
+  end
+
+  defp resolve_intrinsic_size(value, property, available_size, style, default) do
+    axis =
+      if property in [:width, :min_width, :max_width],
+        do: :_intrinsic_widths,
+        else: :_intrinsic_heights
+
+    sizes = Map.get(style, axis, %{min_content: default, max_content: default, auto: default})
+
+    case NativeElixirPdfUtilities.Validators.CssIntrinsicSizingValidator.resolve(
+           value,
+           available_size,
+           sizes,
+           style
+         ) do
+      {:ok, size} -> size
+      error -> throw({:render_resource_limit, error})
+    end
   end
 
   defp apply_image_size_constraints(
@@ -6419,48 +9085,70 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          available_height,
          explicit_dimensions?
        ) do
-    case explicit_dimensions? do
-      true ->
-        {
-          apply_size_constraints(style, :width, width, available_width),
-          apply_size_constraints(style, :height, height, available_height)
-        }
+    # Dimensions have already resolved. Removing their declarations lets the
+    # common sizing owner constrain these used content sizes without applying
+    # an authored border-box size a second time.
+    constraints = Map.drop(style, [:width, :height])
 
-      false ->
-        {width, height}
-        |> scale_image_down_to_max(style, ratio, available_width, available_height)
-        |> scale_image_up_to_min(style, ratio, available_width, available_height)
-        |> then(fn {width, height} ->
-          {apply_size_constraints(style, :width, width, available_width),
-           apply_size_constraints(style, :height, height, available_height)}
-        end)
+    if explicit_dimensions? do
+      {resolved_content_size(constraints, :width, available_width, width),
+       resolved_content_size(constraints, :height, available_height, height)}
+    else
+      {width, height}
+      |> scale_image_down_to_max(style, ratio, available_width, available_height)
+      |> scale_image_up_to_min(style, ratio, available_width, available_height)
+      |> then(fn {width, height} ->
+        {resolved_content_size(constraints, :width, available_width, width),
+         resolved_content_size(constraints, :height, available_height, height)}
+      end)
     end
   end
 
-  defp scale_image_down_to_max({width, height}, style, ratio, available_width, available_height) do
-    max_width = resolved_constraint_size(style, :max_width, available_width)
-    max_height = resolved_constraint_size(style, :max_height, available_height)
+  defp image_content_constraint(style, property, available_size) do
+    value = resolved_constraint_size(style, property, available_size)
+
+    if is_number(value) and :maps.get(:box_sizing, style, nil) == :border_box do
+      edges =
+        if property in [:min_width, :max_width],
+          do: horizontal_box_size(style),
+          else: vertical_box_size(style)
+
+      max(value - edges, 0.0)
+    else
+      value
+    end
+  end
+
+  defp scale_image_down_to_max({width, _height}, style, ratio, available_width, available_height) do
+    max_width = image_content_constraint(style, :max_width, available_width)
+    max_height = image_content_constraint(style, :max_height, available_height)
+
+    transferred =
+      if is_number(max_height), do: ratio_content_size(style, max_height, ratio, :width)
 
     scale =
-      [max_image_scale(width, max_width), max_image_scale(height, max_height)]
+      [max_image_scale(width, max_width), max_image_scale(width, transferred)]
       |> Enum.reject(&is_nil/1)
       |> Enum.min(fn -> 1.0 end)
       |> min(1.0)
 
-    {width * scale, HtmlValidator.aspect_ratio_dimension(width * scale, ratio, :height, :layout)}
+    {width * scale, ratio_content_size(style, width * scale, ratio, :height)}
   end
 
-  defp scale_image_up_to_min({width, height}, style, ratio, available_width, available_height) do
-    min_width = resolved_constraint_size(style, :min_width, available_width)
-    min_height = resolved_constraint_size(style, :min_height, available_height)
+  defp scale_image_up_to_min({width, _height}, style, ratio, available_width, available_height) do
+    min_width = image_content_constraint(style, :min_width, available_width)
+    min_height = image_content_constraint(style, :min_height, available_height)
+
+    transferred =
+      if is_number(min_height), do: ratio_content_size(style, min_height, ratio, :width)
 
     scale =
-      [min_image_scale(width, min_width), min_image_scale(height, min_height)]
+      [min_image_scale(width, min_width), min_image_scale(width, transferred)]
       |> Enum.reject(&is_nil/1)
       |> Enum.max(fn -> 1.0 end)
       |> max(1.0)
 
-    {width * scale, HtmlValidator.aspect_ratio_dimension(width * scale, ratio, :height, :layout)}
+    {width * scale, ratio_content_size(style, width * scale, ratio, :height)}
   end
 
   defp max_image_scale(size, constraint) do
@@ -6496,18 +9184,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_table(style, children, x, y, width) do
-    margin = Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
-    collapsed? = Map.get(style, :border_collapse, :separate) == :collapse
+    margin = Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
+    collapsed? = :maps.get(:border_collapse, style, :separate) == :collapse
     box_x = x + margin.left
     box_top = y - margin.top
     available_width = width - margin.left - margin.right
 
     box_width =
-      case Map.get(style, :width) do
+      case :maps.get(:width, style, nil) do
         declared when not is_nil(declared) ->
           declared_width = resolved_size(style, :width, width, available_width)
 
-          if not collapsed? and Map.get(style, :box_sizing, :content_box) == :content_box,
+          if not collapsed? and :maps.get(:box_sizing, style, :content_box) == :content_box,
             do: declared_width + horizontal_box_size(style),
             else: declared_width
 
@@ -6636,9 +9324,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           rows,
           columns,
           content_width,
-          Map.get(style, :border_collapse, :separate),
+          :maps.get(:border_collapse, style, :separate),
           Map.get(style, :border_spacing, {1.5, 1.5}),
-          Map.get(style, :table_layout, :auto),
+          :maps.get(:table_layout, style, :auto),
           shared_edges
         )
 
@@ -6648,11 +9336,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         Map.put(
           tracks,
           :baseline_policy,
-          HtmlTableValidator.baseline_policy(Map.get(style, :_table_atomic_context, false))
+          HtmlTableValidator.baseline_policy(:maps.get(:_table_atomic_context, style, false))
         )
 
       tracks =
-        case Map.get(style, :_measure_inline_baseline) do
+        case :maps.get(:_measure_inline_baseline, style, nil) do
           reference when is_reference(reference) ->
             Map.put(tracks, :baseline_reference, reference)
 
@@ -6660,11 +9348,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             tracks
         end
 
+      visibility = NativeElixirPdfUtilities.HtmlToPdf.TableVisibility.prepare(tracks, columns)
+
       box_width =
-        max(box_width, tracks.width + insets.left + insets.right + padding.left + padding.right)
+        max(box_width, tracks.width + insets.left + insets.right + padding.left + padding.right) -
+          if(visibility, do: visibility.width, else: 0.0)
+
+      tracks = if visibility, do: Map.put(tracks, :visibility_collapse, visibility), else: tracks
 
       offset =
-        case Map.get(style, :margin_inline_auto) do
+        case :maps.get(:margin_inline_auto, style, nil) do
           %{left: true, right: true} -> max(available_width - box_width, 0.0) / 2
           %{left: true, right: false} -> max(available_width - box_width, 0.0)
           _ -> 0.0
@@ -6683,7 +9376,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                content_x,
                rows_top,
                table_id,
-               Map.get(style, :border_collapse, :separate),
+               :maps.get(:border_collapse, style, :separate),
                available_height
              ) do
         bottom = content_bottom - padding.bottom - insets.bottom
@@ -6696,7 +9389,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             bottom,
             box_width,
             box_height,
-            Map.get(style, :border_collapse, :separate),
+            :maps.get(:border_collapse, style, :separate),
             Map.merge(table_metadata, %{flow_id: table_id, table_id: table_id})
           )
 
@@ -6735,8 +9428,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
                     {borders, content} =
                       Enum.split_with(row.boxes, fn box ->
-                        Map.get(box, :role) == :table_border and
-                          Map.get(box, :table_id) == table_id
+                        :maps.get(:role, box, nil) == :table_border and
+                          :maps.get(:table_id, box, nil) == table_id
                       end)
 
                     content ++ outlines ++ borders
@@ -6754,12 +9447,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
           with {:ok, boxes, final_y} <- result do
             boxes =
-              case Map.get(style, :_measure_table_reference) do
+              case :maps.get(:_measure_table_reference, style, nil) do
                 reference when is_reference(reference) ->
                   # The private extent marker is removed by the Math adapter.
                   # Keep semantic target carriers on the source owner's paint.
                   boxes = attach_html_target(style, boxes, box_x, box_top)
-                  HtmlValidator.reserve_render_resource(:max_table_grid_work, 1, :layout)
+                  HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
 
                   [
                     %{
@@ -6780,7 +9473,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               end
 
             {:ok,
-             CssTransformValidator.mark_border_box(style, boxes, %{
+             mark_box_geometry(style, boxes, %{
                x: box_x,
                top: box_top,
                width: box_width,
@@ -6795,11 +9488,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # A table exports its row baselines, excluding caption and cell line markers.
   # The synthetic markers belong only to the current measurement identity.
   defp mark_table_flow_baselines(boxes, fragments, style) do
-    case Map.get(style, :_measure_inline_baseline) do
+    case :maps.get(:_measure_inline_baseline, style, nil) do
       reference when is_reference(reference) ->
         if reference == Process.get({__MODULE__, :baseline_measurement}) and fragments != [] do
           HtmlValidator.reserve_render_resource(
-            :max_table_grid_work,
+            :max_work,
             3 * length(boxes) + 2 * length(fragments),
             :layout
           )
@@ -6843,6 +9536,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           style
           |> Map.put(:background_color, nil)
           |> Map.put(:background_image, nil)
+          |> Map.delete(:background_images)
           |> background_box(x, y, width, height)
           |> tag_boxes(metadata)
           |> Enum.map(
@@ -6868,7 +9562,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     caption =
       Enum.find(children, fn child ->
         match?(%{style: %{display: :table_caption}}, child) and
-          Map.get(child.style, :caption_side, :top) == side
+          :maps.get(:caption_side, child.style, :top) == side
       end)
 
     case caption do
@@ -6890,7 +9584,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           boxes =
             Enum.map(boxes, fn box ->
               box =
-                case Map.get(box, :flow_id) do
+                case :maps.get(:flow_id, box, nil) do
                   {:block, ^x, ^y} -> Map.put(box, :flow_id, {:table_caption, table_id})
                   _ -> box
                 end
@@ -6928,7 +9622,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               # The validator's empty edge result has no visible or hidden
               # candidates. Retain zero border geometry without paint metadata.
               HtmlValidator.reserve_render_resource(
-                :max_table_grid_work,
+                :max_work,
                 length(grid_rows),
                 :layout
               )
@@ -6936,7 +9630,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               Enum.map(grid_rows, fn row ->
                 # Each cell issues a zero-edge map, style, cell and placement.
                 HtmlValidator.reserve_render_resource(
-                  :max_table_grid_work,
+                  :max_work,
                   4 * length(row.cells),
                   :layout
                 )
@@ -6964,7 +9658,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     cell = placement.cell
 
                     HtmlValidator.reserve_render_resource(
-                      :max_table_grid_work,
+                      :max_work,
                       2 * (placement.colspan + placement.rowspan),
                       :layout
                     )
@@ -7024,7 +9718,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                              key: key,
                              paint:
                                candidate.owner == {row_index, placement.column, side} and
-                                 not Map.get(candidate, :outline, false)
+                                 not :maps.get(:outline, candidate, false)
                            })
                          end)}
                       end)
@@ -7106,11 +9800,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                  vertical_spacing,
                  available_height,
                  border_collapse,
-                 Map.get(tracks, :baseline_reference),
+                 :maps.get(:baseline_reference, tracks, nil),
                  tracks.baseline_policy
                ) do
           HtmlValidator.reserve_render_resource(
-            :max_table_grid_work,
+            :max_work,
             3 * length(row_baselines),
             :layout
           )
@@ -7191,7 +9885,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   baseline_offsets,
                   band_plans,
                   cell_backgrounds,
-                  y - vertical_spacing
+                  y - vertical_spacing,
+                  :maps.get(:visibility_collapse, tracks, nil)
                 )
 
               carried = Map.get(pending, index, []) |> tag_atomic_boxes(metadata)
@@ -7219,7 +9914,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               row_boxes = carried_backgrounds ++ row_backgrounds ++ carried_content ++ row_content
 
               row_boxes =
-                CssTransformValidator.mark_border_box(row.row.style, row_boxes, %{
+                mark_box_geometry(row.row.style, row_boxes, %{
                   x: x,
                   top: current_y,
                   width: row_width,
@@ -7264,7 +9959,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                pending}
             end)
 
-          {:ok, Enum.reverse(boxes), next_y, Enum.reverse(fragments)}
+          case :maps.get(:visibility_collapse, tracks, nil) do
+            nil ->
+              {:ok, Enum.reverse(boxes), next_y, Enum.reverse(fragments)}
+
+            plan ->
+              {boxes, next_y, fragments} =
+                NativeElixirPdfUtilities.HtmlToPdf.TableVisibility.collapse(
+                  Enum.reverse(fragments),
+                  vertical_spacing,
+                  plan,
+                  x,
+                  next_y
+                )
+
+              {:ok, boxes, next_y, fragments}
+          end
         end
     end
   end
@@ -7289,7 +9999,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          baseline_offsets,
          band_plans,
          cell_backgrounds,
-         grid_top
+         grid_top,
+         visibility_plan
        ) do
     row_height = Enum.at(row_heights, index)
 
@@ -7392,8 +10103,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               Map.get(baseline_offsets, {index, column}, 0.0)
             )
 
+          cell_boxes =
+            if visibility_plan != nil and
+                 Enum.all?(
+                   column..(column + colspan - 1),
+                   &MapSet.member?(visibility_plan.collapsed_columns, &1)
+                 ) do
+              Enum.map(
+                cell_boxes,
+                &NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(&1, %{_force_hidden: true})
+              )
+            else
+              cell_boxes
+            end
+
           parent_backgrounds =
-            case cell_backgrounds do
+            case if(Map.get(cell.style, :_empty_cell_hidden, false),
+                   do: nil,
+                   else: cell_backgrounds
+                 ) do
               nil ->
                 []
 
@@ -7413,7 +10141,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
                       colors =
                         css_background_box(
-                          Map.put(layer_style, :background_image, nil),
+                          Map.delete(
+                            Map.put(layer_style, :background_image, nil),
+                            :background_images
+                          ),
                           clip.x,
                           clip.y,
                           clip.width,
@@ -7445,15 +10176,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
             bands ->
               cell_boxes =
-                case HtmlTableValidator.prepare_cell_fields(
-                       cell_boxes,
-                       %{x: cell_x, y: y - cell_height, width: cell_width, height: cell_height},
-                       ResourceContext.current(),
-                       NativeElixirPdfUtilities.Validators.HtmlFormValidator.layout_mode()
-                     ) do
-                  {:ok, boxes} -> boxes
-                  {:error, _} = failure -> throw({:render_resource_limit, failure})
-                end
+                HtmlTableValidator.prepare_cell_fields(
+                  cell_boxes,
+                  %{x: cell_x, y: y - cell_height, width: cell_width, height: cell_height},
+                  ResourceContext.current(),
+                  NativeElixirPdfUtilities.Validators.HtmlFormValidator.layout_mode()
+                )
+                |> layout_value()
 
               clips =
                 case HtmlTableValidator.prepare_cell_band_paint(cell_boxes, bands, y) do
@@ -7540,8 +10269,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     boxes = attach_html_target(group_style || %{}, boxes, x, y)
 
-    if Map.get(style, :position, :static) == :relative or
-         Map.get(row, :positioned_children, []) != [] do
+    if :maps.get(:position, style, :static) == :relative or
+         :maps.get(:positioned_children, row, []) != [] do
       row_x = x + horizontal_spacing
       row_width = Enum.sum(column_widths) + horizontal_spacing * max(length(column_widths) - 1, 0)
       bounds = %{x: row_x, top: y, width: row_width, height: row_height}
@@ -7560,7 +10289,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # to the table layer. A spanning cell covers its internal column spacing.
   defp table_part_background_boxes(style, cells, x, y, widths, height, spacing, metadata, role) do
     if style == nil or
-         (Map.get(style, :background_color) == nil and Map.get(style, :background_image) == nil) do
+         (:maps.get(:background_color, style, nil) == nil and
+            :maps.get(:background_image, style, nil) == nil and
+            not Map.has_key?(style, :background_images)) do
       []
     else
       row_width = Enum.sum(widths) + spacing * (length(widths) + 1)
@@ -7570,7 +10301,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           widths == [] ->
             []
 
-          spacing == 0 ->
+          spacing == 0 and
+              not Enum.any?(cells, &Map.get(&1.cell.style, :_empty_cell_hidden, false)) ->
             [{0.0, row_width}]
 
           true ->
@@ -7583,7 +10315,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 )
               end)
 
-            cells = Enum.map(cells, &{&1.column, &1.colspan})
+            cells =
+              cells
+              |> Enum.reject(&Map.get(&1.cell.style, :_empty_cell_hidden, false))
+              |> Enum.map(&{&1.column, &1.colspan})
 
             empty_tracks =
               for index <- 0..(length(widths) - 1),
@@ -7659,7 +10394,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       content_height = content_top - content_bottom
 
       vertical_offset =
-        if Map.get(style, :vertical_align, :middle) == :baseline,
+        if :maps.get(:vertical_align, style, :middle) == :baseline,
           do: baseline_offset,
           else: table_cell_vertical_offset(style, content_area_height, content_height)
 
@@ -7676,8 +10411,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           height: max(height - border_widths.top - border_widths.bottom, 0.0)
         })
 
+      surface_style =
+        if Map.get(style, :_empty_cell_hidden, false),
+          do:
+            style
+            |> Map.put(:background_color, nil)
+            |> Map.put(:background_image, nil)
+            |> Map.delete(:background_images)
+            |> Map.put(:border_widths, edges(0.0)),
+          else: style
+
       cell_box =
-        table_cell_background_box(style, x, y - height, width, height, border_collapse)
+        table_cell_background_box(surface_style, x, y - height, width, height, border_collapse)
         |> tag_boxes(row_metadata)
         |> Enum.map(fn box ->
           box
@@ -7724,7 +10469,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                %{x: x, top: y, width: width, height: height}
              ) do
         boxes =
-          CssTransformValidator.mark_border_box(style, boxes, %{
+          mark_box_geometry(style, boxes, %{
             x: x,
             top: y,
             width: width,
@@ -7761,7 +10506,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          height,
          border_collapse
        ) do
-    case {border_collapse, Map.get(style, :_collapsed_border_segments)} do
+    case {border_collapse, :maps.get(:_collapsed_border_segments, style, nil)} do
       {:collapse, nil} ->
         []
 
@@ -7879,7 +10624,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp table_cell_vertical_offset(style, content_area_height, content_height) do
     extra_space = max(content_area_height - content_height, 0.0)
 
-    case Map.get(style, :vertical_align, :middle) do
+    case :maps.get(:vertical_align, style, :middle) do
       :bottom -> extra_space
       :middle -> extra_space / 2
       _ -> 0.0
@@ -7900,16 +10645,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
          table_width,
          table_layout,
          border_collapse,
-         horizontal_spacing
+         horizontal_spacing,
+         size_kind \\ :used
        ) do
-    HtmlValidator.reserve_render_resource(:max_table_grid_work, column_count, :layout)
+    {rows, columns} =
+      if size_kind == :used do
+        {rows, columns}
+      else
+        {Enum.map(rows, fn row ->
+           %{
+             row
+             | cells:
+                 Enum.map(row.cells, fn placement ->
+                   cell = placement.cell
+
+                   style =
+                     if match?({:percent, _}, :maps.get(:width, cell.style, nil)),
+                       do: Map.delete(cell.style, :width),
+                       else: cell.style
+
+                   %{placement | cell: %{cell | style: style}}
+                 end)
+           }
+         end),
+         Enum.map(columns, fn column ->
+           if match?({:percent, _}, column.width), do: %{column | width: nil}, else: column
+         end)}
+      end
+
+    HtmlValidator.reserve_render_resource(:max_work, column_count, :layout)
 
     column_preferred =
       columns
       |> Enum.take(column_count)
       |> Enum.with_index()
       |> Map.new(fn {column, index} ->
-        {index, table_column_preferred_width(Map.get(column, :width), table_width)}
+        {index, table_column_preferred_width(:maps.get(:width, column, nil), table_width)}
       end)
 
     width_rows = if table_layout == :fixed, do: Enum.take(rows, 1), else: rows
@@ -7962,7 +10733,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         Enum.reduce(cells, widths, fn
           %{cell: cell, column: index, colspan: colspan}, acc ->
             preferred_width =
-              case {table_layout, colspan, Map.get(cell.style, :width)} do
+              case {table_layout, colspan, :maps.get(:width, cell.style, nil)} do
                 {:auto, colspan, width} when colspan > 1 and width in [nil, :auto] ->
                   nil
 
@@ -7998,7 +10769,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               preferred_width ->
                 share = preferred_width / colspan
 
-                HtmlValidator.reserve_render_resource(:max_table_grid_work, colspan, :layout)
+                HtmlValidator.reserve_render_resource(:max_work, colspan, :layout)
 
                 Enum.reduce(index..(index + colspan - 1), acc, fn column, column_acc ->
                   width =
@@ -8028,7 +10799,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         |> Enum.sort_by(&{&1.colspan, &1.column})
         |> Enum.reduce({minimum, preferred}, fn %{cell: cell, column: index, colspan: span},
                                                 {minimum, preferred} ->
-          HtmlValidator.reserve_render_resource(:max_table_grid_work, span, :layout)
+          HtmlValidator.reserve_render_resource(:max_work, span, :layout)
           span_minimum = Enum.map(index..(index + span - 1), &Map.get(minimum, &1, 0.0))
 
           span_preferred =
@@ -8093,94 +10864,104 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     # CSS width is a lower bound when indivisible cell contents require more.
     table_width = max(table_width, Enum.sum(minimum))
 
-    fixed_total = preferred |> Enum.reject(&is_nil/1) |> Enum.sum()
-    flexible_count = Enum.count(preferred, &is_nil/1)
+    if size_kind != :used do
+      if size_kind == :min_content,
+        do: minimum,
+        else:
+          Enum.zip_with(preferred, minimum, fn value, minimum -> max(value || 0.0, minimum) end)
+    else
+      fixed_total = preferred |> Enum.reject(&is_nil/1) |> Enum.sum()
+      flexible_count = Enum.count(preferred, &is_nil/1)
 
-    widths =
-      cond do
-        table_layout == :fixed and fixed_total > table_width and fixed_total > 0 ->
-          Enum.map(preferred, fn
-            nil -> 0.0
-            width -> width / fixed_total * table_width
-          end)
-
-        table_layout == :fixed and flexible_count > 0 ->
-          flexible_width = max((table_width - fixed_total) / flexible_count, 0.0)
-          Enum.map(preferred, fn width -> width || flexible_width end)
-
-        table_layout == :fixed and column_count > 0 ->
-          extra_width = max((table_width - fixed_total) / column_count, 0.0)
-          Enum.map(preferred, &(&1 + extra_width))
-
-        fixed_total > table_width and fixed_total > 0 and percentage_total <= 0 ->
-          Enum.map(preferred, &(&1 || 0.0))
-
-        fixed_total > table_width and fixed_total > 0 ->
-          preferred
-          |> Enum.map(&(&1 || 0.0))
-          |> shrink_largest_columns(List.duplicate(0.0, column_count), fixed_total - table_width)
-
-        flexible_count > 0 ->
-          fixed_widths =
-            preferred
-            |> Enum.zip(minimum)
-            |> Enum.map(fn
-              {nil, _minimum} -> nil
-              {width, minimum} -> max(width, minimum)
+      widths =
+        cond do
+          table_layout == :fixed and fixed_total > table_width and fixed_total > 0 ->
+            Enum.map(preferred, fn
+              nil -> 0.0
+              width -> width / fixed_total * table_width
             end)
 
-          fixed_total = fixed_widths |> Enum.reject(&is_nil/1) |> Enum.sum()
-          flexible_width = max((table_width - fixed_total) / flexible_count, 0.0)
+          table_layout == :fixed and flexible_count > 0 ->
+            flexible_width = max((table_width - fixed_total) / flexible_count, 0.0)
+            Enum.map(preferred, fn width -> width || flexible_width end)
 
-          fixed_widths
-          |> Enum.zip(minimum)
-          |> Enum.map(fn
-            {nil, minimum} -> max(flexible_width, minimum)
-            {width, _minimum} -> width
-          end)
+          table_layout == :fixed and column_count > 0 ->
+            extra_width = max((table_width - fixed_total) / column_count, 0.0)
+            Enum.map(preferred, &(&1 + extra_width))
 
-        fixed_total == 0 ->
-          List.duplicate(table_width / column_count, column_count)
+          fixed_total > table_width and fixed_total > 0 and percentage_total <= 0 ->
+            Enum.map(preferred, &(&1 || 0.0))
 
-        true ->
-          explicit_count = MapSet.size(explicitly_sized_columns)
-          automatic_count = column_count - explicit_count
+          fixed_total > table_width and fixed_total > 0 ->
+            preferred
+            |> Enum.map(&(&1 || 0.0))
+            |> shrink_largest_columns(
+              List.duplicate(0.0, column_count),
+              fixed_total - table_width
+            )
 
-          if automatic_count > 0 and explicit_count > 0 do
-            automatic_total =
+          flexible_count > 0 ->
+            fixed_widths =
               preferred
-              |> Enum.with_index()
-              |> Enum.reduce(0.0, fn {width, index}, total ->
-                if MapSet.member?(explicitly_sized_columns, index),
-                  do: total,
-                  else: total + (width || 0.0)
+              |> Enum.zip(minimum)
+              |> Enum.map(fn
+                {nil, _minimum} -> nil
+                {width, minimum} -> max(width, minimum)
               end)
 
-            extra = table_width - fixed_total
+            fixed_total = fixed_widths |> Enum.reject(&is_nil/1) |> Enum.sum()
+            flexible_width = max((table_width - fixed_total) / flexible_count, 0.0)
 
-            Enum.with_index(preferred, fn width, index ->
-              width = width || 0.0
-
-              if MapSet.member?(explicitly_sized_columns, index) do
-                width
-              else
-                share =
-                  if automatic_total > 0, do: width / automatic_total, else: 1 / automatic_count
-
-                width + extra * share
-              end
+            fixed_widths
+            |> Enum.zip(minimum)
+            |> Enum.map(fn
+              {nil, minimum} -> max(flexible_width, minimum)
+              {width, _minimum} -> width
             end)
-          else
-            Enum.map(preferred, &((&1 || 0.0) / fixed_total * table_width))
-          end
-      end
 
-    if table_layout == :fixed do
-      widths
-    else
-      widths
-      |> Enum.zip_with(minimum, &max/2)
-      |> shrink_columns_to_width(minimum, table_width)
+          fixed_total == 0 ->
+            List.duplicate(table_width / column_count, column_count)
+
+          true ->
+            explicit_count = MapSet.size(explicitly_sized_columns)
+            automatic_count = column_count - explicit_count
+
+            if automatic_count > 0 and explicit_count > 0 do
+              automatic_total =
+                preferred
+                |> Enum.with_index()
+                |> Enum.reduce(0.0, fn {width, index}, total ->
+                  if MapSet.member?(explicitly_sized_columns, index),
+                    do: total,
+                    else: total + (width || 0.0)
+                end)
+
+              extra = table_width - fixed_total
+
+              Enum.with_index(preferred, fn width, index ->
+                width = width || 0.0
+
+                if MapSet.member?(explicitly_sized_columns, index) do
+                  width
+                else
+                  share =
+                    if automatic_total > 0, do: width / automatic_total, else: 1 / automatic_count
+
+                  width + extra * share
+                end
+              end)
+            else
+              Enum.map(preferred, &((&1 || 0.0) / fixed_total * table_width))
+            end
+        end
+
+      if table_layout == :fixed do
+        widths
+      else
+        widths
+        |> Enum.zip_with(minimum, &max/2)
+        |> shrink_columns_to_width(minimum, table_width)
+      end
     end
   end
 
@@ -8229,7 +11010,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     padding = Map.get(style, :padding, edges(0.0))
 
     border_widths =
-      case Map.get(style, :_collapsed_borders) do
+      case :maps.get(:_collapsed_borders, style, nil) do
         nil -> Map.get(style, :border_widths, edges(0.0))
         borders -> Map.new(borders, fn {edge, value} -> {edge, value / 2} end)
       end
@@ -8333,11 +11114,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     plan = inline_display_plan(text, style, break_after?)
 
     text =
-      if Map.get(style, :white_space) in [:nowrap, :pre, :break_spaces],
+      if :maps.get(:white_space, style, nil) in [:nowrap, :pre, :break_spaces],
         do: plan.text,
         else: HtmlValidator.trim_ascii_whitespace(plan.text)
 
-    prepared_text_width(text, style)
+    if String.contains?(text, "\t") do
+      [line] = append_wrapped_inline_text([[]], %{text: text, style: style}, nil)
+      inline_line_width(line, nil)
+    else
+      prepared_text_width(text, style)
+    end
   end
 
   defp intrinsic_break_width(chunks) do
@@ -8350,7 +11136,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       # Atomic boxes retain their actual outer advance at the following break;
       # their empty source text is not a substitute for their intrinsic size.
       advance =
-        if Map.get(run, :type) in [:inline_block, :inline_image],
+        if :maps.get(:type, run, nil) in [:inline_block, :inline_image],
           do: inline_run_width(run, nil),
           else: intrinsic_text_width(run.text, run.style, index == last)
 
@@ -8590,7 +11376,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             Enum.reduce(row.cells, current, fn placement, current ->
               cell = placement.cell
 
-              if Map.get(cell.style, :vertical_align, :middle) == :baseline and
+              if :maps.get(:vertical_align, cell.style, :middle) == :baseline and
                    HtmlTableValidator.allocation_dependent_baseline?(cell) do
                 width =
                   table_cell_width(
@@ -8604,9 +11390,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   Enum.sum(Enum.slice(heights, index, placement.rowspan)) +
                     vertical_spacing * (placement.rowspan - 1)
 
-                {:ok, metric} =
+                metric =
                   table_cell_height(cell, width, border_collapse, true, height)
-                  |> propagate_error()
+                  |> layout_value()
 
                 key = {index, placement.column}
 
@@ -8765,7 +11551,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp stretch_table_row_group_heights(rows, heights, available_height, vertical_spacing) do
-    HtmlValidator.reserve_render_resource(:max_table_grid_work, length(rows), :layout)
+    HtmlValidator.reserve_render_resource(:max_work, length(rows), :layout)
 
     adjusted =
       Enum.zip(rows, heights)
@@ -8867,6 +11653,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     previous = Process.get(key)
     reference = if measure_baseline, do: make_ref(), else: nil
 
+    children = used_edge_children(children, style, content_width)
+    style = Map.delete(style, :_percentage_edge_children)
+
     measured_children =
       if measure_baseline, do: inline_baseline_children(children, reference), else: children
 
@@ -8965,24 +11754,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     |> Enum.max(fn -> 0.0 end)
   end
 
-  # Cell source lines retain their own paragraph identity beneath atomic row paint.
-  defp table_cell_line_metadata(style, x, y) do
+  # Parallel and table source lines retain their paragraph identity beneath owner paint.
+  defp layout_line_metadata(style, identity) do
     %{
-      flow_id: {:table_cell_source, x, y},
+      flow_id: identity,
       fragment_lines: true,
-      orphans: Map.get(style, :orphans, 2),
-      widows: Map.get(style, :widows, 2),
-      break_inside: Map.get(style, :break_inside, :auto)
+      orphans: :maps.get(:orphans, style, 2),
+      widows: :maps.get(:widows, style, 2),
+      break_inside: :maps.get(:break_inside, style, :auto)
     }
   end
 
   defp layout_table_cell_content(children, style, x, y, width, available_height) do
-    case inline_runs(children, style) do
+    children = used_edge_children(children, style, width)
+
+    case if(NativeElixirPdfUtilities.HtmlToPdf.ColumnLayout.enabled?(style),
+           do: :columns,
+           else: inline_runs(children, style)
+         ) do
+      :columns ->
+        with {:ok, boxes, height} <-
+               layout_block_content(
+                 children,
+                 style,
+                 x,
+                 y,
+                 width,
+                 layout_line_metadata(style, {:table_cell_source, x, y})
+               ),
+             do: {:ok, boxes, y - height}
+
       {:ok, runs} ->
         runs = Enum.map(runs, &Map.put(&1, :_table_text, true))
 
         {boxes, content_height} =
-          inline_text_boxes(runs, style, x, y, width, table_cell_line_metadata(style, x, y))
+          inline_text_boxes(
+            runs,
+            style,
+            x,
+            y,
+            width,
+            layout_line_metadata(style, {:table_cell_source, x, y})
+          )
 
         {:ok, boxes, y - content_height}
 
@@ -9045,7 +11858,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp layout_table_cell_block(child, style, x, y, width, available_height) do
     case child do
       %{type: :inline_flow, children: children} ->
-        layout_inline_flow(children, style, x, y, width, table_cell_line_metadata(style, x, y))
+        layout_inline_flow(
+          children,
+          style,
+          x,
+          y,
+          width,
+          layout_line_metadata(style, {:table_cell_source, x, y})
+        )
 
       _ ->
         child_style = Map.fetch!(child, :style)
@@ -9076,21 +11896,67 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp aligned_text_x(runs, style, x, width) do
-    text_width =
-      Enum.reduce(runs, 0.0, fn run, acc ->
-        acc + inline_fragment_advance(run, width)
-      end)
+  defp aligned_text_x(runs, style, x, width, last_line? \\ true) do
+    {hang_start, hang_end} =
+      NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.hanging_edges(
+        runs,
+        width,
+        &inline_fragment_advance(&1, width)
+      )
 
-    case Map.get(style, :text_align, :left) do
-      :center -> x + max((width - text_width) / 2, 0.0)
-      :right -> x + max(width - text_width, 0.0)
-      _ -> x
+    left_hang = if :maps.get(:direction, style, :ltr) == :rtl, do: hang_end, else: hang_start
+    x = x - left_hang
+
+    alignment =
+      NativeElixirPdfUtilities.Validators.CssTextSpacingValidator.alignment(
+        style,
+        last_line? or Enum.any?(runs, &Map.get(&1, :_forced_line_end, false))
+      )
+
+    alignment =
+      case runs do
+        [%{_line_alignment: alignment} | _] -> alignment
+        _ -> alignment
+      end
+
+    case runs do
+      [%{_overflow_line_offset: offset} | _] ->
+        x + offset
+
+      _ ->
+        case alignment do
+          alignment when alignment in [:center, :right] ->
+            text_width =
+              NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.alignment_width(
+                runs,
+                width,
+                last_line?,
+                fn runs ->
+                  Enum.reduce(runs, 0.0, fn run, total ->
+                    total + inline_fragment_advance(run, width)
+                  end)
+                end
+              ) - hang_start - hang_end
+
+            if alignment == :center do
+              offset = (width - text_width) / 2
+
+              if :maps.get(:_math_element, style, nil) == {:mathml, "mtd"} and
+                   :maps.get(:_text_align_initial, style, false),
+                 do: x + max(offset, 0.0),
+                 else: x + offset
+            else
+              x + width - text_width
+            end
+
+          _ ->
+            x
+        end
     end
   end
 
   defp layout_list(style, children, x, y, width) do
-    margin = Map.get(style, :margin, edges(0.0, 0.0, Map.get(style, :margin_after, 0.0), 0.0))
+    margin = Map.get(style, :margin, edges(0.0, 0.0, :maps.get(:margin_after, style, 0.0), 0.0))
     padding = Map.get(style, :padding, edges(0.0))
     border_widths = Map.get(style, :border_widths, edges(0.0))
     box_x = x + margin.left
@@ -9111,7 +11977,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     case layout_list_items(
            children,
-           Map.fetch!(style, :list_marker_type),
+           style,
            content_x,
            content_top,
            content_width
@@ -9128,7 +11994,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         boxes =
           fragment_block_paints(background_box, item_boxes, style, box_x, box_top, box_height)
           |> then(
-            &CssTransformValidator.mark_border_box(style, &1, %{
+            &mark_box_geometry(style, &1, %{
               x: box_x,
               top: box_top,
               width: box_width,
@@ -9143,12 +12009,45 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp layout_list_items(children, marker_type, x, y, width) do
+  defp layout_list_items(children, style, x, y, width) do
+    marker_type = Map.fetch!(style, :list_marker_type)
+
+    {children, _next} =
+      Enum.map_reduce(children, 1, fn child, index ->
+        case child do
+          %{style: %{display: :list_item} = item_style} ->
+            {markers, _gap} =
+              NativeElixirPdfUtilities.HtmlToPdf.ListMarker.nodes(
+                item_style,
+                text_style(item_style),
+                marker_type,
+                index
+              )
+
+            {%{child | style: Map.put(item_style, :_list_marker, markers)}, index + 1}
+
+          %{style: %{_list_marker: _}} ->
+            {child, index + 1}
+
+          _ ->
+            {child, index}
+        end
+      end)
+
     result =
       children
-      |> Enum.with_index(1)
-      |> Enum.reduce_while({:ok, [], y}, fn {child, index}, {:ok, boxes, current_y} ->
-        case layout_list_item(child, marker_type, index, x, current_y, width) do
+      |> group_inline_flow_children(Map.get(style, :_inline_available_height))
+      |> Enum.reduce_while({:ok, [], y}, fn child, {:ok, boxes, current_y} ->
+        placement =
+          case child do
+            %{type: :inline_flow, children: inline} ->
+              layout_inline_flow(inline, style, x, current_y, width)
+
+            _ ->
+              layout_block(child, x, current_y, width)
+          end
+
+        case placement do
           {:ok, item_boxes, next_y} -> {:cont, {:ok, Enum.reverse(item_boxes, boxes), next_y}}
           {:error, reason} -> {:halt, {:error, reason}}
         end
@@ -9161,214 +12060,733 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp layout_list_item(item, marker_type, index, x, y, width) do
-    case item do
-      %{type: :element, style: %{display: :list_item} = style, children: children} ->
-        markers = Map.get(style, :_list_marker, [])
-        content = children
-        marker_style = text_style(style)
+    %{style: style, children: children} = item
+    content = children
+    marker_style = text_style(style)
 
-        markers =
-          if markers == [] do
-            text = CounterStyle.marker(Map.get(style, :list_marker_type, marker_type), index)
-            if text == "", do: [], else: [%{type: :text, text: text, style: marker_style}]
-          else
-            markers
-          end
+    {markers, gap} =
+      NativeElixirPdfUtilities.HtmlToPdf.ListMarker.nodes(
+        style,
+        marker_style,
+        marker_type,
+        index
+      )
 
-        markers =
-          case Map.get(style, :list_style_image) do
-            nil ->
-              markers
+    inside? = :maps.get(:list_style_position, style, :outside) == :inside
 
-            image ->
-              image_style =
-                marker_style
-                |> Map.merge(%{
-                  display: :image,
-                  image_display: :inline,
-                  image: image,
-                  width: nil,
-                  height: nil
-                })
+    marker_advance =
+      case {Map.get(style, :list_marker_type, marker_type), inside?} do
+        {kind, true} when kind in [:disclosure_open, :disclosure_closed] ->
+          # Chromium's symbolic disclosure marker occupies .66em followed
+          # by a .4em inside margin, quantized in 1/64 CSS pixel units.
+          marker_width = Float.floor(style.font_size / 0.75 * 0.66 * 64) / 64 * 0.75
+          gap_width = Float.floor(style.font_size / 0.75 * 0.4 * 64) / 64 * 0.75
+          marker_width + gap_width
 
-              [%{type: :element, tag: "img", style: image_style, children: []}]
-          end
+        {kind, true} when kind in [:disc, :circle, :square] and item.tag == "summary" ->
+          case text_font_face(style) do
+            %{ascent: ascent, units_per_em: units} ->
+              ascent_pixels = round(style.font_size / 0.75 * ascent / units)
+              marker_pixels = div(div(ascent_pixels * 2, 3) + 1, 2) + 2
 
-        inside? = Map.get(style, :list_style_position, :outside) == :inside
-
-        gap =
-          cond do
-            markers == [] ->
-              []
-
-            Map.get(style, :list_style_image) != nil ->
-              # Chromium's marker image margin is a fixed seven CSS pixels.
-              [
-                %{
-                  type: :element,
-                  tag: "span",
-                  children: [],
-                  style:
-                    marker_style |> Map.merge(%{display: :inline_block, width: 5.25, height: 0.0})
-                }
-              ]
-
-            true ->
-              [%{type: :text, text: " ", style: marker_style}]
-          end
-
-        marker_advance =
-          case {Map.get(style, :list_marker_type, marker_type), inside?} do
-            {kind, true} when kind in [:disclosure_open, :disclosure_closed] ->
-              # Chromium's symbolic disclosure marker occupies .66em followed
-              # by a .4em inside margin, quantized in 1/64 CSS pixel units.
-              marker_width = Float.floor(style.font_size / 0.75 * 0.66 * 64) / 64 * 0.75
-              gap_width = Float.floor(style.font_size / 0.75 * 0.4 * 64) / 64 * 0.75
-              marker_width + gap_width
-
-            {kind, true} when kind in [:disc, :circle, :square] and item.tag == "summary" ->
-              case text_font_face(style) do
-                %{ascent: ascent, units_per_em: units} ->
-                  ascent_pixels = round(style.font_size / 0.75 * ascent / units)
-                  marker_pixels = div(div(ascent_pixels * 2, 3) + 1, 2) + 2
-
-                  marker_pixels * 0.75 - 0.75 +
-                    Float.floor(style.font_size / 0.75 * 64) / 64 * 0.75
-
-                _ ->
-                  nil
-              end
+              marker_pixels * 0.75 - 0.75 +
+                Float.floor(style.font_size / 0.75 * 64) / 64 * 0.75
 
             _ ->
               nil
           end
 
-        {markers, gap} =
-          if is_number(marker_advance) and Map.get(style, :list_style_image) == nil do
-            markers =
-              Enum.map(markers, fn marker ->
-                typography = Map.put(marker.style, :letter_spacing, 0.0)
-                text = marker.text <> " "
-                spacing = marker_advance - text_width(text, typography)
-                %{marker | text: text, style: Map.put(typography, :letter_spacing, spacing)}
-              end)
+        _ ->
+          nil
+      end
 
-            {markers, []}
-          else
-            {markers, gap}
-          end
+    {markers, gap} =
+      if is_number(marker_advance) and :maps.get(:list_style_image, style, nil) == nil and
+           Enum.all?(markers, &(&1.type == :text)) do
+        markers =
+          Enum.map(markers, fn marker ->
+            typography = Map.put(marker.style, :letter_spacing, 0.0)
+            text = marker.text <> " "
+            spacing = marker_advance - text_width(text, typography)
+            %{marker | text: text, style: Map.put(typography, :letter_spacing, spacing)}
+          end)
 
-        content = if inside?, do: markers ++ gap ++ content, else: content
+        {markers, []}
+      else
+        {markers, gap}
+      end
 
-        content =
-          case {inside?, Map.get(style, :list_style_image)} do
-            {false, %{height: height}} when height > 0 ->
-              # An outside image marker participates in the first line's height
-              # without consuming any of the list item's inline width.
-              [
-                %{
-                  type: :element,
-                  tag: "span",
-                  children: [],
-                  style:
-                    Map.merge(marker_style, %{display: :inline_block, width: 0.0, height: height})
-                }
-                | content
-              ]
+    content = if inside?, do: markers ++ gap ++ content, else: content
 
-            _ ->
-              content
-          end
+    content =
+      case {inside?, :maps.get(:list_style_image, style, nil)} do
+        {false, %{height: height}} when height > 0 ->
+          # An outside image marker participates in the first line's height
+          # without consuming any of the list item's inline width.
+          [
+            %{
+              type: :element,
+              tag: "span",
+              children: [],
+              style:
+                Map.merge(marker_style, %{display: :inline_block, width: 0.0, height: height})
+            }
+            | content
+          ]
 
-        block_style = Map.put(style, :display, :block)
+        _ ->
+          content
+      end
 
-        block_style =
-          if Map.get(style, :height) in [nil, :auto] do
-            Map.put(
-              block_style,
-              :min_height,
-              max(Map.get(style, :min_height, 0) || 0, style.line_height)
-            )
-          else
-            block_style
-          end
+    block_style = Map.put(style, :display, :block)
 
-        with {:ok, boxes, next_y} <-
-               do_layout_block(%{item | style: block_style, children: content}, x, y, width) do
-          marker_boxes =
-            if inside? or markers == [] do
-              []
-            else
-              margin = Map.get(style, :margin, edges(0.0))
-              padding = Map.get(style, :padding, edges(0.0))
-              borders = Map.get(style, :border_widths, edges(0.0))
-              content_top = y - margin.top - borders.top - padding.top
+    block_style =
+      if :maps.get(:height, style, nil) in [nil, :auto] do
+        Map.put(
+          block_style,
+          :min_height,
+          max(:maps.get(:min_height, style, 0) || 0, style.line_height)
+        )
+      else
+        block_style
+      end
 
-              first_text =
-                Enum.find(boxes, &(&1.type == :text and not Map.get(&1, :out_of_flow, false)))
+    with {:ok, boxes, next_y} <-
+           do_layout_block(%{item | style: block_style, children: content}, x, y, width) do
+      marker_boxes =
+        if inside? or markers == [] do
+          []
+        else
+          margin = Map.get(style, :margin, edges(0.0))
+          padding = Map.get(style, :padding, edges(0.0))
+          borders = Map.get(style, :border_widths, edges(0.0))
+          content_top = y - margin.top - borders.top - padding.top
 
-              baseline =
-                if first_text, do: first_text.y, else: content_top - text_baseline_depth(style)
+          first_text =
+            Enum.find(boxes, &(&1.type == :text and not Map.get(&1, :out_of_flow, false)))
 
-              metadata =
-                if first_text,
-                  do:
-                    Map.take(first_text, [
-                      :flow_id,
-                      :fragment_id,
-                      :fragment_lines,
-                      :fieldset_ancestors,
-                      :break_before,
-                      :break_after,
-                      :break_inside
-                    ]),
-                  else: Map.put(break_metadata(style), :flow_id, {:list_item, x, y, index})
+          baseline =
+            if first_text, do: first_text.y, else: content_top - text_baseline_depth(style)
 
-              {:ok, marker_runs} = inline_runs(markers, marker_style)
-              [marker_runs] = inline_lines(marker_runs, nil)
-              total_width = Enum.reduce(marker_runs, 0.0, &(&2 + inline_run_width(&1, nil)))
+          metadata =
+            if first_text,
+              do:
+                Map.take(first_text, [
+                  :flow_id,
+                  :fragment_id,
+                  :fragment_lines,
+                  :fieldset_ancestors,
+                  :break_before,
+                  :break_after,
+                  :break_inside
+                ]),
+              else: Map.put(break_metadata(style), :flow_id, {:list_item, x, y, index})
 
-              gap_width =
-                if Map.get(style, :list_style_image) != nil,
-                  do: 5.25,
-                  else: text_width(" ", marker_style)
+          {:ok, marker_runs} = inline_runs(markers, marker_style)
+          [line_runs] = inline_lines(marker_runs, nil)
 
-              marker_x = x + margin.left - total_width - gap_width
+          custom_marker =
+            Map.get(style, :_marker_content, false) or
+              is_binary(Map.get(style, :list_marker_type)) or
+              is_tuple(Map.get(style, :list_marker_type))
 
-              {marker_boxes, _} =
-                Enum.map_reduce(marker_runs, marker_x, fn marker, current_x ->
-                  marker_width = inline_run_width(marker, nil)
+          # The outside marker occupies the authored suffix even when a line trim omits its ink.
+          measured_runs = if custom_marker, do: marker_runs, else: line_runs
+          total_width = Enum.reduce(measured_runs, 0.0, &(&2 + inline_run_width(&1, nil)))
 
-                  boxes =
-                    inline_run_boxes(
-                      marker,
-                      current_x,
-                      content_top,
-                      baseline,
-                      marker_width,
-                      metadata
-                    )
+          gap_width =
+            cond do
+              custom_marker ->
+                0.0
 
-                  {boxes, current_x + marker_width}
-                end)
+              :maps.get(:list_style_image, style, nil) != nil ->
+                5.25
 
-              List.flatten(marker_boxes)
+              true ->
+                text_width(" ", marker_style)
             end
 
-          with {:ok, boxes} <- CssTransformValidator.attach_scope(style, marker_boxes ++ boxes),
-               do: {:ok, boxes, next_y}
+          marker_x = x + margin.left - total_width - gap_width
+
+          {marker_boxes, _} =
+            Enum.map_reduce(line_runs, marker_x, fn marker, current_x ->
+              marker_width = inline_run_width(marker, nil)
+
+              boxes =
+                inline_run_boxes(
+                  marker,
+                  current_x,
+                  content_top,
+                  baseline,
+                  marker_width,
+                  metadata
+                )
+
+              {boxes, current_x + marker_width}
+            end)
+
+          List.flatten(marker_boxes)
         end
 
-      %{type: :element} ->
-        layout_block(item, x, y, width)
-
-      _ ->
-        {:error, :invalid_layout}
+      {:ok, marker_boxes ++ boxes, next_y}
     end
   end
 
+  # Truncation consumes the same selected-font runs, source scalars and shaped
+  # boundaries as ordinary line layout. Markers have no link or DOM authority.
+  defp overflow_marker_runs(marker, style) do
+    if marker in [:clip, ""] do
+      []
+    else
+      style =
+        style
+        |> Map.drop([:link_url, :link_destination, :_source_glyph_characters])
+        |> Map.put(:_overflow_marker, true)
+
+      node = %{type: :text, text: marker, style: style}
+
+      nodes =
+        if Font.supports_text?(style.font_face, marker) do
+          [node]
+        else
+          tree =
+            NativeElixirPdfUtilities.HtmlToPdf.FontFallback.resolve(%{
+              type: :document,
+              children: [node]
+            })
+            |> layout_value()
+
+          tree.children
+        end
+
+      {:ok, runs} = inline_runs(nodes, style)
+      runs
+    end
+  end
+
+  # Overflow 4 (21 March 2023), section 4.2 inserts a block marker at
+  # a soft wrap opportunity. Text-overflow instead elides complete clusters.
+  defp block_ellipsis_line(runs, style, width, marker, edge) do
+    marker_runs = overflow_marker_runs(marker, Map.put(style, :line_height, 0.0))
+    marker_width = Enum.reduce(marker_runs, 0.0, &(&2 + inline_fragment_advance(&1, width)))
+
+    {segments, total} =
+      Enum.map_reduce(runs, 0, fn run, offset ->
+        source =
+          case :maps.get(:type, run, nil) do
+            kind when kind in [:inline_block, :inline_image] -> "\uFFFC"
+            :soft_break -> "\u200B"
+            _ -> run.text
+          end
+
+        finish = offset + byte_size(source)
+        {{run, source, offset, finish}, finish}
+      end)
+
+    source = Enum.map_join(segments, &elem(&1, 1))
+
+    opportunities =
+      NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.opportunities(source)
+      |> layout_value()
+
+    cuts = [0, total | Enum.map(opportunities, &elem(&1, 0))] |> Enum.uniq() |> Enum.sort()
+
+    cuts =
+      Enum.filter(cuts, fn cut ->
+        Enum.all?(segments, fn {run, _, start, finish} ->
+          if cut > start and cut < finish do
+            :maps.get(:white_space, run.style, nil) not in [:pre, :nowrap] and
+              (cut - start) in NativeGlyphSourceValidator.cluster_boundaries(run)
+          else
+            true
+          end
+        end)
+      end)
+
+    slice = fn cut ->
+      selected =
+        Enum.flat_map(segments, fn {run, _, start, finish} ->
+          cond do
+            edge == :right and finish <= cut ->
+              [run]
+
+            edge == :left and start >= cut ->
+              [run]
+
+            start < cut and finish > cut and :maps.get(:type, run, nil) in [nil, :text] ->
+              {offset, bytes} =
+                if edge == :right,
+                  do: {0, cut - start},
+                  else: {cut - start, byte_size(run.text) - cut + start}
+
+              [
+                NativeGlyphSourceValidator.slice_run(
+                  run,
+                  offset,
+                  binary_part(run.text, offset, bytes)
+                )
+              ]
+
+            true ->
+              []
+          end
+        end)
+
+      if edge == :right, do: trim_trailing_inline_whitespace(selected), else: selected
+    end
+
+    candidates = if(edge == :left, do: Enum.reverse(cuts), else: cuts) |> List.to_tuple()
+
+    find = fn find, low, high ->
+      if low >= high do
+        low
+      else
+        middle = div(low + high + 1, 2)
+
+        if inline_line_width(slice.(elem(candidates, middle)), width) + marker_width <= width,
+          do: find.(find, middle, high),
+          else: find.(find, low, middle - 1)
+      end
+    end
+
+    selected = slice.(elem(candidates, find.(find, 0, tuple_size(candidates) - 1)))
+    if edge == :right, do: selected ++ marker_runs, else: marker_runs ++ selected
+  end
+
+  defp ellipsize_line(runs, style, width, marker, edge, forced?) do
+    if forced? do
+      block_ellipsis_line(runs, style, width, marker, edge)
+    else
+      marker_runs = overflow_marker_runs(marker, style)
+      marker_width = Enum.reduce(marker_runs, 0.0, &(&2 + inline_fragment_advance(&1, width)))
+      available = max(width - marker_width, 0.0)
+      ordered = if edge == :left, do: Enum.reverse(runs), else: runs
+
+      {kept, _remaining} =
+        Enum.reduce_while(ordered, {[], available}, fn run, {kept, remaining} ->
+          advance = inline_fragment_advance(run, width)
+
+          cond do
+            advance <= remaining ->
+              {:cont, {[run | kept], remaining - advance}}
+
+            :maps.get(:type, run, nil) in [nil, :text] ->
+              boundaries = NativeGlyphSourceValidator.cluster_boundaries(run) |> List.to_tuple()
+              count = tuple_size(boundaries) - 1
+
+              find = fn find, low, high ->
+                if low >= high do
+                  low
+                else
+                  middle = div(low + high + 1, 2)
+
+                  {offset, bytes} =
+                    if edge == :left,
+                      do:
+                        {elem(boundaries, count - middle),
+                         byte_size(run.text) - elem(boundaries, count - middle)},
+                      else: {0, elem(boundaries, middle)}
+
+                  part =
+                    NativeGlyphSourceValidator.slice_run(
+                      run,
+                      offset,
+                      binary_part(run.text, offset, bytes)
+                    )
+
+                  if inline_fragment_advance(part, width) <= remaining,
+                    do: find.(find, middle, high),
+                    else: find.(find, low, middle - 1)
+                end
+              end
+
+              keep = find.(find, 0, count)
+
+              {offset, bytes} =
+                if edge == :left,
+                  do:
+                    {elem(boundaries, count - keep),
+                     byte_size(run.text) - elem(boundaries, count - keep)},
+                  else: {0, elem(boundaries, keep)}
+
+              part =
+                NativeGlyphSourceValidator.slice_run(
+                  run,
+                  offset,
+                  binary_part(run.text, offset, bytes)
+                )
+
+              {:halt, {if(bytes == 0, do: kept, else: [part | kept]), 0.0}}
+
+            true ->
+              {:halt, {kept, 0.0}}
+          end
+        end)
+
+      kept = if edge == :left, do: kept, else: Enum.reverse(kept)
+
+      kept =
+        if kept == [] and ordered != [] do
+          first = hd(ordered)
+
+          if :maps.get(:type, first, nil) in [nil, :text] and first.text != "" do
+            boundaries = NativeGlyphSourceValidator.cluster_boundaries(first)
+
+            {offset, bytes} =
+              if edge == :left,
+                do: {Enum.at(boundaries, -2), byte_size(first.text) - Enum.at(boundaries, -2)},
+                else: {0, Enum.at(boundaries, 1)}
+
+            [
+              NativeGlyphSourceValidator.slice_run(
+                first,
+                offset,
+                binary_part(first.text, offset, bytes)
+              )
+            ]
+          else
+            [first]
+          end
+        else
+          kept
+        end
+
+      if edge == :left, do: marker_runs ++ kept, else: kept ++ marker_runs
+    end
+  end
+
+  defp overflow_lines(lines, style, width) do
+    {overflow_x, _} = NativeElixirPdfUtilities.Validators.CssOverflowValidator.axes(style)
+    marker = :maps.get(:text_overflow, style, :clip)
+    edge = if :maps.get(:direction, style, :ltr) == :rtl, do: :left, else: :right
+
+    markers =
+      if is_tuple(marker),
+        do: [right: elem(marker, 1), left: elem(marker, 0)],
+        else: [{edge, marker}]
+
+    Enum.map(lines, fn line ->
+      start = aligned_text_x(line, style, 0.0, width)
+
+      shifted? =
+        Enum.any?(line, fn run ->
+          :maps.get(:inline_positioning_contexts, run, []) != [] or
+            :maps.get(:position, run.style, :static) == :relative or
+            CssTransformValidator.transformed?(run.style)
+        end)
+
+      if overflow_x != :visible and shifted? do
+        positioned_overflow_line(line, style, width, start, markers)
+      else
+        finish = start + inline_line_width(line, width)
+
+        {kept, start, _, changed?} =
+          Enum.reduce(markers, {line, start, finish, false}, fn {edge, selected},
+                                                                {runs, start, finish, changed?} ->
+            overflows? = if edge == :left, do: start < 0, else: finish > width
+
+            if overflow_x != :visible and selected != :clip and overflows? do
+              available = if edge == :left, do: finish, else: width - start
+              kept = ellipsize_line(runs, style, available, selected, edge, false)
+              advance = inline_line_width(kept, width)
+
+              if edge == :left,
+                do: {kept, finish - advance, finish, true},
+                else: {kept, start, start + advance, true}
+            else
+              {runs, start, finish, changed?}
+            end
+          end)
+
+        if changed? do
+          List.update_at(kept, 0, &Map.put(&1, :_overflow_line_offset, start)) ++
+            [line_metric_strut(line, style, width)]
+        else
+          line
+        end
+      end
+    end)
+  end
+
+  defp positioned_overflow_line(line, style, width, start, markers) do
+    {slots, _} =
+      Enum.map_reduce(line, start, fn run, x ->
+        advance = inline_fragment_advance(run, width)
+
+        {dx, _} =
+          Enum.reduce(:maps.get(:inline_positioning_contexts, run, []), {0.0, 0.0}, fn context,
+                                                                                       {x, y} ->
+            {dx, dy} =
+              relative_translation(
+                context.style,
+                width,
+                :maps.get(:_containing_height, context.style, nil)
+              )
+
+            {x + dx, y + dy}
+          end)
+
+        own =
+          if :maps.get(:position, run.style, nil) == :relative,
+            do:
+              elem(
+                relative_translation(
+                  run.style,
+                  width,
+                  :maps.get(:_containing_height, run.style, nil)
+                ),
+                0
+              ),
+            else: 0.0
+
+        dx =
+          dx +
+            if(:maps.get(:type, run, nil) in [:inline_block, :inline_image], do: own, else: 0.0)
+
+        bounds = %{
+          x: x + dx,
+          y: 0.0,
+          width: advance,
+          height: inline_line_height([run], style, width)
+        }
+
+        bounds =
+          if :maps.get(:type, run, nil) in [:inline_block, :inline_image] and
+               CssTransformValidator.transformed?(run.style) do
+            {:ok, scope} =
+              CssTransformValidator.prepare_scope(run.style, %{
+                x: x + dx,
+                top: bounds.height,
+                width: advance,
+                height: bounds.height
+              })
+
+            {left, bottom, right, top} =
+              NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.transform_clip(
+                bounds,
+                scope.matrix
+              )
+              |> NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_bounds()
+
+            %{x: left, y: bottom, width: right - left, height: top - bottom}
+          else
+            bounds
+          end
+
+        {{run, x, bounds}, x + advance}
+      end)
+
+    selected =
+      Enum.filter(markers, fn {edge, marker} ->
+        marker != :clip and
+          Enum.any?(slots, fn {_, _, bounds} ->
+            if edge == :left, do: bounds.x < 0, else: bounds.x + bounds.width > width
+          end)
+      end)
+
+    if selected == [] do
+      line
+    else
+      prepared =
+        Enum.map(selected, fn {edge, marker} ->
+          runs = overflow_marker_runs(marker, style)
+          {edge, runs, inline_line_width(runs, width)}
+        end)
+
+      left = Enum.find_value(prepared, 0.0, fn {edge, _, w} -> if edge == :left, do: w end)
+
+      right =
+        width - Enum.find_value(prepared, 0.0, fn {edge, _, w} -> if edge == :right, do: w end)
+
+      first =
+        Enum.find_value(slots, fn {run, _, _} ->
+          if :maps.get(:type, run, nil) != :inline_positioning_marker, do: run
+        end)
+
+      kept =
+        Enum.flat_map(slots, fn {run, x, bounds} ->
+          cond do
+            (bounds.x >= left and bounds.x + bounds.width <= right) or
+                (run == first and :maps.get(:type, run, nil) in [:inline_block, :inline_image]) ->
+              [{run, x, bounds.x, bounds.x + bounds.width}]
+
+            :maps.get(:type, run, nil) in [nil, :text] ->
+              clusters =
+                NativeGlyphSourceValidator.cluster_boundaries(run)
+                |> Enum.chunk_every(2, 1, :discard)
+
+              selected =
+                Enum.flat_map(clusters, fn [a, b] ->
+                  part =
+                    NativeGlyphSourceValidator.slice_run(run, a, binary_part(run.text, a, b - a))
+
+                  prefix =
+                    NativeGlyphSourceValidator.slice_run(run, 0, binary_part(run.text, 0, b))
+
+                  w = inline_fragment_advance(part, width)
+                  advance = inline_fragment_advance(prefix, width) - w
+
+                  first? =
+                    run == first and
+                      if(:maps.get(:direction, style, :ltr) == :rtl,
+                        do: b == byte_size(run.text),
+                        else: a == 0
+                      )
+
+                  if first? or (bounds.x + advance >= left and bounds.x + advance + w <= right),
+                    do: [{a, b, advance, w}],
+                    else: []
+                end)
+
+              case selected do
+                [] ->
+                  []
+
+                [{a, _, advance, _} | _] ->
+                  {_, b, last_advance, last_width} = List.last(selected)
+
+                  part =
+                    NativeGlyphSourceValidator.slice_run(run, a, binary_part(run.text, a, b - a))
+
+                  [{part, x + advance, bounds.x + advance, bounds.x + last_advance + last_width}]
+              end
+
+            true ->
+              []
+          end
+        end)
+
+      painted =
+        Enum.flat_map(prepared, fn {edge, runs, w} ->
+          {placed, _} =
+            Enum.map_reduce(
+              runs,
+              if(edge == :left,
+                do: Enum.min(Enum.map(kept, &elem(&1, 2)), fn -> w end) - w,
+                else: Enum.max(Enum.map(kept, &elem(&1, 3)), fn -> 0.0 end)
+              ),
+              fn run, x ->
+                {{run, x}, x + inline_fragment_advance(run, width)}
+              end
+            )
+
+          placed
+        end)
+
+      {runs, _} =
+        Enum.map_reduce(
+          Enum.map(kept, fn {run, x, _, _} -> {run, x} end) ++ painted,
+          start,
+          fn {run, x}, current ->
+            {Map.put(run, :_overflow_paint_offset, x - current),
+             current + inline_fragment_advance(run, width)}
+          end
+        )
+
+      List.update_at(runs, 0, &Map.put(&1, :_overflow_line_offset, start)) ++
+        [line_metric_strut(line, style, width)]
+    end
+  end
+
+  defp line_metric_strut(line, style, width) do
+    ascent = inline_line_baseline_depth(line, style)
+
+    %{
+      type: :inline_positioning_marker,
+      text: "",
+      style: text_style(style),
+      _inline_padding_width: 0.0,
+      inline_positioning_contexts: [],
+      _inline_strut_ascent: ascent,
+      _inline_strut_descent: inline_line_height(line, style, width) - ascent
+    }
+  end
+
   defp inline_text_boxes(runs, style, x, y, width, metadata, prepared_lines \\ nil) do
+    runs =
+      NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.inherit_exclusion(runs, style, x, y, width)
+
+    runs =
+      FloatLayout.inherit_exclusions(runs, style, x, y, width, fn line ->
+        inline_line_height(line, style, width)
+      end)
+
     lines = prepared_lines || inline_lines(runs, width)
+    lines = fit_hyphenation_fragmentainer(runs, lines, style, width)
+    lines = fit_text_lines(lines, style, width)
+
+    {lines, candidates} =
+      if runs == [],
+        do: {lines, []},
+        else: LineClamp.take(lines, y, &inline_line_height(&1, style, width))
+
+    lines =
+      if :maps.get(:text_overflow, style, :clip) != :clip,
+        do: overflow_lines(lines, style, width),
+        else: lines
+
+    {boxes, height} = do_inline_text_boxes(runs, style, x, y, width, metadata, lines)
+
+    marker = :maps.get(:block_ellipsis, style, :clip)
+
+    case {candidates, marker} do
+      {[], _} ->
+        {boxes, height}
+
+      {_, marker} when marker in [:clip, ""] ->
+        {boxes, height}
+
+      {ids, marker} ->
+        last = List.last(lines)
+        strut = line_metric_strut(last, style, width)
+
+        edge = if :maps.get(:direction, style, :ltr) == :rtl, do: :left, else: :right
+        alternative = ellipsize_line(last, style, width, marker, edge, true) ++ [strut]
+        lines = List.replace_at(lines, -1, alternative)
+        {alternative_boxes, _} = do_inline_text_boxes(runs, style, x, y, width, metadata, lines)
+        ordinary = Enum.map(boxes, &Map.put(&1, :_line_clamp_choice, {ids, false}))
+        alternative = Enum.map(alternative_boxes, &Map.put(&1, :_line_clamp_choice, {ids, true}))
+        {ordinary ++ alternative, height}
+    end
+  end
+
+  defp fit_hyphenation_fragmentainer(runs, lines, style, width) do
+    capacity = NativeElixirPdfUtilities.HtmlToPdf.Hyphenator.fragmentainer_height()
+
+    if capacity != nil and
+         Enum.any?(runs, &(Map.get(&1.style, :hyphenate_limit_last, :none) != :none)) do
+      facts =
+        Enum.map(lines, fn line ->
+          %{
+            break: hyphenation_line_facts(line, width),
+            height: inline_line_height(line, style, width)
+          }
+        end)
+
+      rejected =
+        NativeElixirPdfUtilities.Validators.CssHyphenationValidator.rejected_fragmentainer_breaks(
+          facts,
+          capacity
+        )
+
+      if MapSet.size(rejected) == 0 do
+        lines
+      else
+        runs = NativeElixirPdfUtilities.HtmlToPdf.Hyphenator.discard_breaks(runs, rejected)
+        lines = inline_lines(runs, width)
+        fit_hyphenation_fragmentainer(runs, lines, style, width)
+      end
+    else
+      lines
+    end
+  end
+
+  defp do_inline_text_boxes(runs, style, x, y, width, metadata, lines) do
+    initial = Enum.find_value(runs, &Map.get(&1, :_initial_letter_box))
+    initial_raise = if initial == nil, do: 0.0, else: initial.raise
+    original_y = y
+    y = y - initial_raise
+    tab_paragraph? = Enum.any?(runs, &String.contains?(&1.text, "\t"))
 
     lines =
       lines
@@ -9376,7 +12794,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       |> Enum.map(fn {line_runs, index} ->
         clearance =
           if index == 0,
-            do: Map.get(style, :_ruby_clearance, 0.0),
+            do: :maps.get(:_ruby_clearance, style, 0.0),
             else: max(style.line_height - style.font_size, 0.0)
 
         line_runs =
@@ -9397,18 +12815,87 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         line_runs
       end)
 
+    reading_lines =
+      if is_map_key(style, :_reading_source),
+        do: NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.line_boundaries(runs, lines),
+        else: %{}
+
     metadata = Map.delete(metadata, :baseline_snap_depth)
     last_line_index = length(lines) - 1
 
-    {boxes, _consumed_height} =
+    {boxes, consumed_height} =
       lines
       |> Enum.with_index()
       |> Enum.reduce({[], 0.0}, fn {line_runs, index}, {boxes, consumed_height} ->
-        current_line_height = inline_line_height(line_runs, style, width)
-        baseline_depth = inline_line_baseline_depth(line_runs, style)
+        {line_runs, x, width, clearance} = FloatLayout.paint_line(line_runs, x, width)
+        consumed_height = consumed_height + clearance
+
+        leaders = Enum.count(line_runs, &match?(%{style: %{_publishing_leader: _}}, &1))
+
+        line_runs =
+          if leaders == 0 do
+            line_runs
+          else
+            free = max(width - inline_line_width(line_runs, width), 0.0) / leaders
+
+            Enum.map(line_runs, fn run ->
+              case Map.get(run.style, :_publishing_leader) do
+                nil ->
+                  run
+
+                pattern ->
+                  unit = text_width(pattern, run.style)
+                  count = if unit > 0, do: 1 + floor(free / unit), else: 1
+
+                  HtmlValidator.reserve_render_resource(
+                    :max_output_bytes,
+                    count * byte_size(pattern),
+                    :layout
+                  )
+
+                  run
+                  |> Map.put(:text, String.duplicate(pattern, count))
+                  |> Map.delete(:bidi_characters)
+              end
+            end)
+          end
+
+        line_runs =
+          NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.justify(
+            line_runs,
+            style,
+            width,
+            index == last_line_index,
+            &inline_fragment_advance(&1, width)
+          )
+
+        {current_line_height, measured_depth} = inline_line_extents(line_runs, style)
+        baseline_depth = inline_line_baseline_depth(line_runs, style, measured_depth)
+
+        {current_line_height, baseline_depth} =
+          trim_text_line(style, current_line_height, baseline_depth, index, last_line_index)
+
         line_top = y - consumed_height
+
+        shift =
+          case style do
+            %{line_snap: policy}
+            when policy in [:baseline, :contain] and current_line_height > 0 ->
+              NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.line_shift(
+                policy,
+                line_top,
+                current_line_height,
+                baseline_depth
+              )
+
+            _ ->
+              0.0
+          end
+
+        line_top = line_top - shift
+        consumed_height = consumed_height + shift
         baseline_y = line_top - baseline_depth
-        start_x = aligned_text_x(line_runs, style, x, width)
+        start_x = aligned_text_x(line_runs, style, x, width, index == last_line_index)
 
         metadata =
           if Enum.any?(line_runs, &match?(%{style: %{_atomic_table_flow: true}}, &1)) do
@@ -9420,18 +12907,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
 
         line_metadata =
-          case Map.get(metadata, :fragment_lines, false) do
+          case :maps.get(:fragment_lines, metadata, false) do
             true ->
               metadata
               |> Map.put(:fragment_id, {:line, Map.fetch!(metadata, :flow_id), index})
               |> Map.put(
                 :break_before,
-                if(index == 0, do: Map.get(metadata, :break_before, :auto), else: :auto)
+                if(index == 0, do: :maps.get(:break_before, metadata, :auto), else: :auto)
               )
               |> Map.put(
                 :break_after,
                 if(index == last_line_index,
-                  do: Map.get(metadata, :break_after, :auto),
+                  do: :maps.get(:break_after, metadata, :auto),
                   else: :auto
                 )
               )
@@ -9441,9 +12928,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
 
         line_metadata =
+          if is_map_key(reading_lines, index),
+            do: Map.put(line_metadata, :_reading_line, Map.fetch!(reading_lines, index)),
+            else: line_metadata
+
+        line_metadata =
           line_metadata
           |> Map.put(:line_baseline_depth, baseline_depth)
           |> Map.put(:line_box_height, current_line_height)
+
+        line_metadata =
+          case hyphenation_line_facts(line_runs, width) do
+            %{style: %{hyphenate_limit_last: control}} when control != :none ->
+              Map.put(line_metadata, :_hyphenation_fragment_end, control)
+
+            _ ->
+              line_metadata
+          end
 
         line_metadata =
           if Enum.any?(line_runs, &Map.has_key?(&1.style, :_range_state)) do
@@ -9462,8 +12963,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           if baseline_depth / @css_pixel_points !=
                Float.floor(baseline_depth / @css_pixel_points) and
                Enum.any?(line_runs, fn run ->
-                 Map.get(run, :_inline_strut_ascent) == baseline_depth or
-                   case Map.get(run, :_split_inline_alignment) do
+                 :maps.get(:_inline_strut_ascent, run, nil) == baseline_depth or
+                   case :maps.get(:_split_inline_alignment, run, nil) do
                      shift when is_number(shift) and shift != 0 ->
                        shifted_depth =
                          case run do
@@ -9478,7 +12979,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
                      _ ->
                        (Map.has_key?(run.style, :_math_box) or
-                          Map.get(run, :_inline_bottom_baseline, false) or
+                          :maps.get(:_inline_bottom_baseline, run, false) or
                           Map.has_key?(run.style, :_temporal_display) or
                           Map.has_key?(run.style, :_file_display)) and
                          Map.fetch!(run, :_inline_baseline_depth) +
@@ -9490,10 +12991,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             line_metadata
           end
 
+        plain_source_line? =
+          match?([_, _ | _], line_runs) and
+            Enum.all?(
+              line_runs,
+              &(Map.get(&1, :type) in [nil, :text, :inline_positioning_marker])
+            ) and
+            (Enum.all?(line_runs, &(Map.get(&1.style, :_text_decorations, []) != [])) or
+               Enum.all?(line_runs, &(Map.get(&1.style, :text_shadow, []) != [])) or
+               Enum.all?(line_runs, &(Map.get(&1.style, :text_emphasis_style, :none) != :none)) or
+               Enum.any?(line_runs, fn run ->
+                 shift = :maps.get(:_split_inline_alignment, run, 0.0)
+                 is_number(shift) and shift != 0
+               end))
+
+        line_metadata =
+          if plain_source_line? or
+               Enum.any?(line_runs, fn run ->
+                 :maps.get(:_initial_letter_paragraph, run, false) or
+                   Map.has_key?(run, :bidi_characters) or
+                   (is_binary(:maps.get(:text, run, nil)) and
+                      NativeElixirPdfUtilities.Validators.TextShapingValidator.required?(
+                        :maps.get(:font_face, run.style, %{}),
+                        run.text
+                      ))
+               end),
+             do: Map.put(line_metadata, :_text_line, make_ref()),
+             else: line_metadata
+
+        line_runs =
+          NativeElixirPdfUtilities.HtmlToPdf.InlineBidi.position(
+            line_runs,
+            start_x,
+            &inline_fragment_advance(&1, width)
+          )
+
+        decoration_origins =
+          NativeElixirPdfUtilities.HtmlToPdf.TextDecoration.origins(
+            line_runs,
+            start_x,
+            &inline_fragment_advance(&1, width)
+          )
+
+        line_metadata =
+          if decoration_origins == %{},
+            do: line_metadata,
+            else: Map.put(line_metadata, :_decoration_origins, decoration_origins)
+
         {line_boxes, _next_x} =
           Enum.reduce(line_runs, {[], start_x}, fn run, {acc, current_x} ->
+            current_x = Map.get(run, :_bidi_x, current_x)
+
             run_metadata =
-              if Map.get(run, :_static_position_block, false) do
+              if :maps.get(:_static_position_block, run, false) do
                 Map.put(
                   line_metadata,
                   :_static_position_offset,
@@ -9504,7 +13054,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               end
 
             run_boxes =
-              inline_run_boxes(run, current_x, line_top, baseline_y, width, run_metadata)
+              inline_run_boxes(
+                run,
+                current_x + :maps.get(:_overflow_paint_offset, run, 0.0),
+                line_top,
+                baseline_y,
+                width,
+                run_metadata
+              )
 
             {Enum.reverse(run_boxes, acc), current_x + inline_fragment_advance(run, width)}
           end)
@@ -9552,6 +13109,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
 
         line_boxes =
+          if tab_paragraph? do
+            forced_end? = Enum.any?(line_runs, &Map.get(&1, :_forced_line_end, false))
+
+            Enum.map_reduce(line_boxes, forced_end?, fn box, forced_end? ->
+              if box.type == :text do
+                actual = Map.get(box, :_css_actual_text, box.text)
+                actual = if forced_end?, do: actual <> "\n", else: actual
+                {Map.put(box, :_css_actual_text, actual), false}
+              else
+                {box, forced_end?}
+              end
+            end)
+            |> elem(0)
+          else
+            line_boxes
+          end
+
+        line_boxes =
           if Enum.any?(line_boxes, &Map.has_key?(&1, :_css_actual_text)) do
             Enum.map(
               line_boxes,
@@ -9562,7 +13137,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
 
         line_boxes =
-          if Map.get(line_metadata, :split_inline_fragment, false) do
+          if :maps.get(:split_inline_fragment, line_metadata, false) do
             marker =
               %{
                 type: HtmlValidator.reserve_layout_box(:flow_marker),
@@ -9584,15 +13159,68 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {line_boxes ++ boxes, consumed_height + current_line_height}
       end)
 
-    {Enum.reverse(boxes) |> position_inline_contexts(width) |> group_discretionary_text(),
-     inline_content_height(runs, lines, style)}
+    boxes = Enum.reverse(boxes) |> position_inline_contexts(width) |> group_discretionary_text()
+    height = inline_content_height(runs, {:measured, consumed_height}, style) + initial_raise
+
+    if initial == nil do
+      {boxes, height}
+    else
+      height =
+        if NativeElixirPdfUtilities.Validators.CssDisplayValidator.independent?(style),
+          do: max(height, initial.height),
+          else: height
+
+      marker = %{
+        type: HtmlValidator.reserve_layout_box(:flow_marker),
+        role: :initial_letter,
+        _initial_letter_lines: initial.lines,
+        _initial_letter_height: initial.height,
+        _initial_exclusion_width: initial.exclusion_width,
+        out_of_flow: true,
+        x: x,
+        y: original_y - initial.height,
+        width: 0.0,
+        height: initial.height
+      }
+
+      marker = Map.merge(marker, metadata)
+
+      marker =
+        if Map.has_key?(metadata, :flow_id),
+          do: Map.put(marker, :fragment_id, {:line, metadata.flow_id, 0}),
+          else: marker
+
+      {[marker | boxes], height}
+    end
   end
 
   defp group_discretionary_text(boxes) do
+    {boxes, _} =
+      Enum.map_reduce(boxes, %{}, fn box, offsets ->
+        case box do
+          %{_hyphenation_source: source, _hyphenation_range: {first, last}} ->
+            previous = Map.get(offsets, source.id)
+
+            gap =
+              if previous != nil and previous <= first,
+                do: binary_part(source.text, previous, first - previous),
+                else: ""
+
+            # Layout may remove hidden text. Only omitted whitespace between
+            # surviving source ranges belongs in the next logical replacement.
+            gap = if Regex.match?(~r/\A[ \t\r\n\f]*\z/u, gap), do: gap, else: ""
+            actual = gap <> binary_part(source.text, first, last - first)
+            {Map.put(box, :_css_actual_text, actual), Map.put(offsets, source.id, last)}
+
+          _ ->
+            {box, offsets}
+        end
+      end)
+
     boxes
     |> Enum.chunk_by(fn box ->
-      if Map.get(box, :type) == :text or Map.get(box, :role) == :discretionary_text,
-        do: Map.get(box, :_css_text_line),
+      if :maps.get(:type, box, nil) == :text or :maps.get(:role, box, nil) == :discretionary_text,
+        do: :maps.get(:_css_text_line, box, nil),
         else: :other
     end)
     |> Enum.flat_map(fn chunk ->
@@ -9610,7 +13238,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         targets =
           Enum.flat_map(chunk, fn box ->
-            Enum.map(Map.get(box, :html_targets, []), fn target ->
+            Enum.map(:maps.get(:html_targets, box, []), fn target ->
               %{target | dx: target.dx + box.x - x, dy: target.dy + box.y - bottom}
             end)
           end)
@@ -9623,6 +13251,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             :font_face,
             :font_size,
             :letter_spacing,
+            :word_spacing,
             :color,
             :annotation_width,
             :_css_actual_text,
@@ -9684,6 +13313,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # Ordinary CSS overflow uses the allocated padding box; native controls keep
   # their separately validated client/scrollbar viewport.
   defp clip_overflow_contents(boxes, style, clip, scrollport \\ nil) do
+    boxes = NativeElixirPdfUtilities.HtmlToPdf.StickyGeometry.content(boxes, style, clip)
+
     cond do
       scrollport != nil ->
         client_clip = %{
@@ -9744,10 +13375,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(boxes, client_clip) ++
           artwork
 
-      (Map.get(style, :overflow, :visible) == :hidden or
-         (Map.get(style, :_popover, false) and Map.get(style, :overflow) == :auto)) and
-          Map.get(style, :form_kind) not in [:text, :textarea, :select, :listbox] ->
-        NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(boxes, clip)
+      :maps.get(:form_kind, style, nil) not in [:text, :textarea, :select, :listbox] ->
+        case NativeElixirPdfUtilities.HtmlToPdf.OverflowGeometry.clip(boxes, style, clip) do
+          nil -> boxes
+          clip -> NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(boxes, clip)
+        end
 
       true ->
         boxes
@@ -9757,7 +13389,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # Block and atomic inline controls share one viewport. Offscreen artwork
   # must not enlarge a control's page allocation, while fields keep their value.
   defp clip_control_contents(boxes, style, clip) do
-    if Map.get(style, :form_kind) in [:text, :textarea, :select, :listbox] do
+    if :maps.get(:form_kind, style, nil) in [:text, :textarea, :select, :listbox] do
       offset =
         NativeElixirPdfUtilities.Validators.HtmlFormValidator.initial_control_content_offset(
           style,
@@ -9776,7 +13408,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
 
       {boxes, scrollbar_boxes} =
-        if Map.get(style, :form_kind) == :listbox do
+        if :maps.get(:form_kind, style, nil) == :listbox do
           id = style._select_state.id
 
           selected =
@@ -9834,7 +13466,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           artwork =
             Enum.map(artwork, fn box ->
               box
-              |> Map.put(:form_owner, Map.get(style, :_form_owner))
+              |> Map.put(:form_owner, :maps.get(:_form_owner, style, nil))
               |> Map.put(:snap_to_css_pixel_grid, true)
             end)
 
@@ -9846,7 +13478,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       # Chromium's rounded inner-border clip is separate from the client
       # overflow clip. Overflow controls deliberately bypass this rounded clip.
       padding_clip =
-        if Map.get(style, :form_kind) == :listbox do
+        if :maps.get(:form_kind, style, nil) == :listbox do
           padding = style.padding
 
           %{
@@ -9872,8 +13504,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
 
       client_background =
-        if Map.get(style, :form_kind) == :listbox and style.background_color != nil and
-             Map.get(style, :background_image) == nil and clip.width > 0 and clip.height > 0 do
+        if :maps.get(:form_kind, style, nil) == :listbox and style.background_color != nil and
+             :maps.get(:background_image, style, nil) == nil and clip.width > 0 and
+             clip.height > 0 do
           # A scroll container paints its field background in the scrolling
           # contents layer, inside the client clip, after the native border.
           client = clip
@@ -9891,7 +13524,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               stroke_color: nil,
               stroke_width: 0.0,
               border_radius: 0.0,
-              form_owner: Map.get(style, :_form_owner)
+              form_owner: :maps.get(:_form_owner, style, nil)
             }
           ]
         else
@@ -9915,7 +13548,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           []
         end
 
-      if Map.get(style, :form_kind) == :listbox and result != [] do
+      if :maps.get(:form_kind, style, nil) == :listbox and result != [] do
         model =
           NativeElixirPdfUtilities.Validators.ListBoxAppearanceValidator.capture(
             source_rows,
@@ -9934,13 +13567,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp inline_run_boxes(run, x, line_top, baseline_y, width, metadata) do
+    boxes =
+      if :maps.get(:type, run, nil) == :inline_block do
+        LineClamp.separate(fn ->
+          {:ok, boxes, _} =
+            LineClamp.layout(
+              run.style,
+              fn ->
+                {:ok, do_inline_run_boxes(run, x, line_top, baseline_y, width, metadata), 0.0}
+              end,
+              discard_region(run.style, baseline_y + Map.fetch!(run, :_inline_baseline_depth))
+            )
+
+          boxes
+        end)
+      else
+        do_inline_run_boxes(run, x, line_top, baseline_y, width, metadata)
+      end
+
+    case run do
+      %{reading_path: path} ->
+        Enum.map(boxes, &Map.update(&1, :reading_path, path, fn nested -> path ++ nested end))
+
+      _ ->
+        boxes
+    end
+  end
+
+  defp do_inline_run_boxes(run, x, line_top, baseline_y, width, metadata) do
     shift =
-      case Map.get(run, :_split_inline_alignment, 0.0) do
+      case :maps.get(:_split_inline_alignment, run, 0.0) do
         {:top, depth, _height} ->
           line_top - depth - baseline_y
 
         {:bottom, depth, height} ->
           line_top - metadata.line_box_height + height - depth - baseline_y
+
+        {:center, depth, height} ->
+          line_top - metadata.line_box_height / 2 + height / 2 - depth - baseline_y
 
         shift ->
           shift
@@ -9958,7 +13622,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         metadata
       else
         # Preserve the line's fractional baseline before adding a nested shift.
-        depth = Map.get(metadata, :baseline_snap_depth, 0.0) - shift
+        depth = :maps.get(:baseline_snap_depth, metadata, 0.0) - shift
 
         Map.put(
           metadata,
@@ -9969,6 +13633,62 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     boxes =
       case run do
+        %{type: :inline_block, _initial_letter_box: initial} ->
+          shift = initial.baseline_shift
+          initial_metadata = Map.update!(metadata, :line_baseline_depth, &(&1 - shift))
+
+          text =
+            initial.pieces
+            |> Enum.flat_map_reduce(x + initial.inset, fn piece, cursor ->
+              advance = inline_run_width(piece, width)
+
+              pieces =
+                inline_run_boxes(
+                  Map.delete(piece, :_split_inline_alignment),
+                  cursor,
+                  line_top,
+                  baseline_y + shift,
+                  width,
+                  initial_metadata
+                )
+
+              {pieces, cursor + advance}
+            end)
+            |> elem(0)
+
+          border = initial.border_box
+
+          background_box(
+            initial.style,
+            x + border.x,
+            baseline_y + border.y,
+            border.width,
+            border.height
+          )
+          |> Enum.map(&Map.merge(&1, metadata))
+          |> Kernel.++(text)
+
+        %{type: :inline_block, style: %{_writing_box: measured} = style} ->
+          baseline =
+            case :maps.get(:vertical_align, style, :baseline) do
+              :top ->
+                line_top - measured.ascent
+
+              :bottom ->
+                line_top - metadata.line_box_height + measured.descent
+
+              :center ->
+                line_top - metadata.line_box_height / 2 +
+                  (measured.descent - measured.ascent) / 2
+
+              _ ->
+                baseline_y
+            end
+
+          measured.boxes
+          |> shift_layout_boxes(x, baseline)
+          |> Enum.map(&Map.merge(&1, metadata))
+
         %{type: :inline_block, style: %{_ruby_box: measured}} ->
           shifted = shift_layout_boxes(measured.boxes, x, baseline_y)
 
@@ -9981,7 +13701,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
             Map.merge(box, metadata)
           end)
-          |> inherit_inline_positioning_contexts(Map.get(run, :inline_positioning_contexts, []))
+          |> inherit_inline_positioning_contexts(:maps.get(:inline_positioning_contexts, run, []))
 
         %{type: :inline_block, style: %{_math_box: measured} = style} ->
           group = make_ref()
@@ -10020,7 +13740,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               cond do
                 glyph.kind == :native ->
                   shift_layout_boxes([glyph.box], x + glyph.x, baseline_y + glyph.y)
-                  |> Enum.map(&Map.put(&1, :_math_native_paint, true))
+                  |> Enum.map(fn box ->
+                    box =
+                      if :maps.get(:_css_hidden_artwork, box, false),
+                        do:
+                          NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, %{
+                            visibility: :hidden
+                          }),
+                        else: box
+
+                    Map.put(box, :_math_native_paint, true)
+                  end)
 
                 glyph.kind == :logical ->
                   if logical_anchor? do
@@ -10057,8 +13787,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     %{
                       type: HtmlValidator.reserve_layout_box(:text),
                       text: glyph.text,
-                      math_source_fragments: Map.get(glyph, :source_fragments, []),
-                      displayed_unicode: Map.get(glyph, :displayed_unicode),
+                      math_source_fragments: :maps.get(:source_fragments, glyph, []),
+                      displayed_unicode: :maps.get(:displayed_unicode, glyph, nil),
                       glyph_ids: [glyph.glyph_id],
                       x: x + glyph.x,
                       y: baseline_y + glyph.y,
@@ -10083,7 +13813,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             end)
 
           decorations =
-            text_decoration_boxes(
+            NativeElixirPdfUtilities.HtmlToPdf.TextDecoration.boxes(
               %{
                 x: x,
                 y: baseline_y,
@@ -10105,11 +13835,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             if Map.has_key?(metadata, :flow_id) do
               case NativeElixirPdfUtilities.Validators.MathPaintValidator.prepare_geometry(
                      measured
-                   ) do
-                {:ok, nil} ->
+                   )
+                   |> layout_value() do
+                nil ->
                   []
 
-                {:ok, {left, bottom, right, top}} ->
+                {left, bottom, right, top} ->
                   [
                     %{
                       type: HtmlValidator.reserve_layout_box(:flow_marker),
@@ -10121,9 +13852,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                       math_paint_width: right - left
                     }
                   ]
-
-                {:error, _} = error ->
-                  throw({:render_resource_limit, error})
               end
             else
               []
@@ -10138,7 +13866,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
           Enum.map(boxes, fn box ->
             inherited =
-              if Map.get(box, :_math_native_paint, false),
+              if :maps.get(:_math_native_paint, box, false),
                 do:
                   Map.drop(metadata, [
                     :line_baseline_depth,
@@ -10148,7 +13876,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 else: metadata
 
             inherited =
-              if box.type == :text and not Map.get(box, :_math_native_paint, false) and
+              if box.type == :text and not :maps.get(:_math_native_paint, box, false) and
                    Map.has_key?(inherited, :line_baseline_depth),
                  do: Map.update!(inherited, :line_baseline_depth, &(&1 - (box.y - baseline_y))),
                  else: inherited
@@ -10168,10 +13896,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           box_x = x + margin.left
 
           box_top =
-            case Map.get(style, :vertical_align, :baseline) do
-              :top -> line_top - margin.top
-              :bottom -> line_top - metadata.line_box_height + box_height + margin.bottom
-              _ -> baseline_y + run._inline_baseline_depth
+            case :maps.get(:vertical_align, style, :baseline) do
+              :top ->
+                line_top - margin.top
+
+              :bottom ->
+                line_top - metadata.line_box_height + box_height + margin.bottom
+
+              :center ->
+                line_top - metadata.line_box_height / 2 +
+                  (box_height + margin.bottom - margin.top) / 2
+
+              _ ->
+                baseline_y + run._inline_baseline_depth
             end
 
           background = background_box(style, box_x, box_top - box_height, box_width, box_height)
@@ -10183,7 +13920,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               box_top - border.top - padding.top - content_height,
               content_width,
               content_height,
-              Map.get(style, :image, :deferred)
+              :maps.get(:image, style, :deferred)
             )
 
           (background ++ images)
@@ -10191,8 +13928,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             box = Map.merge(box, metadata)
 
             box =
-              if (box.type == :image or Map.get(box, :role) == :responsive_image) and
-                   (Map.get(style, :link_url) != nil or Map.get(style, :link_destination) != nil) do
+              if (box.type == :image or :maps.get(:role, box, nil) == :responsive_image) and
+                   (:maps.get(:link_url, style, nil) != nil or
+                      :maps.get(:link_destination, style, nil) != nil) do
                 box
                 |> Map.merge(Map.take(style, [:link_url, :link_destination]))
                 |> Map.put(:link_rect, %{
@@ -10205,14 +13943,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 box
               end
 
-            case Map.get(run, :inline_positioning_contexts) do
+            case :maps.get(:inline_positioning_contexts, run, nil) do
               nil -> box
               contexts -> Map.put(box, :inline_positioning_contexts, contexts)
             end
           end)
           |> then(&attach_html_target(style, &1, box_x, box_top))
           |> then(
-            &CssTransformValidator.mark_border_box(style, &1, %{
+            &mark_box_geometry(style, &1, %{
               x: box_x,
               top: box_top,
               width: box_width,
@@ -10232,7 +13970,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           |> then(&attach_html_target(style, &1, x + margin.left, box_top))
 
         %{type: :inline_block, style: %{display: display} = style, children: children}
-        when display in [:inline_flex, :inline_grid] ->
+        when display in [:inline_flex, :inline_grid, :inline_table] ->
           content_width = inline_block_content_width(run, width)
 
           style =
@@ -10253,7 +13991,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               baseline_y + Map.fetch!(run, :_inline_baseline_depth),
               inline_run_width(run, width)
             )
-            |> propagate_error()
+            |> layout_value()
 
           Enum.map(boxes, &Map.merge(&1, metadata))
 
@@ -10281,18 +14019,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           box_height = content_height + vertical_box_size(style)
 
           box_top =
-            case Map.get(style, :vertical_align, :baseline) do
-              :top -> line_top - margin.top
-              :bottom -> line_top - metadata.line_box_height + box_height + margin.bottom
-              _ -> baseline_y + Map.fetch!(run, :_inline_baseline_depth)
+            case :maps.get(:vertical_align, style, :baseline) do
+              :top ->
+                line_top - margin.top
+
+              :bottom ->
+                line_top - metadata.line_box_height + box_height + margin.bottom
+
+              :center ->
+                line_top - metadata.line_box_height / 2 +
+                  (box_height + margin.bottom - margin.top) / 2
+
+              _ ->
+                baseline_y + Map.fetch!(run, :_inline_baseline_depth)
             end
 
           box_x = x + margin.left
 
-          content_width =
-            if Map.get(style, :form_kind) == :listbox,
-              do: max(content_width - 11.25, 0.0),
-              else: content_width
+          content_width = editor_client_width(style, content_width)
 
           content_x = box_x + border_widths.left + padding.left
           content_top = box_top - border_widths.top - padding.top
@@ -10312,7 +14056,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                          content_top,
                          content_width,
                          content_height,
-                         metadata
+                         metadata,
+                         style
                        ) do
                     {:ok, groups, height} ->
                       {groups, height}
@@ -10333,17 +14078,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   )
 
                 %{children: children} ->
-                  case layout_block_content(
-                         children,
-                         style,
-                         content_x,
-                         content_top,
-                         content_width,
-                         metadata
-                       ) do
-                    {:ok, boxes, height} -> {boxes, height}
-                    {:error, _} = error -> throw({:render_resource_limit, error})
-                  end
+                  {:ok, boxes, height} =
+                    layout_block_content(
+                      children,
+                      style,
+                      content_x,
+                      content_top,
+                      content_width,
+                      metadata
+                    )
+                    |> layout_value()
+
+                  {boxes, height}
               end
             end)
 
@@ -10387,7 +14133,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           boxes = attach_html_target(style, boxes, box_x, box_top)
 
           boxes =
-            CssTransformValidator.mark_border_box(style, boxes, %{
+            mark_box_geometry(style, boxes, %{
               x: box_x,
               top: box_top,
               width: box_width,
@@ -10395,7 +14141,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             })
 
           boxes =
-            if Map.get(style, :_atomic_table_flow, false) do
+            if :maps.get(:_atomic_table_flow, style, false) do
               # Keep child line metrics and table identities, while the existing
               # outer line owns the atomic flow group and its full allocation.
               flow =
@@ -10417,7 +14163,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               boxes
             end
 
-          case Map.get(run, :inline_positioning_contexts, []) do
+          case :maps.get(:inline_positioning_contexts, run, []) do
             [] ->
               boxes
 
@@ -10446,7 +14192,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             }
             |> Map.merge(metadata)
 
-          case Map.get(run, :inline_positioning_contexts) do
+          case :maps.get(:inline_positioning_contexts, run, nil) do
             nil -> [box]
             contexts -> [Map.put(box, :inline_positioning_contexts, contexts)]
           end
@@ -10459,7 +14205,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               type: :inline_positioning_marker,
               x: x,
               y: line_top - line_height,
-              width: Map.get(run, :_inline_padding_width, 0.0),
+              width: :maps.get(:_inline_padding_width, run, 0.0),
               height: line_height,
               inline_positioning_contexts: Map.fetch!(run, :inline_positioning_contexts)
             }
@@ -10480,6 +14226,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   :font_face,
                   :font_size,
                   :letter_spacing,
+                  :word_spacing,
                   :color,
                   :annotation_width,
                   :link_url,
@@ -10494,23 +14241,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 })
               ]
             else
-              case run.style do
-                %{_text_decorations: _} ->
-                  text_decoration_boxes(box, run.style, metadata) ++ [box]
+              decorations =
+                NativeElixirPdfUtilities.HtmlToPdf.TextDecoration.boxes(box, run.style, metadata)
 
-                _ ->
-                  [box]
-              end
+              NativeElixirPdfUtilities.HtmlToPdf.TextShadow.boxes(
+                box,
+                run.style,
+                decorations,
+                metadata
+              ) ++
+                decorations ++
+                NativeElixirPdfUtilities.HtmlToPdf.TextEmphasis.boxes(box, run.style, metadata) ++
+                [box]
             end
 
-          case Map.get(run, :inline_positioning_contexts, []) do
+          case :maps.get(:inline_positioning_contexts, run, []) do
             [] -> boxes
             contexts -> Enum.map(boxes, &Map.put(&1, :inline_positioning_contexts, contexts))
           end
       end
 
     boxes =
-      case Map.get(run, :html_target_ids, []) do
+      case Map.get(run, :publishing_targets, []) do
+        [] ->
+          boxes
+
+        ids ->
+          Enum.map(boxes, &Map.update(&1, :publishing_targets, ids, fn old -> old ++ ids end))
+      end
+
+    boxes =
+      case :maps.get(:html_target_ids, run, []) do
         [] ->
           boxes
 
@@ -10524,7 +14285,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     boxes =
-      case Map.get(run, :inline_backgrounds) do
+      case :maps.get(:inline_backgrounds, run, nil) do
         nil ->
           boxes
 
@@ -10566,7 +14327,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
               if paint_width > 0 and height > 0 do
                 paint =
-                  if Map.get(background.style, :background_image) == nil do
+                  if :maps.get(:background_image, background.style, nil) == nil and
+                       not Map.has_key?(background.style, :background_images) and
+                       Map.get(background.style, :border_image_source) == nil and
+                       not NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.present?(
+                         background.style
+                       ) and
+                       not (Map.get(background.style, :border_radius, 0.0) == 0 and
+                              Map.has_key?(background.style, :border_radii)) do
                     background_box(background.style, paint_x, y, paint_width, height)
                   else
                     source = %{
@@ -10586,7 +14354,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                         stroke_color: nil,
                         stroke_width: 0.0,
                         border_radius: 0.0,
-                        _stacking_background_order: Map.get(background.style, :_stacking_order),
+                        _stacking_background_order:
+                          :maps.get(:_stacking_order, background.style, nil),
                         inline_background_image: source
                       }
                     ]
@@ -10606,7 +14375,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             end)
 
           backgrounds =
-            case Map.get(run, :inline_positioning_contexts) do
+            case :maps.get(:inline_positioning_contexts, run, nil) do
               nil ->
                 backgrounds
 
@@ -10620,17 +14389,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     boxes =
       case run do
         %{type: type, style: style} when type in [:inline_block, :inline_image] ->
-          measured = Map.get(style, :_math_box) || Map.get(style, :_ruby_box)
+          measured = :maps.get(:_math_box, style, nil) || :maps.get(:_ruby_box, style, nil)
 
           # Math and ruby use their prepared atomic geometry. Ordinary images
           # and inline blocks already mark their border box above; SVG owns
           # its source transform inside the converted image.
           boxes =
-            if measured != nil and Map.get(style, :css_transform, :none) != :none and
+            if measured != nil and CssTransformValidator.transformed?(style) and
                  not Enum.any?(boxes, &(Map.get(&1, :css_transform_border_box) != nil)) do
               margin = Map.get(style, :margin, edges(0.0))
 
-              CssTransformValidator.mark_border_box(style, boxes, %{
+              mark_box_geometry(style, boxes, %{
                 x: x + margin.left,
                 top: baseline_y + measured.ascent,
                 width: measured.width,
@@ -10640,17 +14409,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               boxes
             end
 
-          {:ok, boxes} = CssTransformValidator.attach_scope(style, boxes) |> propagate_error()
+          boxes = CssTransformValidator.attach_scope(style, boxes) |> layout_value()
           boxes
 
         _ ->
           boxes
       end
 
-    boxes = inherit_split_inline_contexts(boxes, Map.get(run, :split_inline_contexts, []))
+    boxes = inherit_split_inline_contexts(boxes, :maps.get(:split_inline_contexts, run, []))
 
     boxes =
-      if Map.get(run, :split_inline_text, false),
+      if :maps.get(:split_inline_text, run, false),
         do: Enum.map(boxes, &Map.put(&1, :split_inline_text, true)),
         else: boxes
 
@@ -10663,68 +14432,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # An enclosing link uses the validated annotation surface of the actual
   # measured equation. Glyph/native paint and source identities stay intact.
   defp attach_math_link(boxes, style, region) do
-    if (Map.get(style, :link_url) != nil or Map.get(style, :link_destination) != nil) and
+    if (:maps.get(:link_url, style, nil) != nil or :maps.get(:link_destination, style, nil) != nil) and
          region.width > 0 and region.height > 0 do
       annotation =
         region
         |> Map.put(:type, HtmlValidator.reserve_layout_box(:link_region))
         |> Map.merge(Map.take(style, [:link_url, :link_destination]))
+        |> NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(style)
 
       boxes ++ [annotation]
     else
       boxes
     end
-  end
-
-  defp text_decoration_boxes(box, style, metadata) do
-    style
-    |> Map.get(:_text_decorations, [])
-    |> Enum.flat_map(fn decoration ->
-      if box.font_size == 0 or decoration.thickness == 0 or box.annotation_width <= 0 or
-           decoration.color == :transparent do
-        []
-      else
-        Enum.map(decoration.lines, fn line ->
-          position =
-            case line do
-              :underline -> decoration.underline - decoration.thickness
-              :overline -> decoration.overline
-              :line_through -> decoration.strike - decoration.thickness / 2
-            end
-
-          rect = %{
-            type: HtmlValidator.reserve_layout_box(:rect),
-            x: box.x,
-            y: box.y + position,
-            width: box.annotation_width,
-            height: decoration.thickness,
-            fill_color: decoration.color,
-            stroke_color: decoration.color,
-            stroke_width: 0.0,
-            border_radius: 0.0,
-            role: :text_decoration,
-            text_baseline_offset: position,
-            snap_to_css_pixel_grid: true
-          }
-
-          rect =
-            case Map.get(decoration, :style, :solid) do
-              pattern when pattern in [:dotted, :dashed] ->
-                Map.merge(rect, %{
-                  fill_color: nil,
-                  border_widths: edges(0.0, 0.0, decoration.thickness, 0.0),
-                  border_styles: edges(:none, :none, pattern, :none),
-                  border_colors: edges(decoration.color)
-                })
-
-              _ ->
-                rect
-            end
-
-          Map.merge(rect, metadata)
-        end)
-      end
-    end)
   end
 
   defp position_inline_contexts(boxes, available_width) do
@@ -10794,7 +14513,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     member_boxes = Enum.map(member_indexes, &elem(&1, 0))
 
     fragment_boxes =
-      if Map.get(context, :split_inline, false),
+      if :maps.get(:split_inline, context, false),
         do: Enum.filter(member_boxes, &(Map.get(&1, :inline_context_id) == context.id)),
         else: []
 
@@ -10815,7 +14534,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     containing_block =
-      if Map.get(context, :split_inline, false) do
+      if :maps.get(:split_inline, context, false) do
         border = Map.get(context.style, :border_widths, edges(0.0))
 
         %{
@@ -10829,15 +14548,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         containing_block
       end
 
+    containing_block =
+      containing_block
+      |> Map.put(:direction, :maps.get(:direction, context.style, :ltr))
+      |> Map.put(:writing_mode, :maps.get(:writing_mode, context.style, :horizontal_tb))
+
     case positioned_child_boxes(context.positioned_children, containing_block, member_boxes) do
       {:ok, positioned_boxes} ->
         ancestors = inline_positioning_ancestors(member_boxes, context.id)
 
         {boxes, positioned_boxes} =
-          if Map.get(context, :split_inline, false) and positioned_boxes != [] do
+          if :maps.get(:split_inline, context, false) and positioned_boxes != [] do
             {anchor, index} =
               Enum.find(member_indexes, fn {box, _} ->
-                Map.get(box, :inline_context_id) == context.id
+                :maps.get(:inline_context_id, box, nil) == context.id
               end) || hd(member_indexes)
 
             boxes =
@@ -10879,14 +14603,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           |> Enum.slice(first_index, segment_length)
           |> stack_positioned_boxes(
             positioned_boxes,
-            is_integer(Map.get(context.style, :z_index))
+            is_integer(:maps.get(:z_index, context.style, nil))
           )
           |> shift_positioned_inline(
             context.style,
             available_width,
-            Map.get(context.style, :_containing_height)
+            :maps.get(:_containing_height, context.style, nil)
           )
           |> NativeElixirPdfUtilities.HtmlToPdf.Stacking.attach(context.style)
+
+        positioned_segment =
+          if :maps.get(:position, context.style, nil) == :sticky,
+            do:
+              NativeElixirPdfUtilities.HtmlToPdf.StickyGeometry.attach(
+                positioned_segment,
+                context.style,
+                inline_positioning_containing_block(member_boxes)
+              ),
+            else: positioned_segment
 
         Enum.take(boxes, first_index) ++
           positioned_segment ++ Enum.drop(boxes, last_index + 1)
@@ -10947,175 +14681,434 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
       contexts ->
         Enum.map(boxes, fn box ->
-          inherited = contexts ++ Map.get(box, :inline_positioning_contexts, [])
+          inherited = contexts ++ :maps.get(:inline_positioning_contexts, box, [])
           Map.put(box, :inline_positioning_contexts, inherited)
         end)
     end
   end
 
-  defp shift_positioned_inline(boxes, style, available_width, containing_height) do
+  defp with_containing_axes(style, parent) do
+    case {style, parent} do
+      {style, parent}
+      when not is_map_key(style, :direction) and not is_map_key(style, :writing_mode) and
+             not is_map_key(style, :_containing_direction) and
+             not is_map_key(style, :_containing_writing_mode) and
+             not is_map_key(parent, :direction) and not is_map_key(parent, :writing_mode) and
+             not is_map_key(parent, :_containing_direction) ->
+        style
+
+      _ ->
+        inline? = :maps.get(:display, parent, nil) == :inline
+
+        direction =
+          if inline?,
+            do: Map.get(parent, :_containing_direction, :maps.get(:direction, parent, :ltr)),
+            else: :maps.get(:direction, parent, :ltr)
+
+        mode =
+          if inline?,
+            do:
+              Map.get(
+                parent,
+                :_containing_writing_mode,
+                :maps.get(:writing_mode, parent, :horizontal_tb)
+              ),
+            else: :maps.get(:writing_mode, parent, :horizontal_tb)
+
+        style
+        |> Map.put(:_containing_direction, direction)
+        |> Map.put(:_containing_writing_mode, mode)
+    end
+  end
+
+  defp relative_translation(style, available_width, containing_height) do
     offsets = Map.get(style, :offsets, edges(:auto))
     left = resolved_offset(offsets.left, available_width)
     right = resolved_offset(offsets.right, available_width)
     top = resolved_offset(offsets.top, containing_height)
     bottom = resolved_offset(offsets.bottom, containing_height)
-    delta_x = if(is_number(left), do: left, else: if(is_number(right), do: -right, else: 0.0))
-    delta_y = if(is_number(top), do: -top, else: if(is_number(bottom), do: bottom, else: 0.0))
 
-    boxes =
-      Enum.map(boxes, fn box ->
-        if Map.get(box, :split_inline_text, false) and box.type == :text do
-          depth = Map.get(box, :baseline_snap_depth, 0.0) - delta_y
-          # Offset modulo one CSS pixel retains the pre-translation baseline
-          # snapping while satisfying the writer's nonnegative depth contract.
-          depth = depth - Float.floor(depth / @css_pixel_points) * @css_pixel_points
-          box |> Map.put(:baseline_snap_depth, depth) |> Map.delete(:split_inline_text)
-        else
-          Map.delete(box, :split_inline_text)
-        end
-      end)
+    axes =
+      NativeElixirPdfUtilities.Validators.CssLogicalValidator.axes(%{
+        direction: Map.get(style, :_containing_direction, :maps.get(:direction, style, :ltr)),
+        writing_mode:
+          Map.get(
+            style,
+            :_containing_writing_mode,
+            :maps.get(:writing_mode, style, :horizontal_tb)
+          )
+      })
 
-    shift_layout_boxes(boxes, delta_x, delta_y)
+    horizontal_start =
+      if axes.inline_size == :width, do: axes.inline_start, else: axes.block_start
+
+    vertical_start = if axes.inline_size == :height, do: axes.inline_start, else: axes.block_start
+
+    dx =
+      cond do
+        is_number(left) and is_number(right) and horizontal_start == :right -> -right
+        is_number(left) -> left
+        is_number(right) -> -right
+        true -> 0.0
+      end
+
+    dy =
+      cond do
+        is_number(top) and is_number(bottom) and vertical_start == :bottom -> bottom
+        is_number(top) -> -top
+        is_number(bottom) -> bottom
+        true -> 0.0
+      end
+
+    {dx, dy}
   end
 
-  defp inline_content_height(runs, width_or_lines, style) do
-    case width_or_lines do
+  defp shift_positioned_inline(boxes, style, available_width, containing_height) do
+    if :maps.get(:position, style, :static) in [:static, :sticky] do
+      boxes
+    else
+      {delta_x, delta_y} = relative_translation(style, available_width, containing_height)
+
+      boxes =
+        Enum.map(boxes, fn box ->
+          if :maps.get(:split_inline_text, box, false) and box.type == :text do
+            depth = :maps.get(:baseline_snap_depth, box, 0.0) - delta_y
+            # Offset modulo one CSS pixel retains the pre-translation baseline
+            # snapping while satisfying the writer's nonnegative depth contract.
+            depth = depth - Float.floor(depth / @css_pixel_points) * @css_pixel_points
+            box |> Map.put(:baseline_snap_depth, depth) |> Map.delete(:split_inline_text)
+          else
+            Map.delete(box, :split_inline_text)
+          end
+        end)
+
+      shift_layout_boxes(boxes, delta_x, delta_y)
+    end
+  end
+
+  defp inline_content_height(runs, measurement, style, available_width \\ nil) do
+    case measurement do
       width when is_number(width) ->
         runs
         |> inline_lines(width)
-        |> then(&inline_content_height(runs, &1, style))
+        |> then(&inline_content_height(runs, &1, style, width))
 
-      lines when is_list(lines) ->
+      measurement ->
         height =
-          case runs do
-            [] -> 0.0
-            _ -> Enum.reduce(lines, 0.0, &(&2 + inline_line_height(&1, style, nil)))
+          case {runs, measurement} do
+            {[], _} ->
+              0.0
+
+            {_, {:measured, height}} ->
+              height
+
+            {_, lines} ->
+              lines =
+                if available_width, do: fit_text_lines(lines, style, available_width), else: lines
+
+              case style do
+                %{text_box_trim: trim} when trim in [:start, :end, :both] ->
+                  last = length(lines) - 1
+
+                  lines
+                  |> Enum.with_index()
+                  |> Enum.reduce(0.0, fn {line, index}, total ->
+                    {height, depth} = inline_line_extents(line, style)
+                    {height, _depth} = trim_text_line(style, height, depth, index, last)
+                    total + height
+                  end)
+
+                _ ->
+                  Enum.reduce(lines, 0.0, &(&2 + inline_line_height(&1, style, nil)))
+              end
           end
 
-        if Map.get(style, :form_kind) in [:text, :input_button, :select],
+        if :maps.get(:form_kind, style, nil) in [:text, :input_button, :select],
           do: max(height, Map.fetch!(style, :line_height)),
           else: height
     end
   end
 
-  defp inline_line_height(line_runs, parent_style, _available_width) do
-    if line_runs != [] and
-         Enum.all?(
-           line_runs,
-           &(match?(%{type: :inline_positioning_marker, html_target_ids: _}, &1) or
-               Map.get(&1, :_empty_inline_strut, false) or
-               Map.has_key?(&1, :_static_position_anchor))
-         ) do
-      0.0
-    else
-      parent_depth = text_baseline_depth(parent_style)
+  defp trim_text_line(style, height, depth, index, last) do
+    case style do
+      %{text_box_trim: trim} when trim in [:start, :end, :both] and height > 0 ->
+        trim_line_edges(style, trim, height, depth, index, last)
 
-      parent_height =
-        if Map.get(parent_style, :_math_flow, false),
-          do: 0.0,
-          else: Map.fetch!(parent_style, :line_height)
-
-      {ascent, descent} =
-        Enum.reduce(line_runs, {parent_depth, parent_height - parent_depth}, fn run,
-                                                                                {above, below} ->
-          {above, below} =
-            case run do
-              %{type: type, style: %{vertical_align: align}}
-              when align in [:top, :bottom] and
-                     type in [:inline_block, :inline_image] ->
-                {above, below}
-
-              %{type: type, _inline_baseline_depth: depth, style: style} = run
-              when type in [:inline_block, :inline_image] ->
-                margin = Map.get(style, :margin, edges(0.0))
-                height = Map.fetch!(run, :_inline_content_height) + vertical_box_size(style)
-
-                shift =
-                  case Map.get(run, :_split_inline_alignment, 0.0) do
-                    shift when is_number(shift) -> shift
-                    _ -> 0.0
-                  end
-
-                {max(above, margin.top + depth + shift),
-                 max(below, height + margin.bottom - depth - shift)}
-
-              %{style: style} ->
-                depth = text_baseline_depth(style)
-
-                case Map.get(run, :_split_inline_alignment, 0.0) do
-                  {_side, _depth, _height} ->
-                    {above, below}
-
-                  shift ->
-                    {max(above, depth + shift),
-                     max(below, Map.fetch!(style, :line_height) - depth - shift)}
-                end
-            end
-
-          {max(above, Map.get(run, :_inline_strut_ascent, above)),
-           max(below, Map.get(run, :_inline_strut_descent, below))}
-        end)
-
-      Enum.reduce(line_runs, ascent + descent, fn run, height ->
-        case run do
-          %{type: type, style: %{vertical_align: align} = style} = run
-          when align in [:top, :bottom] and
-                 type in [:inline_block, :inline_image] ->
-            margin = Map.get(style, :margin, edges(0.0))
-
-            max(
-              height,
-              run._inline_content_height + vertical_box_size(style) + margin.top + margin.bottom
-            )
-
-          %{type: type, _inline_baseline_depth: _depth}
-          when type in [:inline_block, :inline_image] ->
-            height
-
-          %{style: style} ->
-            max(height, Map.fetch!(style, :line_height))
-        end
-      end)
+      _ ->
+        {height, depth}
     end
   end
 
-  defp inline_line_baseline_depth(line_runs, parent_style) do
-    text_baseline_depth = text_baseline_depth(parent_style)
+  defp trim_line_edges(style, trim, height, depth, index, last) do
+    edge = :maps.get(:text_box_edge, style, :auto)
+    edge = if edge == :auto, do: :maps.get(:line_fit_edge, style, :leading), else: edge
 
-    depth =
-      Enum.reduce(line_runs, text_baseline_depth, fn run, depth ->
-        depth =
+    {ascent, descent} =
+      text_box_metrics(style, if(edge == :leading, do: {:text, :text}, else: edge))
+
+    start = if index == 0 and trim in [:start, :both], do: max(0.0, depth - ascent), else: 0.0
+
+    finish =
+      if index == last and trim in [:end, :both],
+        do: max(0.0, height - depth - descent),
+        else: 0.0
+
+    {height - start - finish, depth - start}
+  end
+
+  defp text_box_metrics(style, {above, below}) do
+    font = style.font_face
+    size = Font.line_size(font, style.font_size)
+
+    {ascent, descent} =
+      case Map.get(font, :layout_metrics, font) do
+        %{ascent: ascent, descent: descent, units_per_em: units} ->
+          {ascent / units * size, -descent / units * size}
+
+        _ ->
+          {size, 0.0}
+      end
+
+    ascent =
+      case above do
+        :text ->
+          ascent
+
+        metric ->
+          {aspect, fallback} =
+            if metric == :cap, do: {"cap-height", 0.7}, else: {"ex-height", 0.5}
+
+          ratio =
+            case font do
+              %{type: :embedded} ->
+                NativeElixirPdfUtilities.Validators.FontMetricValidator.aspect(font, aspect)
+                |> layout_value()
+                |> Kernel.||(fallback)
+
+              _ ->
+                fallback
+            end
+
+          ratio * size
+      end
+
+    {ascent, if(below == :alphabetic, do: 0.0, else: descent)}
+  end
+
+  defp fit_text_lines(lines, style, width) do
+    case style do
+      %{text_fit: {mode, method, cap}} when mode in [:grow, :shrink] and width > 0 ->
+        apply_text_fit(lines, width, mode, method, cap)
+
+      _ ->
+        lines
+    end
+  end
+
+  defp apply_text_fit(lines, width, mode, method, cap) do
+    last = length(lines) - 1
+
+    factors =
+      lines
+      |> Enum.with_index()
+      |> Enum.map(fn {line, index} ->
+        if (method == :per_line and
+              (index == last or Enum.any?(line, &Map.get(&1, :_forced_line_end, false)))) or
+             not Enum.all?(line, &plain_text_fit_run?/1) do
+          1.0
+        else
+          measured = inline_line_width(line, width)
+          if measured > 0, do: limit_text_fit(width / measured, mode, cap), else: 1.0
+        end
+      end)
+
+    factors =
+      if method == :consistent and factors != [] do
+        factor =
+          if Enum.all?(lines, &Enum.all?(&1, fn run -> plain_text_fit_run?(run) end)),
+            do: Enum.min(factors),
+            else: 1.0
+
+        List.duplicate(factor, length(factors))
+      else
+        factors
+      end
+
+    Enum.zip_with(lines, factors, fn
+      line, 1.0 ->
+        line
+
+      line, factor ->
+        Enum.map(line, fn run ->
+          style = run.style
+
+          scaled =
+            Enum.reduce(
+              Map.take(style, [:font_size, :line_height, :letter_spacing, :word_spacing]),
+              style,
+              fn {property, value}, result -> Map.put(result, property, value * factor) end
+            )
+
+          HtmlValidator.check_render_resource(:max_numeric_magnitude, scaled.font_size, :layout)
+          %{run | style: scaled}
+        end)
+        |> List.update_at(0, &Map.put(&1, :_text_fit_factor, factor))
+    end)
+  end
+
+  defp plain_text_fit_run?(run) do
+    Map.get(run, :type) in [nil, :text] and not Map.has_key?(run, :_tab_advance) and
+      not Map.has_key?(run, :_split_inline_alignment) and
+      not Map.has_key?(run.style, :_publishing_leader) and
+      not Map.has_key?(run.style, :_ruby_box)
+  end
+
+  defp limit_text_fit(ratio, mode, cap) do
+    case mode do
+      :grow when is_number(cap) and cap >= 1 -> max(1.0, min(ratio, cap))
+      :grow -> max(1.0, ratio)
+      :shrink when is_number(cap) and cap >= 0 and cap <= 1 -> min(1.0, max(ratio, cap))
+      :shrink -> min(1.0, ratio)
+    end
+  end
+
+  defp inline_line_height(line_runs, parent_style, _available_width) do
+    elem(inline_line_extents(line_runs, parent_style), 0)
+  end
+
+  # Line height and baseline share the same font, emphasis and atomic extents.
+  defp inline_line_extents(line_runs, parent_style) do
+    parent_style =
+      case line_runs do
+        [%{_text_fit_factor: factor} | _] ->
+          %{
+            parent_style
+            | font_size: parent_style.font_size * factor,
+              line_height: parent_style.line_height * factor
+          }
+
+        _ ->
+          parent_style
+      end
+
+    marker_only? =
+      line_runs != [] and
+        Enum.all?(line_runs, fn run ->
+          match?(%{type: :inline_positioning_marker, html_target_ids: _}, run) or
+            :maps.get(:_empty_inline_strut, run, false) or
+            Map.has_key?(run, :_static_position_anchor)
+        end)
+
+    parent_depth = text_baseline_depth(parent_style)
+
+    parent_height =
+      if :maps.get(:_math_flow, parent_style, false),
+        do: 0.0,
+        else: Map.fetch!(parent_style, :line_height)
+
+    {ascent, descent} =
+      Enum.reduce(line_runs, {parent_depth, parent_height - parent_depth}, fn run,
+                                                                              {above, below} ->
+        {above, below} =
           case run do
             %{type: type, style: %{vertical_align: align}}
-            when align in [:top, :bottom] and
+            when align in [:top, :center, :bottom] and
                    type in [:inline_block, :inline_image] ->
-              depth
+              {above, below}
 
-            %{type: type, _inline_baseline_depth: baseline, style: style} = run
+            %{type: type, _inline_baseline_depth: depth, style: style} = run
             when type in [:inline_block, :inline_image] ->
               margin = Map.get(style, :margin, edges(0.0))
+              height = Map.fetch!(run, :_inline_content_height) + vertical_box_size(style)
 
               shift =
-                case Map.get(run, :_split_inline_alignment, 0.0) do
+                case :maps.get(:_split_inline_alignment, run, 0.0) do
                   shift when is_number(shift) -> shift
                   _ -> 0.0
                 end
 
-              max(depth, margin.top + baseline + shift)
+              {max(above, margin.top + depth + shift),
+               max(below, height + margin.bottom - depth - shift)}
 
             %{style: style} ->
-              case Map.get(run, :_split_inline_alignment, 0.0) do
-                {_side, _depth, _height} -> depth
-                shift -> max(depth, text_baseline_depth(style) + shift)
+              {depth, run_height} =
+                case style do
+                  %{line_fit_edge: {_, _} = edge} ->
+                    {ascent, descent} = text_box_metrics(style, edge)
+                    {ascent, ascent + descent}
+
+                  _ ->
+                    {text_baseline_depth(style), style.line_height}
+                end
+
+              emphasis = NativeElixirPdfUtilities.HtmlToPdf.TextEmphasis.metrics(style)
+              run_ascent = if emphasis == nil, do: depth, else: max(depth, emphasis.ascent)
+
+              run_descent =
+                if emphasis == nil,
+                  do: run_height - depth,
+                  else: max(run_height - depth, emphasis.descent)
+
+              case :maps.get(:_split_inline_alignment, run, 0.0) do
+                {_side, _depth, _height} ->
+                  {above, below}
+
+                shift ->
+                  {max(above, run_ascent + shift), max(below, run_descent - shift)}
               end
           end
 
-        max(depth, Map.get(run, :_inline_strut_ascent, depth))
+        {max(above, Map.get(run, :_inline_strut_ascent, above)),
+         max(below, Map.get(run, :_inline_strut_descent, below))}
       end)
+
+    height =
+      if marker_only?,
+        do: 0.0,
+        else:
+          Enum.reduce(line_runs, ascent + descent, fn run, height ->
+            case run do
+              %{type: type, style: %{vertical_align: align} = style} = run
+              when align in [:top, :center, :bottom] and
+                     type in [:inline_block, :inline_image] ->
+                margin = Map.get(style, :margin, edges(0.0))
+
+                max(
+                  height,
+                  run._inline_content_height + vertical_box_size(style) + margin.top +
+                    margin.bottom
+                )
+
+              %{type: type, _inline_baseline_depth: _depth}
+              when type in [:inline_block, :inline_image] ->
+                height
+
+              %{style: %{line_fit_edge: {_, _}}} ->
+                height
+
+              %{style: style} ->
+                max(height, Map.fetch!(style, :line_height))
+            end
+          end)
+
+    case parent_style do
+      %{line_height_step: step} when is_number(step) and step > 0 and height > 0 ->
+        NativeElixirPdfUtilities.HtmlToPdf.LineRhythm.round_line(height, ascent, step)
+
+      _ ->
+        {height, ascent}
+    end
+  end
+
+  defp inline_line_baseline_depth(line_runs, parent_style, measured_depth \\ nil) do
+    depth =
+      if measured_depth == nil,
+        do: elem(inline_line_extents(line_runs, parent_style), 1),
+        else: measured_depth
 
     bottom_runs =
       Enum.filter(line_runs, fn run ->
-        match?({:bottom, _, _}, Map.get(run, :_split_inline_alignment)) or
+        match?({:bottom, _, _}, :maps.get(:_split_inline_alignment, run, nil)) or
           match?(
             %{type: type, style: %{vertical_align: :bottom}}
             when type in [:inline_block, :inline_image],
@@ -11132,11 +15125,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           Enum.reject(line_runs, fn run ->
             match?(
               {side, _, _} when side in [:top, :bottom],
-              Map.get(run, :_split_inline_alignment)
+              :maps.get(:_split_inline_alignment, run, nil)
             ) or
               match?(
                 %{type: type, style: %{vertical_align: align}}
-                when align in [:top, :bottom] and
+                when align in [:top, :center, :bottom] and
                        type in [:inline_block, :inline_image],
                 run
               )
@@ -11148,7 +15141,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           margin = Map.get(run.style, :margin, edges(0.0))
 
           height =
-            case Map.get(run, :_split_inline_alignment) do
+            case :maps.get(:_split_inline_alignment, run, nil) do
               {:bottom, _depth, height} ->
                 height
 
@@ -11167,69 +15160,142 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp inline_lines(runs, width, measure_blocks? \\ true) do
-    runs
-    |> Enum.reduce({[], []}, fn run, {completed, current} ->
-      lines = [current]
+    lines =
+      NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.fit_lines(
+        runs,
+        width,
+        &fit_inline_lines(&1, &2, measure_blocks?)
+      )
 
-      {completed, lines} =
-        case run do
-          %{type: :inline_image, style: style} ->
-            {content_width, content_height} =
-              image_content_size(style, width, Map.get(run, :_inline_available_height))
+    limited? =
+      is_number(width) and
+        Enum.any?(runs, fn run ->
+          :maps.get(:hyphenate_limit_lines, run.style, :no_limit) != :no_limit or
+            :maps.get(:hyphenate_limit_last, run.style, :none) == :always or
+            :maps.get(:hyphenate_limit_zone, run.style, 0.0) != 0.0
+        end)
 
-            margin = Map.get(style, :margin, edges(0.0))
+    if limited? do
+      facts = Enum.map(lines, &hyphenation_line_facts(&1, width))
 
-            depth =
-              case Map.get(style, :vertical_align, :baseline) do
-                :middle ->
-                  (content_height + vertical_box_size(style) + margin.top + margin.bottom +
-                     run._inline_parent_x_height) / 2 - margin.top
+      rejected =
+        NativeElixirPdfUtilities.Validators.CssHyphenationValidator.rejected_breaks(facts, width)
 
-                shift when is_number(shift) ->
-                  content_height + vertical_box_size(style) + margin.bottom + shift
+      if MapSet.size(rejected) == 0 do
+        lines
+      else
+        # Each pass removes at least one generated point. Text and line work are
+        # charged to the same budget as fitting, including repeated measurements.
+        runs = NativeElixirPdfUtilities.HtmlToPdf.Hyphenator.discard_breaks(runs, rejected)
+        inline_lines(runs, width, measure_blocks?)
+      end
+    else
+      lines
+    end
+  end
 
-                _ ->
-                  content_height + vertical_box_size(style) + margin.bottom
-              end
+  defp hyphenation_line_facts(line, width) do
+    last = Enum.find(Enum.reverse(line), &Map.get(&1, :_css_break_after, false))
 
-            run =
-              run
-              |> Map.put(:_inline_content_width, content_width)
-              |> Map.put(:_inline_content_height, content_height)
-              |> Map.put(:_inline_baseline_depth, depth)
-              |> Map.put(
-                :_inline_bottom_baseline,
-                Map.get(style, :vertical_align, :baseline) == :baseline or
-                  is_number(Map.get(style, :vertical_align))
-              )
+    case last do
+      %{_hyphenation_source: %{id: id}, hyphenation_characters: characters} ->
+        case List.last(characters) do
+          %{generated?: true, start: offset} ->
+            text = Enum.map_join(line, & &1.text)
+            HtmlValidator.reserve_render_resource(:max_work, byte_size(text), :layout)
+            [{word_start, _}] = Regex.run(~r/[\p{L}\p{M}'’\x{AD}]+$/u, text, return: :index)
+            prefix = binary_part(text, 0, word_start) |> String.trim_trailing()
 
-            {completed, append_inline_atomic(lines, run, width)}
+            {prefix_runs, _} =
+              Enum.map_reduce(line, byte_size(prefix), fn run, remaining ->
+                count = min(remaining, byte_size(run.text))
+                text = binary_part(run.text, 0, count)
+                run = NativeGlyphSourceValidator.slice_run(run, 0, text)
+                {Map.delete(run, :_css_break_after), remaining - count}
+              end)
 
-          %{type: :soft_break} ->
-            {completed, List.update_at(lines, -1, &(&1 ++ [run]))}
-
-          %{type: :inline_block, style: %{_ruby_box: _, white_space: mode}}
-          when mode not in [:nowrap, :pre] and is_number(width) ->
-            {completed, append_wrapped_ruby(lines, run, width)}
-
-          %{type: :inline_block, style: %{display: display}}
-          when display in [:inline_block, :inline_flex, :inline_grid] ->
-            run = if measure_blocks?, do: measure_inline_block(run, width), else: run
-            {completed, append_inline_atomic(lines, run, width)}
-
-          %{type: :inline_positioning_marker} ->
-            {completed, List.update_at(lines, -1, &(&1 ++ [run]))}
-
-          %{type: type} when type in [:inline_block, :inline_image] ->
-            {completed, append_inline_atomic(lines, run, width)}
+            %{
+              point: {id, offset},
+              style: last.style,
+              natural_width: inline_line_width(prefix_runs, width)
+            }
 
           _ ->
-            append_preserved_inline_text(run, false, width, completed, lines)
+            nil
         end
 
-      [current | completed] = Enum.reverse(lines, completed)
-      {completed, current}
-    end)
+      _ ->
+        nil
+    end
+  end
+
+  defp fit_inline_lines(runs, width, measure_blocks?) do
+    runs
+    |> Enum.reduce(
+      {[], NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.start_line(runs, width)},
+      fn run, {completed, current} ->
+        lines = [current]
+
+        {completed, lines} =
+          case run do
+            %{type: :inline_image, style: style} ->
+              {content_width, content_height} =
+                image_content_size(style, width, :maps.get(:_inline_available_height, run, nil))
+
+              margin = Map.get(style, :margin, edges(0.0))
+
+              depth =
+                case :maps.get(:vertical_align, style, :baseline) do
+                  :middle ->
+                    (content_height + vertical_box_size(style) + margin.top + margin.bottom +
+                       run._inline_parent_x_height) / 2 - margin.top
+
+                  shift when is_number(shift) ->
+                    content_height + vertical_box_size(style) + margin.bottom + shift
+
+                  _ ->
+                    content_height + vertical_box_size(style) + margin.bottom
+                end
+
+              run =
+                run
+                |> Map.put(:_inline_content_width, content_width)
+                |> Map.put(:_inline_content_height, content_height)
+                |> Map.put(:_inline_baseline_depth, depth)
+                |> Map.put(
+                  :_inline_bottom_baseline,
+                  :maps.get(:vertical_align, style, :baseline) == :baseline or
+                    is_number(:maps.get(:vertical_align, style, nil))
+                )
+
+              {completed, append_inline_atomic(lines, run, width)}
+
+            %{type: :soft_break} ->
+              {completed, List.update_at(lines, -1, &(&1 ++ [run]))}
+
+            %{type: :inline_block, style: %{_ruby_box: _, white_space: mode}}
+            when mode not in [:nowrap, :pre] and is_number(width) ->
+              {completed, append_wrapped_ruby(lines, run, width)}
+
+            %{type: :inline_block, style: %{display: display}}
+            when display in [:inline_block, :inline_flex, :inline_grid, :inline_table] ->
+              run = if measure_blocks?, do: measure_inline_block(run, width), else: run
+              {completed, append_inline_atomic(lines, run, width)}
+
+            %{type: :inline_positioning_marker} ->
+              {completed, List.update_at(lines, -1, &(&1 ++ [run]))}
+
+            %{type: type} when type in [:inline_block, :inline_image] ->
+              {completed, append_inline_atomic(lines, run, width)}
+
+            _ ->
+              append_preserved_inline_text(run, false, width, completed, lines)
+          end
+
+        [current | completed] = Enum.reverse(lines, completed)
+        {completed, current}
+      end
+    )
     |> then(fn {completed, current} -> Enum.reverse([current | completed]) end)
     |> maybe_drop_trailing_break_line(runs)
     |> Enum.map(&trim_trailing_inline_whitespace/1)
@@ -11241,7 +15307,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     boundary = :binary.match(run.text, "\n")
 
     if boundary != :nomatch or continued? do
-      HtmlValidator.reserve_render_resource(:max_layout_line_work, 1, :layout)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
     end
 
     {part_run, rest} =
@@ -11261,12 +15327,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {completed, lines}
 
       rest ->
+        lines =
+          List.update_at(lines, -1, fn line ->
+            List.update_at(line, -1, &Map.put(&1, :_forced_line_end, true))
+          end)
+
         append_preserved_inline_text(
           rest,
           true,
           width,
           Enum.reverse(lines, completed),
-          [[]]
+          [List.last(NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(lines, true))]
         )
     end
   end
@@ -11276,20 +15347,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       runs
       |> Enum.reverse()
       |> Enum.find(fn run ->
-        Map.get(run, :hard_break, false) or HtmlValidator.trim_ascii_whitespace(run.text) != ""
+        :maps.get(:hard_break, run, false) or HtmlValidator.trim_ascii_whitespace(run.text) != ""
       end)
 
-    terminal_newline? =
-      case List.last(runs) do
-        %{style: %{white_space: mode}, text: text}
-        when mode in [:pre, :pre_wrap, :break_spaces] ->
-          String.ends_with?(text, "\n")
+    # Fitting consumes normalized runs. Every remaining LF forced a line.
+    terminal_newline? = String.ends_with?(List.last(runs, %{text: ""}).text, "\n")
 
-        _ ->
-          false
-      end
+    last = List.last(lines)
+    last = if NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.empty_line?(last), do: [], else: last
 
-    case {last_meaningful_run, List.last(lines)} do
+    case {last_meaningful_run, last} do
       {%{hard_break: true}, []} when length(lines) > 1 -> Enum.drop(lines, -1)
       {_, []} when terminal_newline? and length(lines) > 1 -> Enum.drop(lines, -1)
       _ -> lines
@@ -11326,13 +15393,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           line_runs
           |> Enum.reverse()
           |> Enum.split_while(fn run ->
-            Map.get(run, :type) == :soft_break or
-              (Map.get(run, :type) not in [
+            :maps.get(:type, run, nil) == :soft_break or
+              (:maps.get(:type, run, nil) not in [
                  :inline_block,
                  :inline_image,
                  :inline_positioning_marker
                ] and
-                 Map.get(run.style, :white_space) not in [:pre, :pre_wrap, :break_spaces] and
+                 :maps.get(:white_space, run.style, nil) not in [:pre, :pre_wrap, :break_spaces] and
                  HtmlValidator.trim_ascii_whitespace(run.text) == "")
           end)
 
@@ -11364,16 +15431,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp append_inline_atomic(lines, run, width) do
     current_line = List.last(lines) || []
 
+    current_line =
+      if NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.empty_line?(current_line) and
+           Enum.any?(current_line, &Map.has_key?(&1, :_float_exclusion)) do
+        FloatLayout.fit_line(
+          current_line,
+          inline_run_width(run, width),
+          inline_line_height(current_line ++ [run], run.style, width)
+        )
+      else
+        current_line
+      end
+
+    lines = List.replace_at(lines, -1, current_line)
+
     # The containing inline context decides placement breaks. An atomic
     # control's editor white-space applies only to its own contents.
-    outer_white_space = Map.get(run, :_inline_outer_white_space, Map.get(run.style, :white_space))
+    outer_white_space =
+      Map.get(run, :_inline_outer_white_space, :maps.get(:white_space, run.style, nil))
 
     case is_number(width) and outer_white_space not in [:nowrap, :pre] and
            Enum.any?(current_line, &(Map.get(&1, :type) != :inline_positioning_marker)) and
            inline_line_width(current_line, width) + inline_run_width(run, width) >
              width do
-      true -> List.update_at(lines, -1, &select_discretionary_break/1) ++ [[run]]
-      false -> List.update_at(lines, length(lines) - 1, &(&1 ++ [run]))
+      true ->
+        lines
+        |> List.update_at(-1, &select_discretionary_break/1)
+        |> NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line()
+        |> List.update_at(-1, &(&1 ++ [run]))
+
+      false ->
+        List.update_at(lines, length(lines) - 1, &(&1 ++ [run]))
     end
   end
 
@@ -11392,8 +15480,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         case NativeElixirPdfUtilities.HtmlToPdf.RubyLayout.split(
                run.style._ruby_box,
                max(available, 0.0)
-             ) do
-          {:ok, {prefix, suffix}} ->
+             )
+             |> layout_value() do
+          {prefix, suffix} ->
             fragments =
               Enum.map([prefix, suffix], fn measured ->
                 run
@@ -11409,31 +15498,74 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             lines = List.update_at(lines, -1, &(&1 ++ [prefix]))
 
             append_wrapped_ruby(
-              List.update_at(lines, -1, &select_discretionary_break/1) ++ [[]],
+              NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(
+                List.update_at(lines, -1, &select_discretionary_break/1)
+              ),
               suffix,
               width
             )
 
-          {:ok, nil} ->
+          nil ->
             if Enum.any?(current, &(Map.get(&1, :type) != :inline_positioning_marker)) do
               append_wrapped_ruby(
-                List.update_at(lines, -1, &select_discretionary_break/1) ++ [[]],
+                NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(
+                  List.update_at(lines, -1, &select_discretionary_break/1)
+                ),
                 run,
                 width
               )
             else
               List.update_at(lines, -1, &(&1 ++ [run]))
             end
-
-          {:error, _} = error ->
-            throw({:render_resource_limit, error})
         end
     end
   end
 
   defp append_wrapped_inline_text(lines, run, width) do
-    case width do
-      width when is_number(width) and width > 0 ->
+    cond do
+      String.contains?(run.text, "\t") ->
+        parts =
+          NativeGlyphSourceValidator.partition_run(
+            run,
+            Regex.split(~r/(\t)/u, run.text, include_captures: true, trim: true)
+          )
+
+        Enum.reduce(parts, lines, fn part, lines ->
+          if part.text == "\t" do
+            position =
+              Enum.reduce(List.last(lines) || [], 0.0, fn fragment, position ->
+                position + inline_fragment_advance(fragment, width)
+              end)
+
+            space_width =
+              Map.get_lazy(part, :_tab_space_width, fn ->
+                text_width(" ", part.style) + :maps.get(:letter_spacing, part.style, 0.0)
+              end)
+
+            advance =
+              NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.tab_advance(
+                part.style,
+                position,
+                space_width
+              )
+
+            part =
+              part
+              |> NativeGlyphSourceValidator.expand_tabs(" ", [1])
+              |> Map.put(:_tab_advance, advance)
+              |> Map.put(:_tab_space_width, space_width)
+              |> Map.put(:_tab_actual_text, "\t")
+              |> Map.put(:merge_key, System.unique_integer([:positive]))
+
+            if is_number(width) and width > 0,
+              do: append_inline_token(lines, part, width),
+              else: List.update_at(lines, -1, &(&1 ++ [part]))
+          else
+            append_wrapped_inline_text(lines, part, width)
+          end
+        end)
+
+      is_number(width) and width > 0 ->
         merge_key = System.unique_integer([:positive])
 
         tokens =
@@ -11444,10 +15576,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             inline_context_text(List.last(lines) || [])
           )
 
-        {tokens, _} =
-          Enum.map_reduce(tokens, 0, fn token, offset ->
-            {NativeGlyphSourceValidator.slice_run(run, offset, token), offset + byte_size(token)}
-          end)
+        tokens = NativeGlyphSourceValidator.partition_run(run, tokens)
 
         tokens
         |> Enum.reduce(lines, fn token_run, acc ->
@@ -11458,7 +15587,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           )
         end)
 
-      _ ->
+      true ->
         List.update_at(lines, length(lines) - 1, &(&1 ++ [run]))
     end
   end
@@ -11469,29 +15598,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         [text]
 
       %{line_break: :anywhere} ->
-        String.graphemes(text)
+        UnicodeGrapheme.graphemes(text)
 
       %{overflow_wrap: :anywhere} when intrinsic? ->
-        String.graphemes(text)
+        UnicodeGrapheme.graphemes(text)
 
       %{word_break: :break_word} when intrinsic? ->
-        String.graphemes(text)
+        UnicodeGrapheme.graphemes(text)
 
       _ ->
-        case NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.segments(
-               text,
-               before,
-               Map.get(style, :white_space) == :break_spaces
-             ) do
-          {:ok, tokens} -> tokens
-          {:error, _} = error -> throw({:render_resource_limit, error})
-        end
+        NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.segments(text, before, style)
+        |> layout_value()
     end
   end
 
   defp append_inline_token(lines, run, width) do
     current_line = List.last(lines) || []
-    mode = Map.get(run.style, :white_space)
+    empty? = NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.empty_line?(current_line)
+
+    run =
+      if Map.has_key?(run, :_tab_actual_text) do
+        position = Enum.reduce(current_line, 0.0, &(&2 + inline_fragment_advance(&1, width)))
+
+        advance =
+          NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.tab_advance(
+            run.style,
+            position,
+            run._tab_space_width
+          )
+
+        Map.put(run, :_tab_advance, advance)
+      else
+        run
+      end
+
+    mode = :maps.get(:white_space, run.style, nil)
     preserve? = mode in [:pre, :pre_wrap, :break_spaces]
     nowrap? = mode in [:nowrap, :pre]
 
@@ -11504,147 +15645,161 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     run =
-      if preserve? and String.contains?(run.text, "\t") do
-        space_width = text_width(" ", run.style)
-        start_width = inline_line_width(current_line, width)
-
-        {text, _width, tab_counts} =
-          run.text
-          |> String.split("\t", trim: false)
-          |> Enum.with_index()
-          |> Enum.reduce({"", start_width, []}, fn {part, index}, {text, advance, counts} ->
-            spaces =
-              cond do
-                index == 0 -> 0
-                space_width <= 0 -> 0
-                true -> 8 - Integer.mod(round(advance / space_width), 8)
-              end
-
-            prefix = String.duplicate(" ", spaces)
-
-            {text <> prefix <> part, advance + spaces * space_width + text_width(part, run.style),
-             if(index == 0, do: counts, else: counts ++ [spaces])}
-          end)
-
-        NativeGlyphSourceValidator.expand_tabs(run, text, tab_counts)
-      else
-        run
-      end
-
-    run =
       if nowrap? and not preserve? and
-           Enum.all?(current_line, &(Map.get(&1, :type) == :inline_positioning_marker)),
+           empty?,
          do: NativeGlyphSourceValidator.trim_run(run, trim_leading_inline_whitespace(run.text)),
          else: run
 
-    token_text =
-      if mode in [:pre, :break_spaces],
-        do: run.text,
-        else: trim_trailing_inline_text(run.text)
+    whitespace? = not preserve? and HtmlValidator.trim_ascii_whitespace(run.text) == ""
 
-    token_width = if emergency?, do: text_width(token_text, run.style)
+    current_line =
+      if empty? and not whitespace? and
+           Enum.any?(current_line, &Map.has_key?(&1, :_float_exclusion)) do
+        text =
+          if emergency?,
+            do: List.first(UnicodeGrapheme.graphemes(run.text)) || "",
+            else: trim_trailing_inline_text(run.text)
 
-    # Adjacent tokens in one run share one rounded fragment. Styled runs remain separate.
-    candidate_width =
-      current_line
-      |> append_inline_line_run(%{run | text: token_text})
-      |> Enum.reduce(0.0, fn fragment, total ->
-        total +
-          NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.snap_fragment_width(
-            inline_run_width(fragment, width)
-          )
-      end)
+        FloatLayout.fit_line(
+          current_line,
+          text_width(text, run.style),
+          inline_line_height(current_line ++ [run], run.style, width)
+        )
+      else
+        current_line
+      end
+
+    lines = List.replace_at(lines, -1, current_line)
 
     cond do
-      not preserve? and HtmlValidator.trim_ascii_whitespace(run.text) == "" and
-          Enum.all?(current_line, &(Map.get(&1, :type) == :inline_positioning_marker)) ->
+      whitespace? and empty? ->
         lines
 
-      # Collapsible trailing space cannot create a line of its own, including
-      # after an atomic inline that already overflows the available width.
-      not preserve? and HtmlValidator.trim_ascii_whitespace(run.text) == "" ->
+      whitespace? or (empty? and not emergency?) ->
         List.update_at(lines, length(lines) - 1, &append_inline_line_run(&1, run))
-
-      # An indivisible grapheme must overflow; splitting it again cannot make progress.
-      current_line == [] and emergency? and token_width > width and
-          length(String.graphemes(run.text)) > 1 ->
-        append_break_word_token(lines, run, width)
-
-      current_line != [] and
-          not NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.fits_width?(
-            candidate_width,
-            width
-          ) ->
-        break? =
-          case List.last(current_line) do
-            %{text: text, merge_key: key}
-            when text != "" and key == run.merge_key and mode not in [:nowrap, :pre] ->
-              true
-
-            _ ->
-              previous =
-                current_line
-                |> Enum.reverse()
-                |> inline_break_run()
-
-              inline_break_boundary?(previous, run, current_line)
-          end
-
-        if break? do
-          lines = List.update_at(lines, -1, &select_discretionary_break/1)
-
-          next_run =
-            NativeGlyphSourceValidator.trim_run(
-              run,
-              if(preserve?, do: run.text, else: trim_leading_inline_whitespace(run.text))
-            )
-
-          if emergency? and token_width > width and not Map.get(run, :emergency_break, false) do
-            append_break_word_token(lines ++ [[]], next_run, width)
-          else
-            lines ++ [[next_run]]
-          end
-        else
-          {prefix, tail} = split_unbroken_inline_tail(current_line, run)
-
-          word_width =
-            if emergency?,
-              do: inline_line_width(tail, width) - text_width(run.text, run.style) + token_width
-
-          cond do
-            emergency? and word_width > width and not Map.get(run, :emergency_break, false) ->
-              lines =
-                if prefix == [],
-                  do: List.replace_at(lines, -1, []),
-                  else: List.replace_at(lines, -1, select_discretionary_break(prefix)) ++ [[]]
-
-              Enum.reduce(tail, lines, fn fragment, acc ->
-                cond do
-                  Map.get(fragment, :type) in [
-                    :inline_block,
-                    :inline_image,
-                    :inline_positioning_marker
-                  ] ->
-                    append_inline_atomic(acc, fragment, width)
-
-                  Map.get(fragment.style, :white_space) in [:nowrap, :pre] ->
-                    append_inline_token(acc, fragment, width)
-
-                  true ->
-                    append_break_word_token(acc, fragment, width)
-                end
-              end)
-
-            prefix == [] ->
-              List.update_at(lines, length(lines) - 1, &append_inline_line_run(&1, run))
-
-            true ->
-              List.replace_at(lines, -1, select_discretionary_break(prefix)) ++ [tail]
-          end
-        end
 
       true ->
-        List.update_at(lines, length(lines) - 1, &append_inline_line_run(&1, run))
+        token_text =
+          if mode in [:pre, :break_spaces],
+            do: run.text,
+            else: trim_trailing_inline_text(run.text)
+
+        token_width = if emergency?, do: text_width(token_text, run.style)
+
+        # Adjacent tokens in one run share one rounded fragment. Styled runs remain separate.
+        candidate_width =
+          current_line
+          |> append_inline_line_run(%{run | text: token_text})
+          |> NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.measured_width(width, fn fragment ->
+            NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.snap_fragment_width(
+              inline_run_width(fragment, width)
+            )
+          end)
+
+        cond do
+          # An indivisible grapheme must overflow; splitting it again cannot make progress.
+          empty? and emergency? and
+            token_width > width and
+              length(UnicodeGrapheme.graphemes(run.text)) > 1 ->
+            append_break_word_token(lines, run, width)
+
+          not empty? and
+              not NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.fits_width?(
+                candidate_width,
+                width
+              ) ->
+            break? =
+              case List.last(current_line) do
+                %{text: text, merge_key: key}
+                when text != "" and key == run.merge_key and mode not in [:nowrap, :pre] ->
+                  true
+
+                _ ->
+                  previous =
+                    current_line
+                    |> Enum.reverse()
+                    |> inline_break_run()
+
+                  inline_break_boundary?(previous, run, current_line)
+              end
+
+            if break? do
+              lines = List.update_at(lines, -1, &select_discretionary_break/1)
+
+              next_run =
+                NativeGlyphSourceValidator.trim_run(
+                  run,
+                  if(preserve?, do: run.text, else: trim_leading_inline_whitespace(run.text))
+                )
+
+              if emergency? and token_width > width and
+                   not :maps.get(:emergency_break, run, false) do
+                append_break_word_token(
+                  NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(lines),
+                  next_run,
+                  width
+                )
+              else
+                # A preserved tab uses the new line's stop origin after moving.
+                if Map.has_key?(next_run, :_tab_actual_text),
+                  do:
+                    append_inline_token(
+                      NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(lines),
+                      next_run,
+                      width
+                    ),
+                  else:
+                    NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(lines)
+                    |> List.update_at(-1, &(&1 ++ [next_run]))
+              end
+            else
+              {prefix, tail} = split_unbroken_inline_tail(current_line, run)
+
+              word_width =
+                if emergency?,
+                  do:
+                    inline_line_width(tail, width) - text_width(run.text, run.style) + token_width
+
+              cond do
+                emergency? and word_width > width and not :maps.get(:emergency_break, run, false) ->
+                  lines =
+                    if NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.empty_line?(prefix),
+                      do: List.replace_at(lines, -1, prefix),
+                      else:
+                        NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line(
+                          List.replace_at(lines, -1, select_discretionary_break(prefix))
+                        )
+
+                  Enum.reduce(tail, lines, fn fragment, acc ->
+                    cond do
+                      :maps.get(:type, fragment, nil) in [
+                        :inline_block,
+                        :inline_image,
+                        :inline_positioning_marker
+                      ] ->
+                        append_inline_atomic(acc, fragment, width)
+
+                      :maps.get(:white_space, fragment.style, nil) in [:nowrap, :pre] ->
+                        append_inline_token(acc, fragment, width)
+
+                      true ->
+                        append_break_word_token(acc, fragment, width)
+                    end
+                  end)
+
+                NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.empty_line?(prefix) ->
+                  List.update_at(lines, length(lines) - 1, &append_inline_line_run(&1, run))
+
+                true ->
+                  List.replace_at(lines, -1, select_discretionary_break(prefix))
+                  |> NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.next_line()
+                  |> List.update_at(-1, &(&1 ++ tail))
+              end
+            end
+
+          true ->
+            List.update_at(lines, length(lines) - 1, &append_inline_line_run(&1, run))
+        end
     end
   end
 
@@ -11655,26 +15810,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         true
 
       %{type: type} when type in [:inline_block, :inline_image] ->
-        Map.get(run.style, :white_space) not in [:nowrap, :pre]
+        :maps.get(:white_space, run.style, nil) not in [:nowrap, :pre]
 
       %{text: previous_text, style: previous_style} ->
-        mode = Map.get(run.style, :white_space)
+        mode = :maps.get(:white_space, run.style, nil)
 
         cond do
           mode == :pre ->
             false
 
           mode == :nowrap ->
-            Map.get(previous_style, :white_space) not in [:nowrap, :pre] and
+            :maps.get(:white_space, previous_style, nil) not in [:nowrap, :pre] and
               (Regex.match?(~r/[ \t\f\r]$/u, previous_text) or
                  Regex.match?(~r/^[ \t\f\r]/u, run.text))
 
-          Map.get(previous, :merge_key) == Map.get(run, :merge_key) ->
+          :maps.get(:merge_key, previous, nil) == :maps.get(:merge_key, run, nil) ->
             true
 
-          Map.get(run, :emergency_break, false) or
-            Map.get(run.style, :line_break) == :anywhere or
-              Map.get(previous_style, :line_break) == :anywhere ->
+          :maps.get(:emergency_break, run, false) or
+            :maps.get(:line_break, run.style, nil) == :anywhere or
+              :maps.get(:line_break, previous_style, nil) == :anywhere ->
             # A style boundary cannot split an extended grapheme cluster.
             last_cluster =
               line
@@ -11682,27 +15837,31 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               |> Enum.take_while(&(Map.get(&1, :type) not in [:inline_block, :inline_image]))
               |> Enum.reverse()
               |> Enum.map_join(& &1.text)
-              |> String.graphemes()
+              |> UnicodeGrapheme.graphemes()
               |> List.last()
 
-            List.first(String.graphemes(last_cluster <> run.text)) == last_cluster
+            List.first(UnicodeGrapheme.graphemes(last_cluster <> run.text)) == last_cluster
 
           true ->
             # UAX #14 context crosses inline markup. Atomic boxes are independent boundaries.
             before = inline_context_text(line)
 
-            case NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.boundary?(
-                   before,
-                   run.text,
-                   mode == :break_spaces or Map.get(previous_style, :white_space) == :break_spaces
-                 ) do
-              {:ok, allowed?} -> allowed?
-              {:error, _} = error -> throw({:render_resource_limit, error})
-            end
+            NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.boundary?(
+              before,
+              run.text,
+              Map.put(
+                run.style,
+                :white_space,
+                if(
+                  mode == :break_spaces or
+                    :maps.get(:white_space, previous_style, nil) == :break_spaces,
+                  do: :break_spaces,
+                  else: mode
+                )
+              )
+            )
+            |> layout_value()
         end
-
-      _ ->
-        false
     end
   end
 
@@ -11710,8 +15869,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # The same subject selection applies to both sides of a styled boundary.
   defp inline_break_run(runs) do
     Enum.find(runs, fn run ->
-      Map.get(run, :type) in [:inline_block, :inline_image, :soft_break] or
-        (Map.get(run, :type) != :inline_positioning_marker and run.text != "")
+      :maps.get(:type, run, nil) in [:inline_block, :inline_image, :soft_break] or
+        (:maps.get(:type, run, nil) != :inline_positioning_marker and run.text != "")
     end)
   end
 
@@ -11731,19 +15890,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     |> Enum.reverse()
     |> Enum.reduce_while({[], [run]}, fn {previous, index}, {[], tail} ->
       cond do
-        Map.get(previous, :type) == :soft_break ->
+        :maps.get(:type, previous, nil) == :soft_break ->
           {:halt, {Enum.take(line, index + 1), tail}}
 
-        Map.get(previous, :type) == :inline_positioning_marker or
+        Map.has_key?(previous, :_text_indent_policy) ->
+          {:halt, {Enum.take(line, index + 1), tail}}
+
+        :maps.get(:type, previous, nil) == :inline_positioning_marker or
             (previous.text == "" and
-               Map.get(previous, :type) not in [:inline_block, :inline_image]) ->
+               :maps.get(:type, previous, nil) not in [:inline_block, :inline_image]) ->
           {:cont, {[], [previous | tail]}}
 
         inline_break_boundary?(previous, inline_break_run(tail), Enum.take(line, index + 1)) ->
           {:halt, {Enum.take(line, index + 1), tail}}
 
-        Map.get(previous, :type) in [:inline_block, :inline_image] ->
-          if Map.get(run.style, :white_space) in [:nowrap, :pre],
+        :maps.get(:type, previous, nil) in [:inline_block, :inline_image] ->
+          if :maps.get(:white_space, run.style, nil) in [:nowrap, :pre],
             do: {:cont, {[], [previous | tail]}},
             else: {:halt, {Enum.take(line, index + 1), tail}}
 
@@ -11781,23 +15943,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       |> Enum.with_index()
       |> Enum.reverse()
       |> Enum.find(fn {run, _} ->
-        Map.get(run, :type) in [:inline_block, :inline_image, :soft_break] or
-          (Map.get(run, :type) != :inline_positioning_marker and run.text != "")
+        :maps.get(:type, run, nil) in [:inline_block, :inline_image, :soft_break] or
+          (:maps.get(:type, run, nil) != :inline_positioning_marker and run.text != "")
       end)
 
-    if Map.get(run, :type) in [:inline_block, :inline_image, :soft_break],
+    if :maps.get(:type, run, nil) in [:inline_block, :inline_image, :soft_break],
       do: line,
       else: List.update_at(line, index, &Map.put(&1, :_css_break_after, true))
   end
 
   defp append_break_word_token(lines, run, width) do
-    {fragments, _} =
-      run.text
-      |> String.graphemes()
-      |> Enum.map_reduce(0, fn grapheme, offset ->
-        {NativeGlyphSourceValidator.slice_run(run, offset, grapheme),
-         offset + byte_size(grapheme)}
-      end)
+    fragments = NativeGlyphSourceValidator.partition_run(run, UnicodeGrapheme.graphemes(run.text))
 
     fragments
     |> Enum.reduce(lines, fn fragment, acc ->
@@ -11811,8 +15967,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp append_inline_line_run(line, run) do
     case List.last(line) do
-      %{merge_key: merge_key} ->
-        case merge_key == Map.get(run, :merge_key) do
+      %{merge_key: merge_key} = previous ->
+        case merge_key == :maps.get(:merge_key, run, nil) and
+               not Map.has_key?(previous, :_tab_advance) and
+               not Map.has_key?(run, :_tab_advance) do
           true ->
             List.update_at(
               line,
@@ -11830,9 +15988,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp inline_line_width(line_runs, available_width) do
-    Enum.reduce(line_runs, 0.0, fn run, width ->
-      width + inline_run_width(run, available_width)
-    end)
+    NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.measured_width(
+      line_runs,
+      available_width,
+      &inline_run_width(&1, available_width)
+    )
   end
 
   # Text fragments occupy fixed CSS layout units. Atomic runs already carry
@@ -11840,7 +16000,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp inline_fragment_advance(run, available_width) do
     width = inline_run_width(run, available_width)
 
-    case Map.get(run, :type) do
+    case :maps.get(:type, run, nil) do
       type when type in [nil, :text] ->
         NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.snap_fragment_width(width)
 
@@ -11862,17 +16022,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   @spec inline_runs([term()], map()) ::
           {:ok, [map()]} | {:error, :invalid_layout}
-  defp inline_runs(children, parent_style) do
+  @spec inline_runs([term()], map(), boolean()) ::
+          {:ok, [map()]} | {:error, :invalid_layout}
+  defp inline_runs(children, parent_style, prepare? \\ true) do
     result =
-      Enum.reduce_while(children, {:ok, []}, fn child, {:ok, runs} ->
-        case append_inline_run(child, runs, parent_style) do
-          {:ok, runs} -> {:cont, {:ok, runs}}
-          {:error, reason} -> {:halt, {:error, reason}}
-        end
-      end)
+      case parent_style do
+        %{reading_flow: :source_order, _reading_scope: _} ->
+          ordered_inline_runs(children, parent_style)
+
+        _ ->
+          Enum.reduce_while(children, {:ok, []}, fn child, {:ok, runs} ->
+            case append_inline_run(child, runs, parent_style) do
+              {:ok, runs} -> {:cont, {:ok, runs}}
+              {:error, reason} -> {:halt, {:error, reason}}
+            end
+          end)
+      end
 
     case result do
       {:ok, runs} ->
+        runs =
+          NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.trim_runs(runs, parent_style)
+
         adjusted =
           runs
           |> Enum.with_index()
@@ -11884,20 +16055,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
                 before =
                   if index > 0 and match?(%{text: text} when text != "", previous),
-                    do: measured.overhang,
+                    do: Map.get(measured, :overhang_before, measured.overhang),
                     else: 0.0
 
                 after_width =
                   if match?(%{text: text} when text != "", following),
-                    do: measured.overhang,
+                    do: Map.get(measured, :overhang_after, measured.overhang),
                     else: 0.0
 
-                before_delta = before - Map.get(run, :_ruby_overhang_before, 0.0)
-                after_delta = after_width - Map.get(run, :_ruby_overhang_after, 0.0)
+                before_delta = before - :maps.get(:_ruby_overhang_before, run, 0.0)
+                after_delta = after_width - :maps.get(:_ruby_overhang_after, run, 0.0)
 
                 measured = %{
                   measured
-                  | boxes: shift_layout_boxes(measured.boxes, -before_delta, 0.0)
+                  | boxes:
+                      shift_layout_boxes(
+                        measured.boxes,
+                        -if(:maps.get(:direction, style, :ltr) == :rtl,
+                          do: after_delta,
+                          else: before_delta
+                        ),
+                        0.0
+                      )
                 }
 
                 run
@@ -11914,11 +16093,67 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             end
           end)
 
-        {:ok, adjusted}
+        if prepare? do
+          with {:ok, adjusted} <-
+                 NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.prepare_runs(
+                   adjusted,
+                   parent_style,
+                   &rounded_content_size/4
+                 ),
+               {:ok, adjusted} <-
+                 NativeElixirPdfUtilities.HtmlToPdf.Hyphenator.prepare_runs(adjusted) do
+            adjusted =
+              NativeElixirPdfUtilities.HtmlToPdf.TextSpacing.prepare_runs(
+                adjusted,
+                parent_style,
+                &text_style/1
+              )
+
+            with {:ok, runs} <-
+                   NativeElixirPdfUtilities.HtmlToPdf.InlineBidi.prepare(adjusted, parent_style) do
+              if is_map_key(parent_style, :_reading_source) do
+                {runs, _} =
+                  Enum.map_reduce(runs, 0, fn run, offset ->
+                    {Map.put(run, :_reading_offset, offset), offset + byte_size(run.text)}
+                  end)
+
+                {:ok, runs}
+              else
+                {:ok, runs}
+              end
+            end
+          end
+        else
+          {:ok, adjusted}
+        end
 
       error ->
         error
     end
+  end
+
+  defp ordered_inline_runs(children, parent_style) do
+    children
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {child, index}, {:ok, runs} ->
+      case append_inline_run(child, [], parent_style) do
+        {:ok, fragments} ->
+          item = %{index: index, style: child.style}
+
+          fragments =
+            NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.attach(
+              fragments,
+              parent_style,
+              item,
+              :block
+            )
+
+          {:cont, {:ok, runs ++ fragments}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
   end
 
   defp append_inline_run(child, runs, parent_style) do
@@ -11928,10 +16163,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           %{
             child
             | style:
-                Map.put(
-                  style,
+                style
+                |> with_containing_axes(parent_style)
+                |> Map.put(
                   :_containing_height,
-                  Map.get(parent_style, :_inline_available_height)
+                  :maps.get(:_inline_available_height, parent_style, nil)
                 )
           }
 
@@ -11940,6 +16176,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       end
 
     case child do
+      %{type: :element, style: style}
+      when style.display in [:inline, :inline_block, :inline_flex, :inline_grid, :inline_table] and
+             (is_map_key(style, :_writing_orthogonal) or
+                (is_map_key(style, :writing_mode) and style.writing_mode != :horizontal_tb and
+                   not is_map_key(style, :_writing_plane))) ->
+        available = :maps.get(:_inline_available_height, parent_style, nil) || 0.0
+
+        with {:ok, boxes, bottom} <-
+               NativeElixirPdfUtilities.HtmlToPdf.WritingModeLayout.layout(
+                 child,
+                 0.0,
+                 0.0,
+                 available,
+                 &do_layout_block/4,
+                 fn node, kind -> intrinsic_content_width(node.children, node.style, kind) end
+               ) do
+          [group] = boxes
+
+          measured = %{
+            width: group.writing_extent.width,
+            ascent: -bottom,
+            descent: 0.0,
+            boxes: shift_layout_boxes(boxes, 0.0, -bottom)
+          }
+
+          run = %{
+            type: :inline_block,
+            text: "",
+            style:
+              style
+              |> Map.put(:display, :inline)
+              |> Map.put(:_writing_box, measured),
+            children: [],
+            _inline_content_width: measured.width,
+            _inline_content_height: measured.ascent,
+            _inline_baseline_depth: measured.ascent,
+            _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal)
+          }
+
+          {:ok, runs ++ [run]}
+        end
+
       %{type: :element, style: %{display: :inline, _static_position_anchor: anchor} = style} ->
         {:ok,
          runs ++
@@ -11949,7 +16227,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                text: "",
                style: text_style(parent_style),
                _static_position_anchor: anchor,
-               _static_position_block: Map.get(style, :_static_position_block, false),
+               _static_position_block: :maps.get(:_static_position_block, style, false),
                inline_positioning_contexts: []
              }
            ]}
@@ -11964,12 +16242,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
              ) do
           {:ok, groups} ->
             contexts =
-              if Map.get(style, :position, :static) == :relative do
+              if :maps.get(:position, style, :static) == :relative do
                 [
                   %{
                     id: System.unique_integer([:positive]),
                     style: style,
-                    positioned_children: Map.get(ruby, :positioned_children, [])
+                    positioned_children: :maps.get(:positioned_children, ruby, [])
                   }
                 ]
               else
@@ -11986,7 +16264,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   _inline_content_width: measured.width,
                   _inline_content_height: measured.ascent + measured.descent,
                   _inline_baseline_depth: measured.ascent,
-                  _inline_outer_white_space: Map.get(parent_style, :white_space, :normal),
+                  _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal),
                   inline_positioning_contexts: contexts
                 }
               end)
@@ -12006,7 +16284,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           _inline_content_width: measured.width,
           _inline_content_height: measured.ascent + measured.descent,
           _inline_baseline_depth: measured.ascent,
-          _inline_outer_white_space: Map.get(parent_style, :white_space, :normal)
+          _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal)
         }
 
         {:ok, runs ++ [run]}
@@ -12014,30 +16292,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       %{type: :text, text: text, style: style} when is_binary(text) and is_map(style) ->
         text = normalize_inline_whitespace(text, style)
 
+        run = NativeGlyphSourceValidator.prepare_run(child, text)
+
+        run =
+          if String.contains?(text, "\t") do
+            container = Map.get(parent_style, :_tab_container_style, parent_style)
+            space_width = text_width(" ", container) + :maps.get(:letter_spacing, container, 0.0)
+            Map.put(run, :_tab_space_width, space_width)
+          else
+            run
+          end
+
         {:ok,
          append_whitespace_collapsed_run(
            runs,
-           NativeGlyphSourceValidator.prepare_run(child, text)
+           run
          )}
 
       %{type: :element, style: %{display: :inline} = style, children: children} = element
       when is_list(children) ->
-        style = inline_script_alignment(style, parent_style)
+        style = inline_script_alignment(style, parent_style, children)
+
+        style =
+          Map.put(
+            style,
+            :_tab_container_style,
+            Map.get(parent_style, :_tab_container_style, parent_style)
+          )
 
         style =
           Map.put(
             style,
             :_inline_available_height,
-            Map.get(parent_style, :_inline_available_height)
+            :maps.get(:_inline_available_height, parent_style, nil)
           )
 
-        case inline_runs(children, style) do
+        case inline_runs(children, style, false) do
           {:ok, child_runs} ->
-            split_context = List.first(Map.get(element, :split_inline_contexts, []))
+            split_context = List.first(:maps.get(:split_inline_contexts, element, []))
 
             child_runs =
               if child_runs == [] and
-                   (split_context != nil or is_number(Map.get(style, :vertical_align))) do
+                   (split_context != nil or is_number(:maps.get(:vertical_align, style, nil))) do
                 [
                   %{
                     type: :inline_positioning_marker,
@@ -12079,8 +16375,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
             child_runs =
               if split_context != nil or
-                   Map.get(style, :background_color) not in [nil, :transparent] or
-                   Map.get(style, :background_image) != nil or
+                   :maps.get(:background_color, style, nil) not in [nil, :transparent] or
+                   :maps.get(:background_image, style, nil) != nil or
+                   Map.has_key?(style, :background_images) or
+                   Map.get(style, :border_image_source) != nil or
+                   NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.present?(style) or
                    Enum.any?(border, fn {_side, width} -> width > 0 end) do
                 font_size = Map.fetch!(style, :font_size)
 
@@ -12095,7 +16394,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   end
 
                 last = length(child_runs) - 1
-                background_id = Map.get(element, :split_inline_background_id) || make_ref()
+                background_id = :maps.get(:split_inline_background_id, element, nil) || make_ref()
                 source_style = Map.get(element, :split_inline_source_style, style)
 
                 Enum.with_index(child_runs, fn run, index ->
@@ -12112,8 +16411,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                     style: Map.put(style, :border_widths, fragment_border),
                     ascent: ascent + padding.top + border.top,
                     descent: descent + padding.bottom + border.bottom,
-                    margin_side: Map.get(run, :_inline_margin_side),
-                    margin_width: Map.get(run, :_inline_margin_width, 0.0)
+                    margin_side: :maps.get(:_inline_margin_side, run, nil),
+                    margin_width: :maps.get(:_inline_margin_width, run, 0.0)
                   }
 
                   Map.update(run, :inline_backgrounds, [background], &[background | &1])
@@ -12123,40 +16422,39 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               end
 
             child_runs =
-              case Map.get(style, :position, :static) do
-                :relative ->
-                  context = %{
-                    id: System.unique_integer([:positive]),
-                    style: style,
-                    positioned_children: Map.get(element, :positioned_children, [])
-                  }
+              if :maps.get(:position, style, :static) in [:relative, :sticky] or
+                   NativeElixirPdfUtilities.Validators.CssCompositingValidator.group?(style) do
+                context = %{
+                  id: System.unique_integer([:positive]),
+                  style: style,
+                  positioned_children: :maps.get(:positioned_children, element, [])
+                }
 
-                  case child_runs do
-                    [] ->
-                      [
-                        %{
-                          type: :inline_positioning_marker,
-                          text: "",
-                          style: text_style(style),
-                          inline_positioning_contexts: [context]
-                        }
-                      ]
+                case child_runs do
+                  [] ->
+                    [
+                      %{
+                        type: :inline_positioning_marker,
+                        text: "",
+                        style: text_style(style),
+                        inline_positioning_contexts: [context]
+                      }
+                    ]
 
-                    child_runs ->
-                      Enum.map(child_runs, fn run ->
-                        contexts = [context | Map.get(run, :inline_positioning_contexts, [])]
-                        Map.put(run, :inline_positioning_contexts, contexts)
-                      end)
-                  end
-
-                _ ->
-                  child_runs
+                  child_runs ->
+                    Enum.map(child_runs, fn run ->
+                      contexts = [context | :maps.get(:inline_positioning_contexts, run, [])]
+                      Map.put(run, :inline_positioning_contexts, contexts)
+                    end)
+                end
+              else
+                child_runs
               end
 
             child_runs =
               case element do
                 %{tag: <<"h", level>>} when level in ?1..?6 ->
-                  case outline_heading(element) do
+                  case StyledText.heading_anchor(element) do
                     nil ->
                       child_runs
 
@@ -12170,7 +16468,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               end
 
             child_runs =
-              case Map.get(style, :html_target) do
+              case {Map.get(style, :publishing_anchor), child_runs} do
+                {nil, _} ->
+                  child_runs
+
+                {id, []} ->
+                  [
+                    %{
+                      type: :inline_positioning_marker,
+                      text: "",
+                      style: text_style(style),
+                      inline_positioning_contexts: [],
+                      publishing_targets: [id]
+                    }
+                  ]
+
+                {id, [first | rest]} ->
+                  [Map.update(first, :publishing_targets, [id], &[id | &1]) | rest]
+              end
+
+            child_runs =
+              case :maps.get(:html_target, style, nil) do
                 nil ->
                   child_runs
 
@@ -12194,18 +16512,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               end
 
             child_runs =
-              if Map.get(style, :vertical_align, :baseline) != :baseline do
+              if :maps.get(:vertical_align, style, :baseline) != :baseline do
                 depth = text_baseline_depth(style)
                 height = style.line_height
 
                 alignment =
-                  case Map.get(style, :vertical_align) do
-                    side when side in [:top, :bottom] ->
+                  case :maps.get(:vertical_align, style, nil) do
+                    side when side in [:top, :center, :bottom] ->
                       {side, depth, height}
 
                     :middle ->
                       height / 2 - depth +
-                        (HtmlValidator.text_x_height(parent_style) |> propagate_error()) / 2
+                        (HtmlValidator.text_x_height(parent_style) |> layout_value()) / 2
 
                     shift when is_number(shift) ->
                       shift
@@ -12255,22 +16573,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             child_runs =
               inherit_split_inline_contexts(
                 child_runs,
-                Map.get(element, :split_inline_contexts, [])
+                :maps.get(:split_inline_contexts, element, [])
               )
 
             child_runs =
-              if Map.get(element, :split_inline_text, false),
+              NativeElixirPdfUtilities.HtmlToPdf.InitialLetter.mark_runs(child_runs, style)
+
+            child_runs =
+              if :maps.get(:split_inline_text, element, false),
                 do: Enum.map(child_runs, &Map.put(&1, :split_inline_text, true)),
                 else: child_runs
 
+            child_runs =
+              case :maps.get(:white_space_trim, style, []) do
+                [] ->
+                  child_runs
+
+                controls ->
+                  before = %{
+                    type: :inline_whitespace_boundary,
+                    text: "",
+                    edge: :before,
+                    controls: controls,
+                    style: text_style(style)
+                  }
+
+                  after_run = %{before | edge: :after}
+                  [before | child_runs] ++ [after_run]
+              end
+
             {:ok,
              Enum.reduce(child_runs, runs, fn run, acc ->
-               case Map.get(run, :type) do
+               case :maps.get(:type, run, nil) do
                  type
                  when type in [
                         :inline_image,
                         :inline_block,
                         :inline_positioning_marker,
+                        :inline_whitespace_boundary,
                         :soft_break
                       ] ->
                    acc ++ [run]
@@ -12285,11 +16625,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
 
       %{type: :element, style: %{display: display} = style, children: children} = element
-      when display in [:inline_block, :inline_flex, :inline_grid] and is_list(children) ->
-        style = inline_script_alignment(style, parent_style)
+      when display in [:inline_block, :inline_flex, :inline_grid, :inline_table] and
+             is_list(children) ->
+        style = inline_script_alignment(style, parent_style, children)
 
         style =
-          if Map.get(style, :vertical_align) == :text_bottom do
+          if display == :inline_table,
+            do: Map.put(style, :_table_atomic_context, true),
+            else: style
+
+        style =
+          if :maps.get(:vertical_align, style, nil) == :text_bottom do
             font = text_font_face(parent_style)
 
             descent =
@@ -12304,9 +16650,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         style =
           if ((Map.has_key?(style, :_color_state) and
-                 not Map.get(style, :_html_content_skipped, false)) or
+                 not :maps.get(:_html_content_skipped, style, false)) or
                 Map.has_key?(style, :_file_display)) and
-               Map.get(style, :vertical_align, :baseline) == :middle do
+               :maps.get(:vertical_align, style, :baseline) == :middle do
             case HtmlValidator.text_x_height(parent_style) do
               height when is_number(height) ->
                 # Blink stores this platform font metric in whole CSS pixels.
@@ -12327,13 +16673,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
 
         inline_children =
-          if display == :inline_block and not Map.get(style, :_fieldset, false) do
+          if display == :inline_block and not :maps.get(:_fieldset, style, false) do
             inline_runs(
               children,
               Map.put(
                 style,
                 :_inline_available_height,
-                resolved_content_size(style, :height, Map.get(style, :_containing_height), nil)
+                resolved_content_size(
+                  style,
+                  :height,
+                  :maps.get(:_containing_height, style, nil),
+                  nil
+                )
               )
             )
           else
@@ -12348,7 +16699,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 text: "",
                 style: style,
                 runs: child_runs,
-                _inline_outer_white_space: Map.get(parent_style, :white_space, :normal)
+                _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal)
               }
 
             _ ->
@@ -12357,17 +16708,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 text: "",
                 style: style,
                 children: children,
-                _inline_outer_white_space: Map.get(parent_style, :white_space, :normal)
+                _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal)
               }
           end
 
         run =
-          case Map.get(style, :position, :static) do
-            :relative ->
+          case :maps.get(:position, style, :static) do
+            position when position in [:relative, :sticky] ->
               context = %{
                 id: System.unique_integer([:positive]),
                 style: style,
-                positioned_children: Map.get(element, :positioned_children, [])
+                positioned_children: :maps.get(:positioned_children, element, [])
               }
 
               Map.put(run, :inline_positioning_contexts, [context])
@@ -12379,7 +16730,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         run =
           case element do
             %{tag: <<"h", level>>} when level in ?1..?6 ->
-              case outline_heading(element) do
+              case StyledText.heading_anchor(element) do
                 nil -> run
                 heading -> Map.put(run, :outline_anchor, Map.put(heading, :id, make_ref()))
               end
@@ -12394,8 +16745,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         style = inline_script_alignment(style, parent_style)
 
         parent_x_height =
-          if Map.get(style, :vertical_align, :baseline) == :middle do
-            HtmlValidator.text_x_height(parent_style) |> propagate_error()
+          if :maps.get(:vertical_align, style, :baseline) == :middle do
+            HtmlValidator.text_x_height(parent_style) |> layout_value()
           else
             nil
           end
@@ -12407,9 +16758,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                type: :inline_image,
                text: "",
                _inline_parent_x_height: parent_x_height,
-               _inline_outer_white_space: Map.get(parent_style, :white_space, :normal),
+               _inline_outer_white_space: :maps.get(:white_space, parent_style, :normal),
                style: style,
-               _inline_available_height: Map.get(parent_style, :_inline_available_height)
+               _inline_available_height: :maps.get(:_inline_available_height, parent_style, nil)
              }
            ]}
 
@@ -12428,31 +16779,31 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   # Reuse the same parent-font baseline rule for ordinary text, atomic boxes and images.
-  defp inline_script_alignment(style, parent_style) do
-    case Map.get(style, :vertical_align) do
-      alignment when alignment in [:sub, :super] ->
-        # Blink resolves these parent-relative shifts in 1/64 CSS pixels.
-        parent_pixels = trunc(parent_style.font_size / @css_pixel_points * 64)
-
-        shift =
-          if alignment == :sub,
-            do: -(div(parent_pixels, 5) + 64) / 64 * @css_pixel_points,
-            else: (div(parent_pixels, 3) + 64) / 64 * @css_pixel_points
-
-        Map.put(style, :vertical_align, shift)
-
-      _ ->
-        style
+  defp inline_script_alignment(style, parent_style, children \\ []) do
+    case NativeElixirPdfUtilities.Validators.CssBaselineValidator.resolve(
+           style,
+           parent_style,
+           fn -> StyledText.descendant_text(children, :baseline) end
+         ) do
+      {:ok, resolved} -> resolved
+      error -> layout_value(error)
     end
   end
 
   defp inline_run_width(run, available_width) do
     case run do
+      %{_tab_advance: advance, text: text} ->
+        if text == "", do: 0.0, else: advance
+
       %{type: :inline_image, style: style} ->
         margin = Map.get(style, :margin, edges(0.0))
 
         {content_width, _height} =
-          image_content_size(style, available_width, Map.get(run, :_inline_available_height))
+          image_content_size(
+            style,
+            available_width,
+            :maps.get(:_inline_available_height, run, nil)
+          )
 
         Map.get(run, :_inline_content_width, content_width) + horizontal_box_size(style) +
           margin.left + margin.right
@@ -12464,11 +16815,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           margin.left + margin.right
 
       %{type: type} when type in [:inline_positioning_marker, :soft_break] ->
-        Map.get(run, :_inline_padding_width, 0.0)
+        :maps.get(:_inline_padding_width, run, 0.0)
 
       _ ->
-        text_width(run.text, run.style, Map.get(run, :_css_break_after, false))
+        inline_text_advance(
+          run,
+          text_width(run.text, run.style, :maps.get(:_css_break_after, run, false))
+        )
     end
+  end
+
+  # Reuse the same justification advance for fitting and an already prepared
+  # paint plan, without processing its discretionary characters a second time.
+  defp inline_text_advance(run, natural) do
+    spacing = :maps.get(:_justification_spacing, run.style, 0.0)
+
+    cluster_spacing =
+      if spacing == 0,
+        do: 0.0,
+        else: max(length(NativeGlyphSourceValidator.cluster_boundaries(run)) - 2, 0) * spacing
+
+    natural + cluster_spacing + :maps.get(:_justification_after, run, 0.0)
   end
 
   # Fixed browser layout precision applies before explicit inline and flex sizes
@@ -12480,7 +16847,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       # The authored numeric dimension names the border box in this mode.
       # Rounding the already reduced content would shrink an exact outer size.
       box_edges =
-        if Map.get(style, :box_sizing) == :border_box,
+        if :maps.get(:box_sizing, style, nil) == :border_box,
           do:
             if(property == :width,
               do: horizontal_box_size(style),
@@ -12495,6 +16862,45 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       )
     else
       size
+    end
+  end
+
+  # A definite or constrained editor height can add or remove the vertical
+  # scrollbar. Measure first without it, before fitting text to the client.
+  defp prepare_textarea_client(node, available_width) do
+    case node do
+      %{style: %{_textarea_scroll_extent: ink} = style} ->
+        style = %{style | _textarea_gutter: 0.0}
+
+        runs =
+          case node do
+            %{runs: runs} -> runs
+            %{children: children} -> inline_runs(children, style) |> layout_value()
+          end
+
+        width = inline_block_content_width(%{style: style, runs: runs}, available_width)
+        height = inline_content_height(runs, width, style)
+        available_height = Map.get(style, :_containing_height)
+        used = resolved_content_size(style, :height, available_height, height)
+        scroll_height = editor_intrinsic_size(style, :height, height) + ink
+
+        gutter =
+          if scroll_height > used,
+            do: NativeElixirPdfUtilities.Validators.ScrollbarValidator.thickness(style),
+            else: 0.0
+
+        %{node | style: %{style | _textarea_gutter: gutter}}
+
+      _ ->
+        node
+    end
+  end
+
+  defp editor_client_width(style, width) do
+    case style do
+      %{_textarea_gutter: gutter} -> max(width - gutter, 0.0)
+      %{form_kind: :listbox} -> max(width - 11.25, 0.0)
+      _ -> width
     end
   end
 
@@ -12527,18 +16933,61 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         style = Map.fetch!(run, :style)
 
         default_width =
-          case run do
-            %{runs: runs} ->
+          case {NativeElixirPdfUtilities.Validators.CssContainmentValidator.intrinsic(
+                  style,
+                  :width
+                ), run} do
+            {width, _} when is_number(width) ->
+              width
+
+            {nil, %{runs: runs}} ->
               runs
               |> inline_lines(nil, false)
               |> Enum.map(&intrinsic_inline_line_width(&1, available_width))
               |> Enum.max(fn -> 0.0 end)
 
-            %{children: children} ->
+            {nil, %{children: children}} ->
               intrinsic_width =
-                case Map.get(style, :display) do
+                case :maps.get(:display, style, nil) do
+                  :inline_table ->
+                    formed = HtmlTableValidator.form(children, style) |> layout_value()
+                    count = max(table_column_count(formed.rows), length(formed.columns))
+                    collapse = :maps.get(:border_collapse, style, :separate)
+
+                    spacing =
+                      if collapse == :collapse,
+                        do: 0.0,
+                        else:
+                          Float.floor(
+                            elem(Map.get(style, :border_spacing, {1.5, 1.5}), 0) /
+                              @css_pixel_points
+                          ) * @css_pixel_points
+
+                    widths = fn kind ->
+                      table_column_widths(
+                        formed.rows,
+                        formed.columns,
+                        count,
+                        0.0,
+                        :auto,
+                        collapse,
+                        spacing,
+                        kind
+                      )
+                      |> Enum.sum()
+                    end
+
+                    if count == 0,
+                      do: {0.0, 0.0},
+                      else:
+                        {widths.(:min_content) + spacing * (count + 1),
+                         widths.(:max_content) + spacing * (count + 1)}
+
                   :inline_grid ->
+                    style = GridTracks.expand(style, nil, nil)
                     {:ok, items} = grid_items(children)
+                    items = Enum.map(items, &GridTracks.place_lines(&1, style))
+                    {items, style} = GridTracks.prepend_implicit(items, style)
                     placed = place_grid_items(items, style)
                     count = grid_axis_count(placed, style, :column)
                     tracks = grid_tracks(style, :column, count)
@@ -12550,7 +16999,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                       resolve_grid_columns(
                         tracks,
                         intrinsics,
-                        Enum.sum(intrinsics),
+                        nil,
                         grid_column_gap(style),
                         :flex_start
                       )
@@ -12589,16 +17038,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
         margin = Map.get(style, :margin, edges(0.0))
 
+        {minimum, preferred} =
+          case default_width do
+            {minimum, maximum} -> {minimum, maximum}
+            width -> {0.0, width}
+          end
+
         default_width =
           case available_width do
             width when is_number(width) ->
               available_content_width =
                 max(width - horizontal_box_size(style) - margin.left - margin.right, 0.0)
 
-              min(default_width, available_content_width)
+              max(minimum, min(preferred, available_content_width))
 
             _ ->
-              default_width
+              preferred
           end
 
         rounded_content_size(style, :width, available_width, default_width)
@@ -12610,12 +17065,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp measure_inline_block(run, available_width) do
     # Atomic inline layout has no page fragmentation, even when a valid
     # prepared descendant omitted inherited style transport fields.
-    HtmlTableValidator.with_layout_context(:surface, fn ->
-      do_measure_inline_block(run, available_width)
+    FloatLayout.with_context(fn ->
+      HtmlTableValidator.with_layout_context(:surface, fn ->
+        do_measure_inline_block(run, available_width)
+      end)
     end)
   end
 
   defp do_measure_inline_block(run, available_width) do
+    run = prepare_textarea_client(run, available_width)
     style = run.style
     content_width = inline_block_content_width(run, available_width)
 
@@ -12644,13 +17102,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           {height, nil, nil, nil}
 
         %{runs: runs} ->
-          lines = inline_lines(runs, content_width)
+          client_width = max(content_width - Map.get(style, :_textarea_gutter, 0.0), 0.0)
+          lines = inline_lines(runs, client_width)
 
           has_flow_line =
-            Map.get(style, :form_kind) in [:text, :input_button, :select] or
+            :maps.get(:form_kind, style, nil) in [:text, :input_button, :select] or
               Enum.any?(lines, &(&1 != [])) or Enum.any?(runs, &String.contains?(&1.text, "\n"))
 
-          height = if has_flow_line, do: inline_content_height(runs, lines, style), else: 0.0
+          height =
+            if has_flow_line,
+              do: inline_content_height(runs, lines, style, client_width),
+              else: 0.0
 
           baseline =
             if not has_flow_line do
@@ -12675,7 +17137,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
           try do
             result =
-              if style.display in [:inline_flex, :inline_grid] do
+              if style.display in [:inline_flex, :inline_grid, :inline_table] do
                 box_width = content_width + horizontal_box_size(style)
 
                 measured_style =
@@ -12723,8 +17185,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           end
       end
 
+    baseline =
+      case :maps.get(:baseline_source, style, :auto) do
+        :first -> first_baseline
+        :last -> baseline
+        :auto -> if style.display == :inline_table, do: first_baseline, else: baseline
+      end
+
     content_height =
-      rounded_content_size(style, :height, Map.get(style, :_containing_height), intrinsic_height)
+      rounded_content_size(
+        style,
+        :height,
+        :maps.get(:_containing_height, style, nil),
+        intrinsic_height
+      )
 
     margin = Map.get(style, :margin, edges(0.0))
     padding = Map.get(style, :padding, edges(0.0))
@@ -12733,7 +17207,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     # TextField controls propagate their inner editor baseline. Their clipping
     # does not trigger ordinary inline-block bottom-edge synthesis.
     baseline =
-      if Map.get(style, :form_kind) in [:text, :select] and baseline != nil,
+      if :maps.get(:form_kind, style, nil) in [:text, :select] and baseline != nil,
         do:
           baseline +
             NativeElixirPdfUtilities.Validators.HtmlFormValidator.initial_control_content_offset(
@@ -12755,14 +17229,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     # The empty swatch contributes its margin-edge baseline. The fixed UA
     # wrapper's bottom padding remains below that baseline inside the host.
     baseline =
-      if Map.has_key?(style, :_color_state) and not Map.get(style, :_html_content_skipped, false),
-        do:
-          content_height -
-            NativeElixirPdfUtilities.HtmlToPdf.ColorArtwork.wrapper_padding().vertical,
-        else: baseline
+      if Map.has_key?(style, :_color_state) and
+           not :maps.get(:_html_content_skipped, style, false),
+         do:
+           content_height -
+             NativeElixirPdfUtilities.HtmlToPdf.ColorArtwork.wrapper_padding().vertical,
+         else: baseline
 
     parent_x_height =
-      Map.get(style, :_file_parent_x_height, Map.get(style, :_color_parent_x_height))
+      Map.get(style, :_file_parent_x_height, :maps.get(:_color_parent_x_height, style, nil))
 
     baseline =
       if parent_x_height != nil,
@@ -12772,18 +17247,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         else: baseline
 
     first_baseline =
-      if Map.has_key?(style, :_color_state) and not Map.get(style, :_html_content_skipped, false),
-        do: baseline,
-        else: first_baseline
+      if Map.has_key?(style, :_color_state) and
+           not :maps.get(:_html_content_skipped, style, false),
+         do: baseline,
+         else: first_baseline
 
     bottom_baseline =
       baseline == nil or
-        (Map.get(style, :overflow, :visible) != :visible and
-           Map.get(style, :form_kind) not in [:text, :select] and
+        (:maps.get(:overflow, style, :visible) != :visible and
+           :maps.get(:form_kind, style, nil) not in [:text, :select] and
            not Map.has_key?(style, :_number_state) and
            not Map.has_key?(style, :_temporal_display) and
            (not Map.has_key?(style, :_color_state) or
-              Map.get(style, :_html_content_skipped, false)) and
+              :maps.get(:_html_content_skipped, style, false)) and
            not Map.has_key?(style, :_file_display))
 
     first_baseline =
@@ -12804,7 +17280,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         else: border.top + padding.top + baseline
 
     baseline =
-      case Map.get(style, :vertical_align) do
+      case :maps.get(:vertical_align, style, nil) do
         offset when is_number(offset) -> baseline + offset
         _ -> baseline
       end
@@ -12841,7 +17317,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       style = Map.put(child.style, :_measure_inline_baseline, reference)
 
       style =
-        if Map.get(style, :position) == :relative,
+        if :maps.get(:position, style, nil) == :relative,
           do: Map.put(style, :position, :static),
           else: style
 
@@ -12866,8 +17342,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       runs
       |> Enum.reverse()
       |> Enum.find(fn previous ->
-        Map.get(previous, :type) != :soft_break and
-          not Map.get(previous, :_empty_inline_strut, false)
+        :maps.get(:type, previous, nil) != :soft_break and
+          not :maps.get(:_empty_inline_strut, previous, false)
       end)
 
     text =
@@ -12889,23 +17365,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     case List.last(runs) do
       %{text: previous_text} = previous ->
         same_format? =
-          Map.drop(previous, [:text, :source_glyph_characters]) ==
-            Map.drop(run, [:text, :source_glyph_characters])
+          Map.drop(previous, [
+            :text,
+            :source_glyph_characters,
+            :bidi_characters,
+            :publishing_characters,
+            :generated_characters
+          ]) ==
+            Map.drop(run, [
+              :text,
+              :source_glyph_characters,
+              :bidi_characters,
+              :publishing_characters,
+              :generated_characters
+            ])
 
         join? =
-          if same_format? and not Map.get(run.style, :_quote_shaping, false) do
-            case NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.transparent_format_boundary?(
-                   previous_text,
-                   text
-                 ) do
-              {:ok, transparent?} -> transparent?
-              {:error, _} = error -> throw({:render_resource_limit, error})
-            end
+          if same_format? and not :maps.get(:_quote_shaping, run.style, false) do
+            NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.transparent_format_boundary?(
+              previous_text,
+              text,
+              run.style
+            )
+            |> layout_value()
           else
             false
           end
 
-        if same_format? and (Map.get(run.style, :_quote_shaping, false) or join?) do
+        if same_format? and (:maps.get(:_quote_shaping, run.style, false) or join?) do
           List.replace_at(runs, -1, NativeGlyphSourceValidator.merge_runs(previous, run))
         else
           runs ++ [run]
@@ -12927,12 +17414,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   end
 
   defp trim_trailing_inline_text(text) do
+    # Callers discard empty and whitespace-only runs before trimming text.
     # A single trailing separator needs no regex. Longer runs retain the regex,
     # including its ability to match before a final LF without removing that LF.
     cond do
-      text == "" ->
-        text
-
       :binary.last(text) in [32, 9, 12, 13] and
           (byte_size(text) == 1 or
              :binary.at(text, byte_size(text) - 2) not in [32, 9, 12, 13]) ->
@@ -12950,7 +17435,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp text_box(run, x, y, width) do
     style = run.style
     font_face = text_font_face(style)
-    plan = inline_display_plan(run.text, style, Map.get(run, :_css_break_after, false))
+    plan = inline_display_plan(run.text, style, :maps.get(:_css_break_after, run, false))
+
+    plan =
+      if Map.has_key?(run, :_tab_actual_text),
+        do: %{plan | actual_text: run._tab_actual_text},
+        else: plan
+
+    plan =
+      case :maps.get(:hyphenation_characters, run, nil) do
+        characters when is_list(characters) ->
+          actual =
+            characters |> Enum.reject(& &1.generated?) |> Enum.map_join(&<<&1.codepoint::utf8>>)
+
+          %{plan | actual_text: actual}
+
+        _ ->
+          plan
+      end
+
+    plan =
+      case run do
+        %{generated_characters: characters} ->
+          %{
+            plan
+            | actual_text:
+                Enum.map_join(characters, fn char -> Enum.map_join(char.fragments, & &1.text) end)
+          }
+
+        _ ->
+          plan
+      end
 
     box = %{
       type: HtmlValidator.reserve_layout_box(:text),
@@ -12959,36 +17474,164 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       y: y,
       snap_to_css_pixel_grid: true,
       width: width,
-      annotation_width: prepared_text_width(plan.text, style),
+      annotation_width:
+        Map.get_lazy(run, :_tab_advance, fn ->
+          inline_text_advance(%{run | text: plan.text}, prepared_text_width(plan.text, style))
+        end),
       font: Font.pdf_name(font_face),
       font_face: font_face,
       font_size: Map.fetch!(style, :font_size),
-      letter_spacing: Map.get(style, :letter_spacing, 0.0),
+      letter_spacing: :maps.get(:letter_spacing, style, 0.0),
       line_height: Map.fetch!(style, :line_height),
       color: Map.fetch!(style, :color)
     }
+
+    box =
+      case style do
+        %{_contents_heading: anchor} ->
+          if String.trim(plan.text) == "", do: box, else: Map.put(box, :outline_anchor, anchor)
+
+        _ ->
+          box
+      end
+
+    box =
+      case style do
+        %{text_fill_color: :current_color} -> box
+        %{text_fill_color: :transparent} -> %{box | color: {0.0, 0.0, 0.0, 0.0}}
+        %{text_fill_color: color} -> %{box | color: color}
+        _ -> box
+      end
+
+    box =
+      case style do
+        %{text_stroke_width: width} when width > 0 ->
+          color =
+            case Map.get(style, :text_stroke_color, :current_color) do
+              :current_color -> style.color
+              :transparent -> {0.0, 0.0, 0.0, 0.0}
+              color -> color
+            end
+
+          box |> Map.put(:text_stroke_width, width) |> Map.put(:text_stroke_color, color)
+
+        _ ->
+          box
+      end
+
+    box =
+      case :maps.get(:word_spacing, style, 0.0) do
+        spacing when spacing == 0 -> box
+        spacing -> Map.put(box, :word_spacing, spacing)
+      end
+
+    box =
+      case :maps.get(:_justification_spacing, style, 0.0) do
+        spacing when spacing == 0 -> box
+        spacing -> Map.put(box, :_justification_spacing, spacing)
+      end
+
+    box =
+      case :maps.get(:_justification_boundaries, run, []) do
+        [] -> box
+        boundaries -> Map.put(box, :_justification_boundaries, boundaries)
+      end
+
+    box =
+      case :maps.get(:source_glyph_characters, run, nil) do
+        characters when is_list(characters) ->
+          if NativeElixirPdfUtilities.Validators.TextShapingValidator.required?(
+               font_face,
+               plan.text
+             ) do
+            Map.put(
+              box,
+              :_shaping_characters,
+              NativeGlyphSourceValidator.display_characters(characters, plan)
+            )
+          else
+            box
+          end
+
+        _ ->
+          box
+      end
+
+    box =
+      if :maps.get(:direction, style, :ltr) == :rtl,
+        do: Map.put(box, :bidi_direction, :rtl),
+        else: box
+
+    box =
+      case :maps.get(:bidi_characters, run, nil) do
+        records when is_list(records) and records != [] ->
+          characters = Enum.map(records, &%{displayed: <<&1.codepoint::utf8>>, fragments: [&1]})
+          selected = NativeGlyphSourceValidator.display_characters(characters, plan)
+          levels = Enum.map(selected, fn character -> hd(character.fragments).level end)
+          Map.put(box, :bidi_levels, levels)
+
+        _ ->
+          box
+      end
+
+    box =
+      case {:maps.get(:_hyphenation_source, run, nil),
+            :maps.get(:hyphenation_characters, run, nil)} do
+        {source, [_ | _] = characters} when is_map(source) ->
+          Map.merge(box, %{
+            _hyphenation_source: source,
+            _hyphenation_range: {hd(characters).start, List.last(characters).end}
+          })
+
+        _ ->
+          box
+      end
 
     native_glyph_runs =
       NativeGlyphSourceValidator.paint_runs(
         run,
         font_face,
-        Map.get(style, :letter_spacing, 0.0),
+        :maps.get(:letter_spacing, style, 0.0),
         plan
       )
+
+    box =
+      case run do
+        %{publishing_characters: characters} ->
+          ranges =
+            characters
+            |> Enum.flat_map(& &1.fragments)
+            |> Enum.reduce(%{}, fn fragment, acc ->
+              Map.update(acc, fragment.id, fragment.offset + 1, &max(&1, fragment.offset + 1))
+            end)
+
+          Map.put(box, :publishing_text_ranges, ranges)
+
+        _ ->
+          box
+      end
 
     box =
       if native_glyph_runs == [],
         do: box,
         else: Map.put(box, :native_glyph_runs, native_glyph_runs)
 
-    box = if plan.discretionary?, do: Map.put(box, :_css_actual_text, plan.actual_text), else: box
+    box =
+      if plan.text != plan.actual_text or Map.has_key?(run, :_hyphenation_source),
+        do: Map.put(box, :_css_actual_text, plan.actual_text),
+        else: box
+
+    box =
+      if :maps.get(:_overflow_marker, style, false),
+        do: Map.put(box, :_overflow_marker, true),
+        else: box
 
     box =
       case style do
         %{_math_native_group: group, _math_original_characters: characters} ->
           box
           |> Map.put(:_math_group, group)
-          |> Map.put(:_math_actual_source, Map.get(style, :_math_native_actual_source))
+          |> Map.put(:_math_actual_source, :maps.get(:_math_native_actual_source, style, nil))
           |> Map.put(
             :_math_actual_text,
             run.text |> String.codepoints() |> Enum.map_join(&Map.get(characters, &1, &1))
@@ -13000,14 +17643,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     box =
       box
-      |> Map.put(:form_owner, Map.get(style, :_form_owner))
+      |> Map.put(:form_owner, :maps.get(:_form_owner, style, nil))
       |> Map.merge(Map.take(style, [:link_destination]))
-      |> Map.put(:initial_option_id, Map.get(style, :_initial_option_id))
+      |> Map.put(:initial_option_id, :maps.get(:_initial_option_id, style, nil))
 
-    case Map.get(style, :link_url) do
-      link_url when is_binary(link_url) -> Map.put(box, :link_url, link_url)
-      _ -> box
-    end
+    box =
+      case :maps.get(:link_url, style, nil) do
+        link_url when is_binary(link_url) -> Map.put(box, :link_url, link_url)
+        _ -> box
+      end
+
+    NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
   end
 
   @doc "Paints a validator-prepared CSS background in an already allocated content rectangle."
@@ -13018,6 +17664,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   # Native gauge artwork shares the normal box path across inline, block, flex,
   # grid and positioned layout. The state is canonical validator output.
+  defp column_rule_boxes(style, x, y, height) do
+    width = Map.get(style, :column_rule_width, 2.25)
+    rule_style = Map.get(style, :column_rule_style, :none)
+
+    if width > 0 and rule_style not in [:none, :hidden] do
+      rule =
+        style
+        |> Map.put(:background_color, nil)
+        |> Map.put(:background_image, nil)
+        |> Map.delete(:background_images)
+        |> Map.put(:border_widths, %{top: 0.0, right: 0.0, bottom: 0.0, left: width})
+        |> Map.put(:border_styles, %{top: :none, right: :none, bottom: :none, left: rule_style})
+        |> Map.put(:border_colors, %{
+          top: nil,
+          right: nil,
+          bottom: nil,
+          left:
+            case Map.get(style, :column_rule_color, :current_color) do
+              :current_color -> style.color
+              color -> color
+            end
+        })
+        |> Map.put(:border_radius, 0.0)
+
+      background_box(rule, x - width / 2, y - height, width, height)
+    else
+      []
+    end
+  end
+
   defp background_box(style, x, y, width, height) do
     background_style =
       if Map.has_key?(style, :_range_state) and style.appearance == :auto do
@@ -13026,6 +17702,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         # form metadata. Its transparent fill carries geometry without ink.
         |> Map.put(:background_color, {0.0, 0.0, 0.0, 0.0})
         |> Map.put(:background_image, nil)
+        |> Map.delete(:background_images)
         |> Map.put(:border_styles, edges(:none))
       else
         style
@@ -13035,10 +17712,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
     background =
       if Map.has_key?(style, :embedded_document) or
-           match?(%{svg_document_image: _}, Map.get(style, :image)),
+           match?(%{svg_document_image: _}, :maps.get(:image, style, nil)),
          do:
            Enum.map(background, fn box ->
-             if Map.get(box, :role) == :iframe_border,
+             if :maps.get(:role, box, nil) == :iframe_border,
                do: box,
                else: Map.put(box, :role, :embedded_host_background)
            end),
@@ -13054,33 +17731,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     background =
       if Map.has_key?(style, :_file_display),
         do:
-          background ++
-            NativeElixirPdfUtilities.HtmlToPdf.FileArtwork.boxes(style, x, y, width, height),
+          (background ++
+             NativeElixirPdfUtilities.HtmlToPdf.FileArtwork.boxes(style, x, y, width, height))
+          |> NativeElixirPdfUtilities.HtmlToPdf.ControlArtwork.paint_parts(style),
         else: background
 
     background =
-      if Map.has_key?(style, :_color_state) and not Map.get(style, :_html_content_skipped, false),
-        do:
-          background ++
-            NativeElixirPdfUtilities.HtmlToPdf.ColorArtwork.boxes(style, x, y, width, height),
-        else: background
+      if Map.has_key?(style, :_color_state) and
+           not :maps.get(:_html_content_skipped, style, false),
+         do:
+           (background ++
+              NativeElixirPdfUtilities.HtmlToPdf.ColorArtwork.boxes(style, x, y, width, height))
+           |> NativeElixirPdfUtilities.HtmlToPdf.ControlArtwork.paint_parts(style),
+         else: background
 
     background =
       if Map.has_key?(style, :_range_state) do
-        background ++
-          NativeElixirPdfUtilities.HtmlToPdf.RangeArtwork.boxes(
-            style,
-            x,
-            y,
-            width,
-            height
-          )
+        (background ++
+           NativeElixirPdfUtilities.HtmlToPdf.RangeArtwork.boxes(
+             style,
+             x,
+             y,
+             width,
+             height
+           ))
+        |> NativeElixirPdfUtilities.HtmlToPdf.ControlArtwork.paint_parts(style)
       else
         background
       end
 
     background =
-      if Map.get(style, :form_kind) == :select and Map.get(style, :appearance, :auto) != :none and
+      if :maps.get(:form_kind, style, nil) == :select and
+           :maps.get(:appearance, style, :auto) != :none and
            width > 0 and
            height > 0 do
         # NativeThemeBase::PaintMenuList and ThemePainterDefault::SetupMenuListArrow:
@@ -13101,7 +17783,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           stroke_width: 1.5,
           shape: {:chevron, :down},
           clip: %{x: x, y: y, width: width, height: height},
-          form_owner: Map.get(style, :_form_owner),
+          form_owner: :maps.get(:_form_owner, style, nil),
           role: :select_arrow
         }
 
@@ -13135,13 +17817,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               shape: {:diagonal, :up},
               clip: %{x: x, y: y, width: width, height: height},
               snap_to_css_pixel_grid: true,
-              form_owner: Map.get(style, :_form_owner)
+              form_owner: :maps.get(:_form_owner, style, nil)
             }
           end
         )
 
     background =
-      case Map.get(style, :_gauge) do
+      case :maps.get(:_gauge, style, nil) do
         nil ->
           background
 
@@ -13158,21 +17840,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           content_x = x + border.left + padding.left
           content_y = y + border.bottom + padding.bottom
 
-          background ++
-            NativeElixirPdfUtilities.HtmlToPdf.GaugeArtwork.boxes(
-              gauge,
-              style,
-              content_x,
-              content_y,
-              content_width,
-              content_height
-            )
+          (background ++
+             NativeElixirPdfUtilities.HtmlToPdf.GaugeArtwork.boxes(
+               gauge,
+               style,
+               content_x,
+               content_y,
+               content_width,
+               content_height
+             ))
+          |> NativeElixirPdfUtilities.HtmlToPdf.ControlArtwork.paint_parts(style)
       end
 
-    case Map.get(style, :_stacking_order) do
-      nil -> background
-      order -> Enum.map(background, &Map.put(&1, :_stacking_background_order, order))
-    end
+    background =
+      case :maps.get(:_stacking_order, style, nil) do
+        nil -> background
+        order -> Enum.map(background, &Map.put(&1, :_stacking_background_order, order))
+      end
+
+    Enum.map(background, &NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(&1, style))
   end
 
   @spec background_box(map(), number(), number(), number(), number()) :: [box()]
@@ -13184,7 +17870,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       Map.get(style, :border_colors, edges(Map.get(style, :border_color, {0, 0, 0})))
 
     stroke_width = Enum.max(Map.values(border_widths))
-    fill_color = Map.get(style, :background_color)
+    fill_color = :maps.get(:background_color, style, nil)
 
     border_visible? = visible_border?(border_widths, border_styles, border_colors)
 
@@ -13192,8 +17878,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     type = HtmlValidator.reserve_layout_box(:rect)
 
     if width > 0 and height > 0 and
-         (fill_color != nil or border_visible? or Map.get(style, :background_image) != nil or
-            !!Map.get(style, :_form_control) or Map.has_key?(style, :_initial_option_id)) do
+         (fill_color != nil or border_visible? or :maps.get(:background_image, style, nil) != nil or
+            Map.get(style, :border_image_source) != nil or
+            Map.has_key?(style, :background_images) or
+            NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.present?(style) or
+            !!:maps.get(:_form_control, style, nil) or Map.has_key?(style, :_initial_option_id)) do
       rect = %{
         type: type,
         paint_layer: :container_background,
@@ -13208,27 +17897,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         border_widths: border_widths,
         border_colors: border_colors,
         border_styles: border_styles,
-        border_radius: Map.get(style, :border_radius, 0.0),
-        form_control: Map.get(style, :_form_control),
-        form_owner: Map.get(style, :_form_owner),
-        initial_option_id: Map.get(style, :_initial_option_id)
+        border_radius: :maps.get(:border_radius, style, 0.0),
+        form_control: :maps.get(:_form_control, style, nil),
+        form_owner: :maps.get(:_form_owner, style, nil),
+        initial_option_id: :maps.get(:_initial_option_id, style, nil)
       }
 
       rect =
+        case NativeElixirPdfUtilities.Validators.CssBorderRadiusValidator.used_radii(
+               style,
+               width,
+               height
+             ) do
+          {:ok, nil} -> rect
+          {:ok, radii} -> Map.put(rect, :border_radii, radii)
+          error -> throw({:render_resource_limit, error})
+        end
+
+      rect =
         cond do
-          Map.get(style, :_iframe_border, false) ->
+          :maps.get(:_iframe_border, style, false) ->
             Map.put(rect, :role, :iframe_border)
 
-          Map.get(style, :form_kind) == :listbox ->
+          :maps.get(:form_kind, style, nil) == :listbox ->
             Map.put(rect, :role, :native_listbox)
 
-          Map.has_key?(style, :_color_state) and Map.get(style, :_native_menu, false) and
+          Map.has_key?(style, :_color_state) and :maps.get(:_native_menu, style, false) and
               style.border_radius == 0 ->
             # Chromium NativeThemeBase::PaintButton uses an antialiased 1px
             # stroke around a half-border inset, unlike TextField's hairline.
             color =
               {118 / 255, 118 / 255, 118 / 255,
-               if(Map.get(style, :_color_disabled, false), do: 0.3, else: 1.0)}
+               if(:maps.get(:_color_disabled, style, false), do: 0.3, else: 1.0)}
 
             # NativeThemeBase::PaintButton paints only a solid fill below
             # its fixed 5 CSS-pixel minimum for rounded button decoration.
@@ -13254,41 +17954,45 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             end
             |> Map.put(:role, :native_color_button)
 
-          Map.get(style, :_native_menu, false) and style.border_radius == 0 ->
+          :maps.get(:_native_menu, style, false) and style.border_radius == 0 ->
             # NativeThemeBase paints a 2px radius on a half-border inset.
             # The native 1px non-AA stroke passes through ScopedRasterFlags
             # at the fixed 0.75 CSS-to-point scale: hairline, alpha *= 0.75.
             alpha =
               cond do
-                Map.get(style, :form_kind) == :select and
+                :maps.get(:form_kind, style, nil) == :select and
                     get_in(style, [:_form_control, :initial_state, :disabled]) ->
                   77 / 255 * @css_pixel_points
 
                 (Map.has_key?(style, :_number_state) and
                    get_in(style, [:_form_control, :initial_state, :disabled])) or
-                  Map.get(style, :_temporal_disabled, false) or
-                    Map.get(style, :_color_disabled, false) ->
+                  :maps.get(:_temporal_disabled, style, false) or
+                    :maps.get(:_color_disabled, style, false) ->
                   0.3 * @css_pixel_points
 
                 true ->
                   @css_pixel_points
               end
 
-            color = {118 / 255, 118 / 255, 118 / 255, alpha}
+            color =
+              if Map.get(style, :color_scheme) == :dark,
+                do: {133 / 255, 133 / 255, 133 / 255, alpha},
+                else: {118 / 255, 118 / 255, 118 / 255, alpha}
 
             %{
               rect
               | border_radius: 1.5 + @css_pixel_points / 2,
                 fill_color:
                   if(
-                    Map.has_key?(style, :_temporal_display) or
+                    Map.get(style, :color_scheme) == :dark or
+                      Map.has_key?(style, :_temporal_display) or
                       Map.has_key?(style, :_color_state),
                     do: fill_color,
                     else:
                       if(fill_color,
                         do:
                           if(
-                            Map.get(style, :form_kind) == :select and
+                            :maps.get(:form_kind, style, nil) == :select and
                               get_in(style, [:_form_control, :initial_state, :disabled]),
                             do: {1.0, 1.0, 1.0, 153 / 255},
                             else: {1.0, 1.0, 1.0}
@@ -13309,7 +18013,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               style.border_radius > 0 ->
             Map.put(rect, :role, :css_control_host)
 
-          Map.get(style, :form_kind) == :select ->
+          :maps.get(:form_kind, style, nil) == :select ->
             Map.put(rect, :role, :css_menu)
 
           true ->
@@ -13317,7 +18021,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
 
       rect =
-        if Map.get(style, :form_kind) == :select and Map.get(style, :appearance, :auto) != :none and
+        if :maps.get(:form_kind, style, nil) == :select and
+             :maps.get(:appearance, style, :auto) != :none and
              rect.border_radius > 0 and
              Enum.any?(Map.values(border_styles), &(&1 in [:dashed, :dotted])) do
           Map.put(rect, :native_menu_clip, %{
@@ -13331,55 +18036,103 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
           rect
         end
 
-      case Map.get(style, :background_image) do
-        nil ->
-          case {fill_color, border_visible?} do
-            {nil, false} ->
-              if Map.get(style, :_form_control),
-                do: [rect],
-                else: [%{rect | fill_color: {0.0, 0.0, 0.0, 0.0}}]
+      paint_style = style
 
-            _ ->
-              if Map.get(rect, :role) == :native_menu and Map.get(style, :form_kind) == :select and
-                   get_in(style, [:_form_control, :initial_state, :disabled]) do
-                # NativeThemeBase first paints its disabled lighten layer, then
-                # the translucent checkbox-background fill, within the same group.
-                lighten =
-                  rect
-                  |> Map.put(:type, HtmlValidator.reserve_layout_box(:rect))
-                  |> Map.put(:fill_color, {169 / 255, 169 / 255, 169 / 255, 51 / 255})
-                  |> Map.put(:stroke_color, nil)
-                  |> Map.put(:border_colors, edges(nil))
-                  |> Map.delete(:form_control)
+      style =
+        if Map.get(style, :border_image_source) != nil,
+          do: Map.put(style, :border_widths, border_widths),
+          else: style
 
-                [lighten, rect]
-              else
-                [rect]
+      rect =
+        if Map.get(style, :border_image_source) != nil,
+          do: %{rect | stroke_color: nil, stroke_width: 0.0, border_colors: edges(nil)},
+          else: rect
+
+      artwork =
+        if NativeElixirPdfUtilities.HtmlToPdf.CssBackground.layered?(style) do
+          NativeElixirPdfUtilities.HtmlToPdf.CssBackground.boxes(style, rect)
+        else
+          case :maps.get(:background_image, style, nil) do
+            nil ->
+              case {fill_color, border_visible?} do
+                {nil, false} ->
+                  if :maps.get(:_form_control, style, nil),
+                    do: [rect],
+                    else: [%{rect | fill_color: {0.0, 0.0, 0.0, 0.0}}]
+
+                _ ->
+                  if :maps.get(:role, rect, nil) == :native_menu and
+                       :maps.get(:form_kind, style, nil) == :select and
+                       get_in(style, [:_form_control, :initial_state, :disabled]) do
+                    # NativeThemeBase first paints its disabled lighten layer, then
+                    # the translucent checkbox-background fill, within the same group.
+                    lighten =
+                      rect
+                      |> Map.put(:type, HtmlValidator.reserve_layout_box(:rect))
+                      |> Map.put(:fill_color, {169 / 255, 169 / 255, 169 / 255, 51 / 255})
+                      |> Map.put(:stroke_color, nil)
+                      |> Map.put(:border_colors, edges(nil))
+                      |> Map.delete(:form_control)
+
+                    [lighten, rect]
+                  else
+                    [rect]
+                  end
               end
+
+            image ->
+              fill_boxes =
+                case fill_color do
+                  nil ->
+                    []
+
+                  _ ->
+                    [
+                      %{rect | stroke_color: nil, stroke_width: 0.0, border_widths: edges(0.0)}
+                    ]
+                end
+
+              border_boxes =
+                case border_visible? do
+                  true -> [%{rect | fill_color: nil}]
+                  false -> []
+                end
+
+              fill_boxes ++
+                background_image_boxes(style, image, x, y, width, height, border_widths) ++
+                border_boxes
           end
+        end
 
-        image ->
-          fill_boxes =
-            case fill_color do
-              nil ->
-                []
+      artwork =
+        if Map.get(paint_style, :border_image_source) != nil,
+          do:
+            Enum.reject(artwork, fn box ->
+              box.type == :rect and box.fill_color == nil and box.stroke_color == nil and
+                Map.get(box, :form_control) == nil
+            end) ++
+              NativeElixirPdfUtilities.HtmlToPdf.CssBorderImage.boxes(paint_style, %{
+                rect
+                | border_widths: border_widths
+              }),
+          else: artwork
 
-              _ ->
-                [
-                  %{rect | stroke_color: nil, stroke_width: 0.0, border_widths: edges(0.0)}
-                ]
-            end
+      artwork =
+        if is_map_key(paint_style, :border_shape) or is_map_key(paint_style, :border_limit) or
+             is_map_key(paint_style, :border_top_clip) or
+             is_map_key(paint_style, :border_right_clip) or
+             is_map_key(paint_style, :border_bottom_clip) or
+             is_map_key(paint_style, :border_left_clip) or
+             is_map_key(paint_style, :corner_top_left_shape) or
+             is_map_key(paint_style, :corner_top_right_shape) or
+             is_map_key(paint_style, :corner_bottom_right_shape) or
+             is_map_key(paint_style, :corner_bottom_left_shape),
+           do: NativeElixirPdfUtilities.HtmlToPdf.BorderShape.apply(paint_style, rect, artwork),
+           else: artwork
 
-          border_boxes =
-            case border_visible? do
-              true -> [%{rect | fill_color: nil}]
-              false -> []
-            end
-
-          fill_boxes ++
-            background_image_boxes(style, image, x, y, width, height, border_widths) ++
-            border_boxes
-      end
+      if NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.present?(paint_style),
+        do: NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint.boxes(paint_style, rect, artwork),
+        else: artwork
     else
       []
     end
@@ -13388,9 +18141,32 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   # A validated zero extent preserves layout space but has no image paint area.
   # Share this decision between normal and flex/grid image placement.
   defp fitted_image_boxes(style, x, y, width, height, image, layout_context \\ nil) do
+    boxes = fitted_image_paints(style, x, y, width, height, image, layout_context)
+
+    case Map.fetch(style, :_generated_alternative) do
+      {:ok, text} when boxes != [] ->
+        [
+          %{
+            type: HtmlValidator.reserve_layout_box(:drawing_group),
+            transform: {1, 0, 0, 1, 0, 0},
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            actual_text: text,
+            boxes: boxes
+          }
+        ]
+
+      _ ->
+        boxes
+    end
+  end
+
+  defp fitted_image_paints(style, x, y, width, height, image, layout_context) do
     if width > 0 and height > 0 do
       box =
-        case {Map.get(style, :_responsive_image), image} do
+        case {:maps.get(:_responsive_image, style, nil), image} do
           {request, _} when is_map(request) ->
             %{
               type: HtmlValidator.reserve_layout_box(:responsive_image),
@@ -13403,7 +18179,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             }
 
           {_, image} ->
-            case Map.get(image, :svg_document_image) do
+            case :maps.get(:svg_document_image, image, nil) do
               identity when is_reference(identity) ->
                 case NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage.compose(
                        image,
@@ -13429,7 +18205,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 end
 
               _ ->
-                fitted_image_box(style, x, y, width, height, image)
+                case image_view_box(style, image) do
+                  nil ->
+                    fitted_image_box(style, x, y, width, height, image)
+
+                  {left, top, view_width, view_height} when view_width > 0 and view_height > 0 ->
+                    viewed =
+                      fitted_image_box(style, x, y, width, height, %{
+                        image
+                        | width: view_width,
+                          height: view_height
+                      })
+
+                    sx = viewed.width / view_width
+                    sy = viewed.height / view_height
+
+                    cropped = %{
+                      viewed
+                      | x: viewed.x - left * sx,
+                        y: viewed.y + (top + view_height - image.height) * sy,
+                        width: image.width * sx,
+                        height: image.height * sy,
+                        image: image,
+                        snap_to_css_pixel_grid: false
+                    }
+
+                    view = Map.take(viewed, [:x, :y, :width, :height])
+
+                    [box] =
+                      NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(
+                        [cropped],
+                        view
+                      )
+
+                    box
+
+                  _ ->
+                    nil
+                end
             end
         end
 
@@ -13437,7 +18250,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         []
       else
         box =
-          case {box.type, Map.get(style, :_image_map)} do
+          case {box.type, :maps.get(:_image_map, style, nil)} do
             {:image, model} when is_map(model) ->
               Map.put(box, :_image_map_geometry, %{
                 model: model,
@@ -13451,30 +18264,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               box
           end
 
+        # Inline SVG resolves inherited visibility per scene node, including
+        # explicitly visible descendants. An external SVG image remains atomic.
+        box =
+          if Map.has_key?(style, :svg_scene) and not :maps.get(:_force_hidden, style, false) and
+               :maps.get(:visibility, style, nil) != :force_hidden,
+             do: box,
+             else: NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
+
         # Replaced content follows the content-edge curve after subtracting
         # each actual border and padding edge from the host radius.
-        if Map.has_key?(style, :_image_input_state) and style.border_radius > 0 do
+        if Map.get(style, :border_radius, 0.0) > 0 or Map.has_key?(style, :border_radii) do
           insets =
             Map.new(style.border_widths, fn {side, border} ->
               {side, border + Map.fetch!(style.padding, side)}
             end)
 
-          [
-            Map.put(
-              box,
-              :clip,
-              PageGeometry.inset_rounded_clip(
-                %{
-                  x: x - insets.left,
-                  y: y - insets.bottom,
-                  width: width + insets.left + insets.right,
-                  height: height + insets.top + insets.bottom,
-                  border_radius: style.border_radius
-                },
-                insets
-              )
-            )
-          ]
+          host = %{
+            x: x - insets.left,
+            y: y - insets.bottom,
+            width: width + insets.left + insets.right,
+            height: height + insets.top + insets.bottom,
+            border_radius: style.border_radius
+          }
+
+          host =
+            case NativeElixirPdfUtilities.Validators.CssBorderRadiusValidator.used_radii(
+                   style,
+                   host.width,
+                   host.height
+                 ) do
+              {:ok, nil} -> host
+              {:ok, radii} -> Map.put(host, :border_radii, radii)
+              error -> throw({:render_resource_limit, error})
+            end
+
+          # This content-edge curve is contained by the rectangular object-fit
+          # viewport, so it replaces that clip without adding a second wrapper.
+          clip = PageGeometry.inset_rounded_clip(host, insets)
+
+          if :maps.get(:object_view_box, style, :none) != :none,
+            do: NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes([box], clip),
+            else: [Map.put(box, :clip, clip)]
         else
           [box]
         end
@@ -13484,8 +18315,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  defp image_view_box(style, image) do
+    case :maps.get(:object_view_box, style, :none) do
+      :none ->
+        nil
+
+      view ->
+        case NativeElixirPdfUtilities.Validators.CssObjectViewBoxValidator.resolve(
+               view,
+               image.width,
+               image.height,
+               style
+             ) do
+          {:ok, bounds} -> bounds
+          {:error, _} = error -> throw({:render_resource_limit, error})
+        end
+    end
+  end
+
   defp fitted_image_box(style, viewport_x, viewport_y, viewport_width, viewport_height, image) do
-    case Map.get(style, :object_fit, :fill) do
+    case :maps.get(:object_fit, style, :fill) do
       :fill ->
         %{
           type: HtmlValidator.reserve_layout_box(:image),
@@ -13501,8 +18350,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         {natural_width, natural_height} =
           if image.height == 0 do
             # Density correction can zero natural dimensions without removing
-            # the decoded image's intrinsic aspect ratio.
-            {image.width_px * 0.75, image.height_px * 0.75}
+            # the oriented image's intrinsic aspect ratio.
+            if Map.get(image, :image_orientation, 1) in 5..8,
+              do: {image.height_px * 0.75, image.width_px * 0.75},
+              else: {image.width_px * 0.75, image.height_px * 0.75}
           else
             {image.width, image.height}
           end
@@ -13549,14 +18400,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     area_width = max(width - border_widths.left - border_widths.right, 0.0)
     area_height = max(height - border_widths.top - border_widths.bottom, 0.0)
     {tile_width, tile_height} = background_image_size(style, image, area_width, area_height)
-    {horizontal, vertical} = Map.get(style, :background_position)
+    {horizontal, vertical} = :maps.get(:background_position, style, nil)
     initial_x = area_x + paint_position(horizontal, area_width - tile_width, style)
 
     initial_y =
       area_y + area_height - tile_height -
         paint_position(vertical, area_height - tile_height, style)
 
-    repeat = Map.get(style, :background_repeat, :repeat)
+    repeat = :maps.get(:background_repeat, style, :repeat)
 
     with true <- tile_width > 0 and tile_height > 0,
          :ok <-
@@ -13630,7 +18481,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
   defp resolve_background_size(size, available) do
     case size do
       :auto -> :auto
-      size -> resolve_size_value(size, available)
+      size -> resolved_size_value(size, available)
     end
   end
 
@@ -13685,6 +18536,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             ),
           else: box
 
+      box =
+        if Map.has_key?(metadata, :parallel_item_bounds) and Map.has_key?(box, :fragment_id),
+          do:
+            Map.put_new(
+              box,
+              :parallel_source_flow,
+              Map.take(box, [:flow_id, :fragment_id, :orphans, :widows, :break_inside])
+            ),
+          else: box
+
       box
       |> Map.drop([:fragment_id, :fragment_lines])
       |> Map.merge(metadata)
@@ -13693,9 +18554,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp break_metadata(style) do
     %{
-      break_before: Map.get(style, :break_before, :auto),
-      break_after: Map.get(style, :break_after, :auto),
-      break_inside: Map.get(style, :break_inside, :auto)
+      break_before: :maps.get(:break_before, style, :auto),
+      break_after: :maps.get(:break_after, style, :auto),
+      break_inside: :maps.get(:break_inside, style, :auto)
     }
   end
 
@@ -13705,17 +18566,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     # Width measurements need only visible glyph text, not a paint plan map.
     visible =
       if Map.has_key?(style, :_math_native_group) do
-        HtmlValidator.reserve_render_resource(:max_layout_text_work, byte_size(text), :layout)
+        HtmlValidator.reserve_render_resource(:max_work, byte_size(text), :layout)
         text
       else
-        case NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.display_text(
-               text,
-               text_font_face(style),
-               break_after?
-             ) do
-          {:ok, visible} -> visible
-          {:error, _} = error -> throw({:render_resource_limit, error})
-        end
+        NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.display_text(
+          text,
+          text_font_face(style),
+          break_after?,
+          style
+        )
+        |> layout_value()
       end
 
     prepared_text_width(visible, style)
@@ -13723,17 +18583,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp inline_display_plan(text, style, break_after?) do
     if Map.has_key?(style, :_math_native_group) do
-      HtmlValidator.reserve_render_resource(:max_layout_text_work, byte_size(text), :layout)
+      HtmlValidator.reserve_render_resource(:max_work, byte_size(text), :layout)
       %{text: text, actual_text: text, discretionary?: false}
     else
-      case NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.display_plan(
-             text,
-             text_font_face(style),
-             break_after?
-           ) do
-        {:ok, plan} -> plan
-        {:error, _} = error -> throw({:render_resource_limit, error})
-      end
+      NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator.display_plan(
+        text,
+        text_font_face(style),
+        break_after?,
+        style
+      )
+      |> layout_value()
     end
   end
 
@@ -13743,13 +18602,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     |> Font.css_text_width(
       text_font_face(style),
       Map.fetch!(style, :font_size),
-      Map.get(style, :letter_spacing, 0)
+      :maps.get(:letter_spacing, style, 0)
     )
     |> Kernel.+(letter_spacing_width(text, style))
+    |> Kernel.+(
+      if :maps.get(:word_spacing, style, 0.0) == 0,
+        do: 0.0,
+        else:
+          NativeElixirPdfUtilities.Validators.CssTextSpacingValidator.word_count(text) *
+            style.word_spacing
+    )
   end
 
   defp letter_spacing_width(text, style) do
-    letter_spacing = Map.get(style, :letter_spacing, 0.0)
+    letter_spacing = :maps.get(:letter_spacing, style, 0.0)
 
     case letter_spacing == 0.0 do
       true -> 0.0
@@ -13757,21 +18623,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
-  defp propagate_error(result) do
+  # Keep each validator's diagnostic intact across layout consumers.
+  defp layout_value(result) do
     case result do
+      {:ok, value} -> value
       {:error, _} = error -> throw({:render_resource_limit, error})
       result -> result
     end
   end
 
-  @compile {:inline, text_font_face: 1, edges: 1, edges: 4}
+  @compile {:inline, layout_value: 1, text_font_face: 1, edges: 1, edges: 4}
   defp text_font_face(style) do
     Map.fetch!(style, :font_face)
   end
 
   defp text_style(style) do
     Map.take(style, [
+      :_reading_source,
+      :_bidi_contexts,
+      :_text_language,
+      :_hyphenation_dictionaries,
+      :hyphens,
+      :hyphenate_character,
+      :hyphenate_limit_chars,
+      :hyphenate_limit_lines,
+      :hyphenate_limit_last,
+      :hyphenate_limit_zone,
+      :_overflow_marker,
+      :direction,
+      :writing_mode,
       :_text_decorations,
+      :_force_hidden,
+      :visibility,
       :color,
       :font_face,
       :font_families,
@@ -13780,14 +18663,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       :font_style,
       :font_weight,
       :letter_spacing,
+      :word_spacing,
       :line_break,
       :overflow_wrap,
       :word_break,
       :line_height,
+      :line_fit_edge,
       :link_url,
       :link_destination,
       :text_align,
-      :white_space
+      :text_indent,
+      :hanging_punctuation,
+      :white_space,
+      :white_space_collapse,
+      :text_wrap_mode,
+      :text_wrap_style,
+      :tab_size
     ])
   end
 

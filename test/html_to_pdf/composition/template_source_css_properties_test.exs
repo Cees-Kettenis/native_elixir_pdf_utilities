@@ -1,8 +1,9 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
+  # Concurrent execution produced intermittent control-PDF byte differences.
   use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits, Text}
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style}
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
   @opts [system_font_discovery: false, compress_streams: false]
@@ -44,24 +45,67 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
     {"grid-template-columns", "repeat(2, minmax(1em, 1fr))"},
     {"grid-template-rows", "2rem auto"}
   ]
-  for {property, value} <- @cases do
-    @tag :source_property_batch_original
-    test "unmatched original #{property} permits parser-time replacement" do
-      declaration = unquote(property) <> ":" <> unquote(value)
+  @invalid_cases [
+    {"accent-color", "invalid-color"},
+    {"border-color", "red blue green yellow black"},
+    {"border-top-color", "invalid-color"},
+    {"border-right-color", "invalid-color"},
+    {"border-bottom-color", "invalid-color"},
+    {"border-left-color", "invalid-color"},
+    {"text-decoration-color", "invalid-color"},
+    {"letter-spacing", "25%"},
+    {"line-height", "-2"},
+    {"vertical-align", "2bananas"},
+    {"font-weight", "1001"},
+    {"font-style", "oblique 100deg"},
+    {"text-decoration", "underline underline"},
+    {"text-decoration-line", "underline none"},
+    {"text-decoration-style", "unknown"},
+    {"text-decoration-thickness", "-1em"},
+    {"background-size", "2px 3px 4px"},
+    {"background-repeat", "repeat-unknown"},
+    {"border", "thin medium solid"},
+    {"border-top", "transparent red"},
+    {"border-right", "solid dashed"},
+    {"border-bottom", "1% solid"},
+    {"border-left", "2bananas solid"},
+    {"top", "calc(1px + 1deg)"},
+    {"right", "2bananas"},
+    {"bottom", "unknown(1px)"},
+    {"left", "25deg"},
+    {"quotes", "'['"},
+    {"content", "attr()"},
+    {"counter-reset", "chapter 1 2"},
+    {"counter-increment", "chapter 1.5"},
+    {"list-style", "square circle"},
+    {"list-style-type", "123"},
+    {"list-style-position", "middle"},
+    {"grid-template-columns", "minmax(1fr, 2fr)"},
+    {"grid-template-rows", "repeat(0, 1pt)"}
+  ]
+  @tag :source_property_batch_original
+  test "unmatched original properties permit parser-time replacement" do
+    assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
+
+    assert {:ok, "Good"} = Text.extract(expected)
+    owner = self()
+
+    resolver = fn reference ->
+      send(owner, {:unexpected_dormant_asset, reference})
+      {:error, :missing}
+    end
+
+    opts = Keyword.put(@opts, :asset_resolver, resolver)
+
+    for {property, value} <- @cases do
+      declaration = property <> ":" <> value
 
       html =
         "<style>.absent{#{declaration}}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
 
-      resolver = fn reference ->
-        send(self(), {:unexpected_dormant_asset, reference})
-        {:error, :missing}
-      end
-
-      assert {:ok, pdf} = HtmlToPdf.render(html, Keyword.put(@opts, :asset_resolver, resolver))
-      assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
-      assert pdf == expected
-      assert {:ok, "Good"} = Text.extract(pdf)
-      refute_received {:unexpected_dormant_asset, _}
+      assert {:ok, pdf} = HtmlToPdf.render(html, opts)
+      assert pdf == expected, declaration
+      refute_received {:unexpected_dormant_asset, _}, declaration
     end
   end
 
@@ -89,56 +133,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
     assert Enum.all?(records, &(&1.selection.basis == :inactive_media))
   end
 
-  @invalid_cases [
-    {"accent-color", "invalid-color"},
-    {"border-color", "red blue green yellow black"},
-    {"border-top-color", "invalid-color"},
-    {"border-right-color", "invalid-color"},
-    {"border-bottom-color", "invalid-color"},
-    {"border-left-color", "invalid-color"},
-    {"text-decoration-color", "invalid-color"},
-    {"letter-spacing", "25%"},
-    {"line-height", "-2"},
-    {"vertical-align", "2bananas"},
-    {"font-weight", "750"},
-    {"font-style", "oblique"},
-    {"text-decoration", "underline underline"},
-    {"text-decoration-line", "underline none"},
-    {"text-decoration-style", "unknown"},
-    {"text-decoration-thickness", "-1em"},
-    {"background-size", "2px 3px 4px"},
-    {"background-repeat", "repeat-unknown"},
-    {"border", "thin medium solid"},
-    {"border-top", "transparent red"},
-    {"border-right", "solid dashed"},
-    {"border-bottom", "1% solid"},
-    {"border-left", "2bananas solid"},
-    {"top", "calc(1px + 1deg)"},
-    {"right", "2bananas"},
-    {"bottom", "unknown(1px)"},
-    {"left", "25deg"},
-    {"quotes", "'['"},
-    {"content", "attr()"},
-    {"counter-reset", "chapter 1 2"},
-    {"counter-increment", "chapter 1.5"},
-    {"list-style", "square circle"},
-    {"list-style-type", "unknown"},
-    {"list-style-position", "middle"},
-    {"grid-template-columns", "minmax(1fr, 2fr)"},
-    {"grid-template-rows", "repeat(0, 1pt)"}
-  ]
-  for {property, value} <- @invalid_cases do
-    test "inactive malformed #{property} has actionable exact source diagnostics" do
-      declaration = unquote(property) <> ":" <> unquote(value)
+  test "inactive malformed properties have exact source diagnostics" do
+    for {property, value} <- @invalid_cases do
+      declaration = property <> ":" <> value
 
       html =
         "<style>@media screen{p{#{declaration}}}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
 
-      assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html, @opts)
-      assert diagnostic.reason == :invalid_css and diagnostic.stage == :css
-      assert diagnostic.source == declaration
-      assert diagnostic.line == 1 and is_integer(diagnostic.column)
-      assert diagnostic.message != ""
+      case HtmlToPdf.render(html, @opts) do
+        {:error, {:invalid_css, diagnostic}} ->
+          assert diagnostic.reason == :invalid_css and diagnostic.stage == :css, declaration
+          assert diagnostic.source == declaration, declaration
+          assert diagnostic.line == 1 and is_integer(diagnostic.column), declaration
+          assert diagnostic.message != "", declaration
+
+        result ->
+          flunk("#{declaration} expected an invalid CSS diagnostic, got #{inspect(result)}")
+      end
     end
   end
 
@@ -184,14 +195,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
   end
 
   test "new source token families keep cascade keywords and unavailable substitutions symbolic until application" do
+    assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
+
     for {property, _} <- @cases do
       for value <- ["inherit", "var(--missing)"] do
         html =
           "<style>.absent{#{property}:#{value}}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
 
         assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
-        assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
-        assert pdf == expected
+        assert pdf == expected, "#{property}:#{value}"
       end
     end
   end
@@ -200,9 +212,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
     callback_owner = self()
 
     for declaration <- [
-          "font-style:oblique",
-          "border:var(--missing)",
-          "border:var(--missing,)",
+          "font-style:oblique 100deg",
+          "border:bananas",
           "text-decoration:underline underline",
           "border-top:transparent red"
         ] do
@@ -230,10 +241,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
 
   test "prospective selected fonts and tokens cannot reuse the earlier unapplied source completion" do
     html =
-      "<style>.selected{font-weight:var(--missing)}</style><body><?marker name='A'><template for='A'><p class='selected'>Good</p></template></body>"
+      "<style>.selected{font-weight:heavy}</style><body><?marker name='A'><template for='A'><p class='selected'>Good</p></template></body>"
 
     assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html, @opts)
-    assert diagnostic.source == "font-weight:var(--missing)"
+    assert diagnostic.source == "font-weight:heavy"
   end
 
   test "canonical signed source lengths retain dimensions and reject percentage and automatic spacing" do
@@ -244,23 +255,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
     assert {:ok, :baseline} = HtmlValidator.parse_vertical_align("baseline", :source)
     assert {:ok, align} = HtmlValidator.parse_vertical_align("-1rem", :source)
     assert align.geometry.units == ["rem"]
-  end
-
-  test "unapplied grid grammar uses canonical cardinality limits and exact original diagnostic coordinates" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(Map.put(limits, :max_layout_cardinality, 2))
-    declaration = "grid-template-columns:repeat(3,1em)"
-
-    html =
-      "<style>@media screen{p{#{declaration}}}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html, @opts)
-    assert diagnostic.stage == :limits and diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.source == declaration
-    assert diagnostic.line == 1 and diagnostic.column == 24
-    assert diagnostic.operation == :source_style_contexts
-    assert diagnostic.message =~ "grid track"
   end
 
   test "new source token operations consume the supplied shared CSS budget without resetting it" do
@@ -285,7 +279,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
   end
 
   test "new resource token families retain static executable URL policy even when unapplied" do
-    for value <- ["url(javascript:alert(1))", "var(--unused,url(javascript:alert(1)))"] do
+    for value <- ["url('javascript:alert(1)')", "var(--unused,url('javascript:alert(1)'))"] do
       declaration = "list-style:#{value}"
 
       html =
@@ -314,5 +308,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesTest do
       )
 
     assert stats.scripting == :disabled and stats.page_count == 1
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceCssPropertiesGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  @opts [system_font_discovery: false, compress_streams: false]
+  test "unapplied grid grammar uses canonical cardinality limits and exact original diagnostic coordinates" do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    declaration = "grid-template-columns:repeat(1001,1em)"
+
+    html =
+      "<style>@media screen{p{#{declaration}}}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
+
+    Limits.install(Map.put(limits, :max_entries, 1000))
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html, @opts)
+    assert diagnostic.stage == :limits and diagnostic.reason == :resource_limit_exceeded
+    assert diagnostic.source == declaration
+    assert diagnostic.line == 1 and diagnostic.column == 24
+    assert diagnostic.operation == :source_style_contexts
+    assert diagnostic.message =~ "grid track"
   end
 end

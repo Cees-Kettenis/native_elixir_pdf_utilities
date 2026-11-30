@@ -191,12 +191,13 @@ and field-tree entries. Other fields remain editable.
 
 | Detail | Behavior |
 | --- | --- |
-| Stacking | Uses page annotation order |
+| Stacking | Uses page annotation order. If a visible selected widget overlaps an earlier retained annotation that can paint, flattening returns `:unsupported_form`. Selecting both overlapping fields preserves their order. |
 | Geometry | Preserves appearance transforms, page rotation and resource names |
+| Layer-controlled widgets | The flattened appearance keeps its original layer visibility rule, including later switches in the viewer. |
 | Hidden / NoView widgets | Removed without painting |
 | Print flag | Screen visibility wins: print-only widgets omitted; screen-only widgets become page content |
 | Invisible flag | Does not hide Widget annotations |
-| Missing / degenerate visible appearance | Returns an error |
+| Missing / degenerate visible appearance | Returns an error if the selected widget lacks an appearance or its bounding box or transform collapses the artwork to a line or point |
 
 Earlier values and attachments can remain in PDF history. Flattening is not secure redaction.
 
@@ -213,4 +214,4 @@ Earlier values and attachments can remain in PDF history. Flattening is not secu
 
 Inspection and edits do not sanitize a PDF. Apply your own upload policy before sharing it.
 
-[Resource limits](resource-limits.md#forms-and-attachments) · [Attachments](pdf-attachments.md).
+[Resource limits](resource-limits.md#shared-processing-budgets) · [Attachments](pdf-attachments.md).

@@ -3,17 +3,11 @@ alias NativeElixirPdfUtilities.TestSupport.Paths
 Code.require_file(Paths.support("svg_converted_image.ex"))
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPathSourceValidationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.{HtmlToPdf}
   alias NativeElixirPdfUtilities.Validators.SvgSceneValidator
   alias NativeElixirPdfUtilities.TestSupport.SvgConvertedImage
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "original malformed path inputs fail source admission instead of parser recovery" do
     for d <- ["L1 2", "L 1 2", "M1 2 L3", "M 0 0 A 10 10 0 2 0 20 20", "M1e999 0"] do
@@ -160,49 +154,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPathSourceValidationTest do
     end
   end
 
-  test "path source syntax uses existing numeric and path byte ceilings without new work counters" do
-    Limits.install(Map.put(Limits.effective(), :max_css_numeric_magnitude, 10))
-
-    assert :ok =
-             SvgSceneValidator.validate_node(%{
-               tag: "path",
-               attributes: %{"d" => "M10 -10"},
-               children: []
-             })
-
-    assert {:error, {:invalid_document, _}} =
-             SvgSceneValidator.validate_node(%{
-               tag: "path",
-               attributes: %{"d" => "M10.1 0"},
-               children: []
-             })
-
-    Limits.install(Map.put(Limits.effective(), :max_svg_path_bytes, 3))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             SvgSceneValidator.validate_node(%{
-               tag: "path",
-               attributes: %{"d" => "M0 0"},
-               children: []
-             })
-
-    assert diagnostic.message =~ "max_svg_path_bytes"
-
-    assert :ok =
-             SvgSceneValidator.validate_node(%{
-               tag: "g",
-               attributes: %{"d" => "L1"},
-               children: []
-             })
-
-    assert {:error, {:invalid_document, %{source: "path d"}}} =
-             SvgSceneValidator.validate_node(%{
-               tag: "path",
-               attributes: %{"d" => nil},
-               children: []
-             })
-  end
-
   test "arc geometry requires whitespace or a comma before its first flag" do
     assert {:error, {:invalid_document, diagnostic}} =
              SvgSceneValidator.validate_node(%{
@@ -235,5 +186,61 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPathSourceValidationTest do
 
     assert sign.source == "path pathLength"
     assert sign.message =~ "SVG pathLength requires a finite nonnegative number"
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPathSourceValidationGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{Limits}
+  alias NativeElixirPdfUtilities.Validators.SvgSceneValidator
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "path source syntax uses existing numeric and path byte ceilings without new work counters" do
+    Limits.install(Map.put(Limits.effective(), :max_numeric_magnitude, 10))
+
+    assert :ok =
+             SvgSceneValidator.validate_node(%{
+               tag: "path",
+               attributes: %{"d" => "M10 -10"},
+               children: []
+             })
+
+    assert {:error, {:invalid_document, _}} =
+             SvgSceneValidator.validate_node(%{
+               tag: "path",
+               attributes: %{"d" => "M10.1 0"},
+               children: []
+             })
+
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 3))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgSceneValidator.validate_node(%{
+               tag: "path",
+               attributes: %{"d" => "M0 0"},
+               children: []
+             })
+
+    assert diagnostic.message =~ "max_input_bytes"
+
+    assert :ok =
+             SvgSceneValidator.validate_node(%{
+               tag: "g",
+               attributes: %{"d" => "L1"},
+               children: []
+             })
+
+    assert {:error, {:invalid_document, %{source: "path d"}}} =
+             SvgSceneValidator.validate_node(%{
+               tag: "path",
+               attributes: %{"d" => nil},
+               children: []
+             })
   end
 end

@@ -1,7 +1,8 @@
 # Selecting, rotating, and splitting pages
 
 `Transform` changes which pages appear in a PDF. `Split` returns separate PDFs.
-Both accept PDF binaries and return new binaries.
+Both accept PDF binaries and return new binaries. Selected pages keep their optional-content layers,
+including their visibility settings and layer-panel controls.
 
 ```elixir
 alias NativeElixirPdfUtilities.{Split, Transform}
@@ -55,12 +56,16 @@ each output is independent. `by_page/1` returns `{:ok, []}` for a zero-page PDF.
 | --- | --- |
 | Selected page content, images, resources, and geometry | Metadata, page labels, viewer preferences, and form configuration |
 | External URI links and internal links to retained pages | Links to removed pages and unresolved named links |
-| Bookmarks with retained destinations or children | Bookmarks whose destinations and children were all removed |
+| Bookmarks that point to kept pages, contain kept children, or switch layers | Bookmarks with no remaining destination, children, or layer action |
+
+Within a link’s action sequence, a jump to an omitted page or unresolved name
+is dropped together with its own follow-on actions. Other actions in the same
+sequence keep their order.
 
 Outputs omit unselected pages and resources used only by those pages.
 Retained pages can still share resources with removed pages, so deletion is
 not secure redaction. Interactive form behavior is not guaranteed. See [bookmark preservation](pdf-outlines.md#merge-and-transform-behavior).
 
 Failures return [diagnostics](diagnostics.md). Invalid selections, unsupported
-page dependencies, and [split limits](resource-limits.md#merging-and-splitting)
+page dependencies, and [split limits](resource-limits.md#shared-processing-budgets)
 can prevent an operation from completing.

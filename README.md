@@ -22,8 +22,8 @@ bookmarks.
 
 Document operations have configurable limits for untrusted inputs, including a
 five-minute deadline and a 1 GiB observed BEAM worker-memory allowance by default.
-See [resource limits](docs/resource-limits.md) for configuration and the boundaries
-of memory accounting and native cancellation. Applications control concurrency.
+Applications control concurrency. For services that render untrusted SVGs, see
+the [scheduler, memory and cancellation limits](docs/resource-limits.md#operation-allowance).
 
 ## Package and docs
 
@@ -40,7 +40,7 @@ of memory accounting and native cancellation. Applications control concurrency.
 5. [Outlines and bookmarks](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-outlines.md) - read or replace bookmarks, detect headings in existing PDFs, and generate bookmarks from HTML headings. Merging, transforms, and splitting preserve supported outlines.
 6. [Stamping and page numbers](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-stamping.md) - adds text stamps, translucent watermarks, page numbers, and PDF artwork overlays to existing PDFs through incremental updates.
 7. [Reader](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-reader.md) and [text extraction](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/text-extraction.md) - strictly resolve embedded Unicode text from classic and modern PDFs.
-8. [HTML to PDF](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-compatibility.md) - renders a strict, document-oriented HTML/CSS subset to native PDF bytes, with [examples](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-examples.md) for common workflows. It supports configured fonts and cross-platform discovery of installed system fonts. Rendering after compilation does not require Chromium, wkhtmltopdf, Node, SaaS calls, or a Rust toolchain. First-party runtime code is Elixir, including CSS colors, Unicode line breaking and HTML form-value validation. SVG images use the existing Resvg converter. Local asset loading works on Windows, macOS, and Linux.
+8. [HTML to PDF](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-compatibility.md) - renders a strict, document-oriented HTML/CSS subset to native PDF bytes, with [examples](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-examples.md) for common workflows. It supports TrueType, CFF/CFF2, WOFF/WOFF2, selected variable-font instances and static color glyphs, with cross-platform discovery of installed system fonts. The compatibility guide lists the supported print features and deferred draft syntax. Rendering after compilation does not require Chromium, wkhtmltopdf, Node, SaaS calls, or a Rust toolchain. First-party runtime code is Elixir, including CSS colors, Unicode line breaking and HTML form-value validation. SVG images use the existing Resvg converter. Local asset loading works on Windows, macOS, and Linux.
 
 9. [PDF forms](docs/pdf-forms.md) - generates named AcroForm fields from HTML by default, inspects and fills existing fields, and flattens selected fields.
 10. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
@@ -60,9 +60,19 @@ def deps do
 end
 ```
 
+Install the OTP `xmerl` application if your distribution packages it separately.
+SVG rendering (`resvg`) and system font discovery (`elixir_font_discovery`)
+both have precompiled binaries for x86-64 and ARM64 on macOS and glibc Linux,
+and for x86-64 on Windows (GNU and MSVC). When compiling dependencies, allow
+access to both projects’ GitHub release assets or prepopulate the
+RustlerPrecompiled cache for the target platform.
+
+On GNU/Linux, install the Fontconfig runtime library. For a musl deployment,
+provide a compatible build of `elixir_font_discovery` or use a glibc runtime image.
+
 ## License
 
 The library source is MIT licensed. Bundled DejaVu font files use the Bitstream
 Vera license; WHATWG character-reference data and Adobe glyph-name data retain
-their respective BSD 3-Clause notices. See the complete
+their respective BSD 3-Clause notices. Brotli dictionary and transform data retain Google's MIT notice. See the complete
 [license texts](docs/licenses.md).

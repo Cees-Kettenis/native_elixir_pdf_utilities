@@ -1,11 +1,11 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ControlMeasurementTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Text, Limits}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Layout, ResourceContext, Style}
   alias NativeElixirPdfUtilities.Pdf.Reader
-  alias NativeElixirPdfUtilities.Validators.{HtmlValidator, WriterValidator}
+  alias NativeElixirPdfUtilities.Validators.{HtmlValidator}
 
   @fixture Paths.fixture("html_to_pdf/browser_parity/html_inline_select_controls.html")
 
@@ -110,6 +110,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ControlMeasurementTest do
     assert text =~ "Beta" and text =~ "Plain second" and text =~ "Owned second" and
              text =~ "After row"
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.ControlMeasurementGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Text, Limits}
+  alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.Validators.{WriterValidator}
 
   test "disabled initial paint uses one isolated transparency Form and obeys shared object limits" do
     html =
@@ -142,7 +149,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ControlMeasurementTest do
 
     failure =
       try do
-        Limits.install(Map.put(previous, :max_pdf_objects, 6))
+        Limits.install(Map.put(previous, :max_entries, 6))
         HtmlToPdf.render(html, forms: :static)
       after
         Limits.install(previous)
@@ -151,7 +158,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ControlMeasurementTest do
     assert {:error, {:resource_limit_exceeded, diagnostic}} = failure
 
     assert diagnostic.reason == :resource_limit_exceeded and
-             diagnostic.message =~ "max_pdf_objects"
+             diagnostic.message =~ "max_entries"
 
     invalid = %{type: :rect, initial_select_opacity: %{owner: make_ref(), alpha: 2}}
     assert {:error, {_reason, diagnostic}} = WriterValidator.validate_native_boxes([invalid])

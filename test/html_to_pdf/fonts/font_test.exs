@@ -1,7 +1,406 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.Font
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Validators.FontValidator
+
+  test "design outline measurements use the selected bytefont, including true empty glyphs" do
+    assert {:ok, [face]} =
+             Font.load_configured_faces([
+               %{family: "DesignBounds", data: File.read!("priv/fonts/dejavu/DejaVuSans.ttf")}
+             ])
+
+    box = %{text: "A", font_face: face, font_size: 12, x: 30, y: 45}
+    assert {:ok, {top, bottom}} = FontValidator.prepare_text_ink_bounds(box)
+
+    assert {:ok, {left, rectangle_bottom, right, rectangle_top}} =
+             FontValidator.prepare_text_ink_rectangle(box)
+
+    assert left < right and bottom < top
+    assert rectangle_bottom == bottom and rectangle_top == top
+    assert {:ok, nil} = FontValidator.prepare_text_ink_rectangle(%{box | text: " "})
+    assert {:ok, nil} = FontValidator.prepare_text_ink_bounds(%{box | text: " "})
+
+    assert {:ok, {_, _, spaced_right, _}} =
+             FontValidator.prepare_text_ink_rectangle(%{box | text: "A A"})
+
+    assert spaced_right > right
+
+    limit = Limits.get(:max_numeric_magnitude)
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FontValidator.prepare_text_ink_rectangle(%{box | x: limit})
+
+    assert diagnostic.operation == :measure_child
+    assert diagnostic.source == "A"
+    assert diagnostic.message =~ "max_numeric_magnitude"
+
+    for invalid <- [Map.put(box, :glyph_ids, [0]), %{box | text: <<255>>}, %{box | x: "invalid"}] do
+      assert {:error, {reason, diagnostic}} = FontValidator.prepare_text_ink_rectangle(invalid)
+      assert reason in [:invalid_document, :invalid_encoding]
+      assert diagnostic.reason == reason
+      assert diagnostic.stage == :font
+      assert diagnostic.message != ""
+    end
+
+    for invalid <- [
+          %{},
+          %{box | font_face: Map.delete(face, :widths)},
+          %{box | font_face: %{face | widths: []}},
+          Map.put(box, :glyph_ids, [face.cmap[?A] | :invalid])
+        ] do
+      assert {:error, {:invalid_document, diagnostic}} =
+               FontValidator.prepare_text_ink_rectangle(invalid)
+
+      assert diagnostic.stage == :font
+      assert diagnostic.operation == :measure_child
+    end
+
+    assert {:error, {:invalid_document, diagnostic}} = FontValidator.prepare_glyph_bounds(nil)
+    assert diagnostic.operation == :glyph_bounds
+
+    assert {:error, {_, diagnostic}} =
+             FontValidator.prepare_text_ink_rectangle(%{box | font_face: %{face | data: <<0>>}})
+
+    assert diagnostic.operation == :glyph_bounds
+  end
+
+  test "CSS advances and design widths keep separate cache plans and font byte identities" do
+    bytes = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
+    mono = File.read!("priv/fonts/dejavu/DejaVuSansMono.ttf")
+
+    assert {:ok, [first, second]} =
+             Font.load_configured_faces([
+               %{family: "SharedAlias", data: bytes},
+               %{family: "SharedAlias", data: mono}
+             ])
+
+    text = "AVffi"
+    first_width = Font.css_text_width(text, first, 9)
+    second_width = Font.css_text_width(text, second, 9)
+    design_width = Font.text_width(text, first, 9)
+    assert first_width != second_width
+
+    Font.with_measurement_cache(fn ->
+      assert Font.css_glyph_advances("", first, 9) == []
+      assert Font.css_text_width(text, first, 9) == first_width
+      assert is_list(Font.css_glyph_advances(text, first, 9))
+      assert Font.css_text_width(text, first, 9) == first_width
+      assert Font.text_width(text, first, 9) == design_width
+      assert Font.css_text_width(text, second, 9) == second_width
+      assert Font.css_text_width(text, first, 9) == first_width
+    end)
+  end
+
+  test "TrueType preparation owns binary input validation" do
+    assert :error = FontValidator.prepare_ttf(nil)
+    assert :error = FontValidator.prepare_ttf(123)
+    assert :error = FontValidator.prepare_ttf(<<0, 1, 2>>)
+
+    data =
+      File.read!(
+        Path.join(:code.priv_dir(:native_elixir_pdf_utilities), "fonts/dejavu/DejaVuSans.ttf")
+      )
+
+    assert {:ok, metrics} = FontValidator.prepare_ttf(data)
+    assert metrics.units_per_em == 2048
+    assert metrics.cmap[?A] > 0
+    assert metrics.widths != []
+  end
+
+  test "bundled monospace faces load on demand with deterministic metrics" do
+    assert {:ok, registry} = Font.load_registry(system_font_discovery: false)
+    refute Enum.any?(registry.embedded, &(&1.family == "DejaVu Sans Mono"))
+
+    for {weight, style} <- [{400, :normal}, {700, :normal}, {400, :italic}, {700, :italic}] do
+      assert {:ok, _, font} = Font.resolve("DejaVu Sans Mono", weight, style, registry)
+      assert font.family == "DejaVu Sans Mono"
+      assert font.source == :bundled
+      assert font.weight == weight
+      assert font.style == style
+      assert Font.text_width("iii", font, 10) == Font.text_width("WWW", font, 10)
+    end
+
+    assert {:ok, _, mono} = Font.resolve("monospace", 400, :normal, registry)
+    assert mono.family == "DejaVu Sans Mono"
+  end
+
+  test "high glyph indexes use constant-time widths during repeated text measurement" do
+    font = %{
+      type: :embedded,
+      units_per_em: 1000,
+      cmap: %{?A => 65_534, ?B => 65_535},
+      widths: List.duplicate(600, 65_535),
+      default_width: 700
+    }
+
+    text = String.duplicate("A", 2000)
+    {:reductions, before_work} = Process.info(self(), :reductions)
+    assert Font.text_width(text, font, 10) == 12_000.0
+    {:reductions, after_work} = Process.info(self(), :reductions)
+    # A linked-list lookup per character needs over 100 million reductions here.
+    assert after_work - before_work < 1_000_000
+    assert Font.text_width("B", font, 10) == 7.0
+  end
+
+  test "resolve discovers installed generic families without rewriting the CSS family" do
+    assert {:ok, registry} = Font.load_registry([])
+
+    for family <- ["sans-serif", "serif", "monospace", "system-ui"] do
+      assert {:ok, [^family], font} = Font.resolve(family, 400, :normal, registry)
+      assert font.type == :embedded
+      assert font.source == :system
+    end
+
+    assert {:ok, ["Helvetica"], font} = Font.resolve("Helvetica", 400, :normal, registry)
+    assert font.type == :embedded
+
+    assert {:ok, ["sans-serif"], emphasized} =
+             Font.resolve("sans-serif", 700, :italic, registry)
+
+    assert emphasized.type == :embedded
+    assert emphasized.source == :system
+    assert emphasized.weight >= 600
+  end
+
+  test "load_registry includes bundled fallback faces and discovers installed fonts on demand" do
+    assert {:ok, registry} = Font.load_registry([])
+
+    assert Enum.map(registry.fallback, &{&1.family, &1.weight, &1.style}) == [
+             {"DejaVu Sans", 400, :normal},
+             {"DejaVu Sans", 700, :normal},
+             {"DejaVu Sans", 400, :italic},
+             {"DejaVu Sans", 700, :italic}
+           ]
+
+    assert {:ok, ["DejaVu Sans"], bundled} =
+             Font.resolve("DejaVu Sans", 400, :normal, registry)
+
+    assert bundled.type == :embedded
+    assert bundled.source == :bundled
+    assert is_binary(bundled.data)
+
+    assert Enum.all?(registry.embedded, &(&1.family == "DejaVu Sans"))
+    assert {:ok, ["sans-serif"], system_font} = Font.resolve("sans-serif", 400, :normal, registry)
+    assert system_font.type == :embedded
+    assert system_font.source == :system
+
+    assert {:ok, disabled_registry} = Font.load_registry(system_font_discovery: false)
+
+    assert {:ok, ["sans-serif"], disabled_fallback} =
+             Font.resolve("sans-serif", 400, :normal, disabled_registry)
+
+    assert disabled_fallback.family == "DejaVu Sans"
+    assert disabled_fallback.source == :bundled
+
+    assert {:ok, ["A Font That Is Not Installed 123"], missing_fallback} =
+             Font.resolve("A Font That Is Not Installed 123", 400, :normal, registry)
+
+    assert missing_fallback.family == "DejaVu Sans"
+    assert missing_fallback.source == :bundled
+  end
+
+  test "supports_text validates built-in and embedded glyph coverage" do
+    built_in = %{type: :built_in, family: "Helvetica", pdf_name: "Helvetica"}
+
+    assert Font.supports_text?(built_in, "ASCII ~")
+    refute Font.supports_text?(built_in, "ASCII\n")
+    refute Font.supports_text?(built_in, "café")
+    refute Font.supports_text?(built_in, <<255>>)
+
+    assert {:ok, registry} = Font.load_registry([])
+    assert {:ok, _families, embedded} = Font.resolve("DejaVu Sans", 400, :normal, registry)
+
+    assert Font.supports_text?(embedded, "café © α €")
+
+    for text <- ["ABC", "A\u2060B"] do
+      assert Font.supports_text?(embedded, text)
+      assert is_binary(Font.encode_embedded_text(text, embedded))
+    end
+
+    for text <- ["A\u180BB", "A\u{E0100}B"] do
+      refute Font.supports_text?(embedded, text)
+      assert Font.covers_shaping_input?(embedded, text)
+    end
+
+    refute Font.supports_text?(embedded, "漢")
+    refute Font.supports_text?(embedded, <<255>>)
+    refute Font.supports_text?(%{type: :unknown}, "ASCII")
+  end
+
+  test "actual three-map encodings retain legacy ligatures without overriding explicit metadata" do
+    encoding = %{
+      codepoint_to_cid: %{99 => 3, 101 => 4, 111 => 1, 64259 => 2},
+      cid_to_gid: %{1 => 82, 2 => 5044, 3 => 70, 4 => 72},
+      cid_to_unicode: %{1 => 111, 2 => 64259, 3 => 99, 4 => 101}
+    }
+
+    assert Font.encode_embedded_text("office", encoding) == "0001000200030004"
+    assert Font.encode_embedded_text("oﬃce", encoding) == "0001000200030004"
+
+    mixed = %{
+      encoding
+      | codepoint_to_cid: Map.merge(encoding.codepoint_to_cid, %{?f => 5, ?i => 6})
+    }
+
+    unshaped = "000100050005000600030004"
+    assert Font.encode_embedded_text("office", mixed, 4) == unshaped
+    assert Font.encode_embedded_text("office", Map.put(mixed, :latin_ligatures, %{})) == unshaped
+
+    assert Font.encode_embedded_text(
+             "office",
+             Map.put(mixed, :latin_ligatures, %{"ffi" => 0xFB03})
+           ) ==
+             "0001000200030004"
+  end
+
+  test "nonzero letter spacing preserves individual glyphs in measurement and encoding" do
+    assert {:ok, registry} = Font.load_registry([])
+    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 400, :normal, registry)
+
+    # GSUB can form ligatures even without Unicode presentation cmap entries.
+    # Disable them explicitly for the comparison with nonzero tracking.
+    without_ligatures =
+      %{
+        font
+        | cmap: Map.drop(font.cmap, [0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04])
+      }
+      |> Map.put(:feature_plan, %{features: %{"liga" => 0, "clig" => 0}})
+
+    for spacing <- [4, -1] do
+      assert Font.shape_ligatures("ffi file", font, spacing) == "ffi file"
+
+      assert Font.text_width("ffi file", font, 20, spacing) ==
+               Font.text_width("ffi file", without_ligatures, 20)
+
+      encoding = Font.pdf_encoding([{"ffi", spacing}], font)
+      assert Map.has_key?(encoding.codepoint_to_cid, ?f)
+      assert Map.has_key?(encoding.codepoint_to_cid, ?i)
+      refute Map.has_key?(encoding.codepoint_to_cid, 0xFB03)
+    end
+
+    mixed = Font.pdf_encoding([{"ffi", 4}, "ffi"], font)
+    assert Map.has_key?(mixed.codepoint_to_cid, ?f)
+    assert Map.has_key?(mixed.codepoint_to_cid, 0xFB03)
+  end
+
+  test "encoding accepts original ligature text with either a font or a prepared encoding" do
+    assert {:ok, registry} = Font.load_registry([])
+    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 400, :normal, registry)
+
+    for text <- ["ffi", "office file", "fluff afflict", "ﬃ"], spacing <- [0, 4] do
+      encoding = Font.pdf_encoding([{text, spacing}], font)
+
+      expected =
+        text
+        |> Font.shape_ligatures(font, spacing)
+        |> String.to_charlist()
+        |> Enum.map_join(fn codepoint ->
+          Base.encode16(<<Map.fetch!(encoding.codepoint_to_cid, codepoint)::16>>)
+        end)
+
+      assert Font.encode_embedded_text(text, font, spacing) == expected
+      assert Font.encode_embedded_text(text, encoding, spacing) == expected
+    end
+
+    encoding = Font.pdf_encoding(["ffi"], font)
+    assert Font.encode_embedded_text("ffi", font) == "0001"
+    assert Font.encode_embedded_text("ffi", encoding) == "0001"
+
+    mixed = Font.pdf_encoding(["ffi", {"ffi", 4}], font)
+    assert Font.encode_embedded_text("ffi", mixed, 4) == "000200020003"
+  end
+
+  test "embedded fonts shape Latin ligatures before measuring and encoding" do
+    assert {:ok, registry} = Font.load_registry([])
+    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 700, :normal, registry)
+
+    assert Font.shape_ligatures("Office file flow", font) == "Oﬃce ﬁle ﬂow"
+    assert Font.text_width("Officer", font, 9) == Font.text_width("Oﬃcer", font, 9)
+
+    encoding = Font.pdf_encoding(["Officer"], font)
+    assert Map.has_key?(encoding.codepoint_to_cid, 0xFB03)
+    refute Map.has_key?(encoding.codepoint_to_cid, ?f)
+
+    without_ligatures = %{
+      font
+      | cmap: Map.drop(font.cmap, [0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04])
+    }
+
+    assert Font.shape_ligatures("Office file", without_ligatures) == "Office file"
+  end
+
+  test "ligature shaping preserves replacement order and unavailable glyphs" do
+    font = %{
+      cmap: %{0xFB00 => 1, 0xFB01 => 2, 0xFB02 => 3, 0xFB03 => 4, 0xFB04 => 5},
+      latin_ligatures: %{
+        "ff" => 0xFB00,
+        "fi" => 0xFB01,
+        "fl" => 0xFB02,
+        "ffi" => 0xFB03,
+        "ffl" => 0xFB04
+      }
+    }
+
+    original = "é ffi ffl ff fi fl 中文"
+
+    assert Font.shape_ligatures(original, font) == "é ﬃ ﬄ ﬀ ﬁ ﬂ 中文"
+
+    partial = %{font | cmap: %{0xFB00 => 1, 0xFB01 => 2, 0xFB02 => 0}}
+    assert Font.shape_ligatures(original, partial) == "é ﬀi ﬀl ﬀ ﬁ fl 中文"
+    assert Font.shape_ligatures(original, %{font | cmap: %{}}) == original
+
+    for spacing <- [-1, 1] do
+      assert Font.shape_ligatures(original, font, spacing) == original
+    end
+  end
+
+  test "selected Mono cmap ligatures stay inactive without a Latin liga feature" do
+    mono_path =
+      Path.join(:code.priv_dir(:native_elixir_pdf_utilities), "fonts/dejavu/DejaVuSansMono.ttf")
+
+    assert {:ok, registry} =
+             Font.load_registry(
+               fonts: [%{family: "Selected Mono", path: mono_path}],
+               system_font_discovery: false
+             )
+
+    assert {:ok, _, mono} = Font.resolve("Selected Mono", 400, :normal, registry)
+    assert Map.fetch!(mono.cmap, 0xFB01) > 0
+    assert mono.latin_ligatures == %{}
+    assert Font.shape_ligatures("No file chosen", mono) == "No file chosen"
+    encoding = Font.pdf_encoding(["file"], mono)
+    refute Map.has_key?(encoding.codepoint_to_cid, 0xFB01)
+    assert Font.text_width("file", mono, 10.5) == 4 * Font.text_width("f", mono, 10.5)
+    assert String.length(Font.encode_embedded_text("file", encoding)) == 16
+
+    assert {:ok, _, sans} = Font.resolve("DejaVu Sans", 400, :normal, registry)
+    assert sans.latin_ligatures["fi"] == 0xFB01
+    assert Font.shape_ligatures("file", sans) == "ﬁle"
+    refute Font.shape_ligatures("file", Map.delete(sans, :latin_ligatures)) == "ﬁle"
+  end
+
+  test "load_registry and the HTML facade reject malformed zero-table fonts without crashing" do
+    path = Path.join(System.tmp_dir!(), "native-elixir-pdf-zero-table-font.ttf")
+    File.write!(path, <<0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>>)
+
+    assert Font.load_registry(fonts: [%{family: "Bad", path: path}]) == :error
+
+    assert {:error,
+            {:invalid_document, %{stage: :style, reason: :invalid_document, operation: :render}}} =
+             NativeElixirPdfUtilities.HtmlToPdf.render("<p>hello</p>",
+               fonts: [%{family: "Bad", path: path}]
+             )
+  after
+    File.rm(Path.join(System.tmp_dir!(), "native-elixir-pdf-zero-table-font.ttf"))
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.FontGlobalStateTest do
+  use ExUnit.Case, async: false
 
   alias NativeElixirPdfUtilities.HtmlToPdf.Font
   alias NativeElixirPdfUtilities.HtmlToPdf
@@ -30,7 +429,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     width = Font.text_width("abc", font, 12)
     assert is_number(width) and width > 0
     limits = Limits.effective()
-    Limits.install(%{limits | max_layout_text_work: 1})
+    Limits.install(%{limits | max_work: 1})
 
     for {operation, run} <- [
           {:text_width, fn -> Font.text_width("abc", font, 12) end},
@@ -39,7 +438,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
         ] do
       assert {:error, {:resource_limit_exceeded, diagnostic}} = run.()
       assert diagnostic.module == Font and diagnostic.operation == operation
-      assert diagnostic.message =~ "max_layout_text_work" and diagnostic.source == font.family
+      assert diagnostic.message =~ "max_work" and diagnostic.source == font.family
     end
 
     Limits.install(limits)
@@ -60,14 +459,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
         state
       end)
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                Font.resolve(family, 400, :normal, registry)
 
-      assert diagnostic.stage == :font
+      assert diagnostic.stage == :limits
       assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.message =~ "max_font_math_work"
+      assert diagnostic.message =~ "max_work"
     end
   end
 
@@ -85,16 +484,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       names = <<0::16, count::16, storage::16, records::binary, text::binary>>
       data = valid_tables() |> Map.put("name", names) |> ttf_fixture()
       limits = Limits.effective()
-      Limits.install(Map.put(limits, :max_font_name_bytes, byte_size(text) * 2))
+      Limits.install(Map.put(limits, :max_decoded_bytes, byte_size(text) * 2))
       assert {:ok, family} = FontValidator.prepare_font_family_name(data)
       assert family == :binary.copy(<<0x0800::utf8>>, 128)
 
-      Limits.install(Map.put(limits, :max_font_name_bytes, byte_size(text) * 2 - 1))
+      Limits.install(Map.put(limits, :max_decoded_bytes, byte_size(text) * 2 - 1))
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                FontValidator.prepare_font_family_name(data)
 
-      assert diagnostic.stage == :font and diagnostic.message =~ "max_font_name_bytes"
+      assert diagnostic.stage == :font and diagnostic.message =~ "max_decoded_bytes"
 
       # Invalid candidates share one range too. The valid fallback has distinct
       # bytes and must consume the remaining allowance before being decoded.
@@ -108,25 +507,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       expected_work = count + 1 + byte_size(bad) + byte_size(text)
 
       Limits.install(
-        %{limits | max_font_math_work: expected_work}
-        |> Map.put(:max_font_name_bytes, 4 * byte_size(text))
+        %{limits | max_work: expected_work}
+        |> Map.put(:max_decoded_bytes, 4 * byte_size(text))
       )
 
       assert {:ok, ^family} = FontValidator.prepare_font_family_name(fallback_data)
 
-      Limits.install(Map.put(Limits.effective(), :max_font_name_bytes, 4 * byte_size(text) - 1))
+      Limits.install(Map.put(Limits.effective(), :max_decoded_bytes, 4 * byte_size(text) - 1))
 
       assert {:error, {:resource_limit_exceeded, %{message: message}}} =
                FontValidator.prepare_font_family_name(fallback_data)
 
-      assert message =~ "max_font_name_bytes"
+      assert message =~ "max_decoded_bytes"
 
-      Limits.install(%{limits | max_font_math_work: expected_work - 1})
+      Limits.install(%{limits | max_work: expected_work - 1})
 
       assert {:error, {:resource_limit_exceeded, %{message: message}}} =
                FontValidator.prepare_font_family_name(fallback_data)
 
-      assert message =~ "max_font_math_work"
+      assert message =~ "max_work"
     end
 
     test "family lookup skips unused long records after selecting the preferred name" do
@@ -145,8 +544,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       Limits.install(
         Limits.effective()
-        |> Map.put(:max_font_name_bytes, 2 * byte_size(unicode))
-        |> Map.put(:max_font_math_work, 2 + byte_size(unicode))
+        |> Map.put(:max_decoded_bytes, 2 * byte_size(unicode))
+        |> Map.put(:max_work, 2 + byte_size(unicode))
       )
 
       assert {:ok, "Chosen"} = FontValidator.prepare_font_family_name(data)
@@ -192,7 +591,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       assert :error = Font.normalize_configs([%{family: "Valid", data: bytes} | :bad_tail])
 
-      Limits.install(%{Limits.effective() | max_font_count: 1})
+      Limits.install(%{Limits.effective() | max_entries: 1})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                HtmlToPdf.render("<p>Hello</p>",
@@ -203,7 +602,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
                )
 
       assert diagnostic.operation == :render and diagnostic.module == HtmlToPdf
-      assert diagnostic.message =~ "max_font_count"
+      assert diagnostic.message =~ "max_entries"
     end
 
     test "independent text image defaults resolve the permitted serif bytes" do
@@ -214,7 +613,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert {:ok, family} = FontValidator.prepare_font_family_name(face.data)
       assert is_binary(family) and family != ""
 
-      Limits.install(%{Limits.effective() | max_font_source_bytes: 0, max_font_count: 0})
+      Limits.install(%{Limits.effective() | max_input_bytes: 0, max_entries: 0})
       assert {:ok, []} = FontValidator.prepare_svg_image_fonts([])
       assert {:ok, []} = FontValidator.prepare_svg_image_fonts([], system_font_discovery: false)
 
@@ -281,7 +680,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert face.source == :configured
       assert {:ok, "DejaVu Sans"} = FontValidator.prepare_font_family_name(face.data)
 
-      Limits.install(%{Limits.effective() | max_font_source_bytes: 0, max_font_count: 0})
+      Limits.install(%{Limits.effective() | max_input_bytes: 0, max_entries: 0})
       assert {:ok, []} = Font.load_configured_faces([])
     end
 
@@ -388,125 +787,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       end
 
       data = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
-      Limits.install(%{Limits.effective() | max_font_math_work: 0})
+      Limits.install(%{Limits.effective() | max_work: 0})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                FontValidator.prepare_font_family_name(data)
 
-      assert diagnostic.stage == :font
-      assert diagnostic.message =~ "font"
+      assert diagnostic.stage == :limits
+      assert diagnostic.message =~ "max_work"
     end
-  end
-
-  test "design outline measurements use the selected bytefont, including true empty glyphs" do
-    assert {:ok, [face]} =
-             Font.load_configured_faces([
-               %{family: "DesignBounds", data: File.read!("priv/fonts/dejavu/DejaVuSans.ttf")}
-             ])
-
-    box = %{text: "A", font_face: face, font_size: 12, x: 30, y: 45}
-    assert {:ok, {top, bottom}} = FontValidator.prepare_text_ink_bounds(box)
-
-    assert {:ok, {left, rectangle_bottom, right, rectangle_top}} =
-             FontValidator.prepare_text_ink_rectangle(box)
-
-    assert left < right and bottom < top
-    assert rectangle_bottom == bottom and rectangle_top == top
-    assert {:ok, nil} = FontValidator.prepare_text_ink_rectangle(%{box | text: " "})
-    assert {:ok, nil} = FontValidator.prepare_text_ink_bounds(%{box | text: " "})
-
-    assert {:ok, {_, _, spaced_right, _}} =
-             FontValidator.prepare_text_ink_rectangle(%{box | text: "A A"})
-
-    assert spaced_right > right
-
-    limit = Limits.get(:max_pdf_numeric_magnitude)
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FontValidator.prepare_text_ink_rectangle(%{box | x: limit})
-
-    assert diagnostic.operation == :measure_child
-    assert diagnostic.source == "A"
-    assert diagnostic.message =~ "max_pdf_numeric_magnitude"
-
-    for invalid <- [Map.put(box, :glyph_ids, [0]), %{box | text: <<255>>}, %{box | x: "invalid"}] do
-      assert {:error, {reason, diagnostic}} = FontValidator.prepare_text_ink_rectangle(invalid)
-      assert reason in [:invalid_document, :invalid_encoding]
-      assert diagnostic.reason == reason
-      assert diagnostic.stage == :font
-      assert diagnostic.message != ""
-    end
-
-    for invalid <- [
-          %{},
-          %{box | font_face: Map.delete(face, :widths)},
-          %{box | font_face: %{face | widths: []}},
-          Map.put(box, :glyph_ids, [face.cmap[?A] | :invalid])
-        ] do
-      assert {:error, {:invalid_document, diagnostic}} =
-               FontValidator.prepare_text_ink_rectangle(invalid)
-
-      assert diagnostic.stage == :font
-      assert diagnostic.operation == :measure_child
-    end
-
-    assert {:error, {:invalid_document, diagnostic}} = FontValidator.prepare_glyph_bounds(nil)
-    assert diagnostic.operation == :glyph_bounds
-
-    assert {:error, {_, diagnostic}} =
-             FontValidator.prepare_text_ink_rectangle(%{box | font_face: %{face | data: <<0>>}})
-
-    assert diagnostic.operation == :glyph_bounds
-  end
-
-  test "CSS advances and design widths keep separate cache plans and font byte identities" do
-    bytes = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
-    mono = File.read!("priv/fonts/dejavu/DejaVuSansMono.ttf")
-
-    assert {:ok, [first, second]} =
-             Font.load_configured_faces([
-               %{family: "SharedAlias", data: bytes},
-               %{family: "SharedAlias", data: mono}
-             ])
-
-    text = "AVffi"
-    first_width = Font.css_text_width(text, first, 9)
-    second_width = Font.css_text_width(text, second, 9)
-    design_width = Font.text_width(text, first, 9)
-    assert first_width != second_width
-
-    Font.with_measurement_cache(fn ->
-      assert Font.css_glyph_advances("", first, 9) == []
-      assert Font.css_text_width(text, first, 9) == first_width
-      assert is_list(Font.css_glyph_advances(text, first, 9))
-      assert Font.css_text_width(text, first, 9) == first_width
-      assert Font.text_width(text, first, 9) == design_width
-      assert Font.css_text_width(text, second, 9) == second_width
-      assert Font.css_text_width(text, first, 9) == first_width
-    end)
-  end
-
-  defp family_name_table(records) do
-    {headers, bytes, _} =
-      Enum.reduce(records, {<<>>, <<>>, 0}, fn {platform, encoding, language, id, text},
-                                               {headers, bytes, offset} ->
-        header =
-          <<platform::16, encoding::16, language::16, id::16, byte_size(text)::16, offset::16>>
-
-        {headers <> header, bytes <> text, offset + byte_size(text)}
-      end)
-
-    <<0::16, length(records)::16, 6 + length(records) * 12::16, headers::binary, bytes::binary>>
-  end
-
-  defp pair_position_table(subtable, type) do
-    scripts = <<1::16, "latn", 8::16, 4::16, 0::16, 0::16, 0xFFFF::16, 1::16, 0::16>>
-    features = <<1::16, "kern", 8::16, 0::16, 1::16, 0::16>>
-    lookups = <<1::16, 4::16, type::16, 0::16, 1::16, 8::16, subtable::binary>>
-
-    <<1::16, 0::16, 10::16, 10 + byte_size(scripts)::16,
-      10 + byte_size(scripts) + byte_size(features)::16, scripts::binary, features::binary,
-      lookups::binary>>
   end
 
   describe "selected mathematical glyph measurement" do
@@ -516,7 +804,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       {:ok, font: font}
     end
 
-    test "math token pairs use selected-font GPOS without changing ordinary text measurement", %{
+    test "math token pairs and ordinary text measurement share selected-font GPOS", %{
       font: font
     } do
       pairs = [
@@ -527,7 +815,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       assert {:ok, result} = FontValidator.prepare_math_kerning(font, pairs, "latn")
       assert Map.values(result) |> Enum.sort() == [-10, -10, -5]
-      assert Font.text_width("word", font, 20) == 43.64
+      # Independent HarfBuzz: advances 744 + 514 + 370 + 539 = 2167 units.
+      assert Font.text_width("word", font, 20) == 43.34
 
       FontValidator.with_budget(fn ->
         assert {:ok, ^result} = FontValidator.prepare_math_kerning(font, pairs, "latn")
@@ -945,13 +1234,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert {:ok, x_height} = FontValidator.prepare_x_height(font)
       assert_in_delta ex_space.width, x_height * 40, 0.00001
 
-      assert {:error, {:unsupported_glyph, _}} =
+      assert {:ok, fallback_space} =
                MathLayout.measure(%{
                  space
                  | children: [],
                    attributes: %{"width" => "2ex"},
                    style: %{style | font_face: %{font | cmap: %{}}}
                })
+
+      # CSS Values 4 defines ex as 0.5em when the selected face has no x glyph.
+      assert fallback_space.width == style.font_size
+
+      assert {:error, {:invalid_document, diagnostic}} =
+               MathLayout.measure(%{
+                 space
+                 | children: [],
+                   attributes: %{"width" => "2ex"},
+                   style: %{style | font_face: %{font | data: <<>>}}
+               })
+
+      assert diagnostic.stage == :font
 
       assert {:ok, negative_depth} =
                MathLayout.measure(%{
@@ -1099,7 +1401,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       assert diagnostic.message =~ "class ranges"
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                MathFontValidator.prepare_pair_adjustments(
@@ -1109,7 +1411,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
                  "latn"
                )
 
-      assert diagnostic.message =~ "max_font_math_work"
+      assert diagnostic.message =~ "max_work"
     end
 
     test "canonical math preparation rejects malformed callers and preserves spaces and extents",
@@ -1354,11 +1656,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
         refute changed_glyph.width == glyph.width
       end)
 
-      Limits.install(%{Limits.effective() | max_layout_text_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
       assert {:error, {:resource_limit_exceeded, diagnostic}} = MathLayout.glyph("𝑥", font, 20)
-      assert diagnostic.stage == :layout
+      assert diagnostic.stage == :font
       assert diagnostic.operation == :measure_math
-      assert diagnostic.message =~ "max_layout_text_work"
+      assert diagnostic.message =~ "max_work"
     end
 
     test "row baselines and italic correction follow the pinned placement algorithm", %{
@@ -1458,7 +1760,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
                  MathLayout.row(children)
       end
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
 
       assert {:error, {:resource_limit_exceeded, %{operation: :measure_math}}} =
                MathLayout.glyph("x", font, 10)
@@ -1717,7 +2019,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       assert diagnostic.stage == :font
       assert diagnostic.operation == :measure_math
-      assert diagnostic.message =~ "max_font_math_work"
+      assert diagnostic.message =~ "max_work"
 
       assert {:error, {:unsupported_glyph, diagnostic}} =
                MathLayout.stretch("x", font, 12, :vertical, 0)
@@ -1726,20 +2028,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert diagnostic.message =~ "no vertical stretch construction"
 
       limits = Limits.effective()
-      Limits.install(%{limits | max_layout_boxes: 3})
+      Limits.install(%{limits | max_entries: 3})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                MathLayout.stretch("(", font, 12, :vertical, 80)
 
-      assert diagnostic.message =~ "max_layout_boxes"
+      assert diagnostic.message =~ "max_entries"
       assert diagnostic.operation == :measure_math
 
-      Limits.install(%{limits | max_layout_boxes: 100})
+      Limits.install(%{limits | max_entries: 100})
 
       assert {:error, {:resource_limit_exceeded, _}} =
                MathLayout.stretch("(", font, 0.000001, :vertical, 100_000)
 
-      Limits.install(%{limits | max_layout_boxes: 13})
+      Limits.install(%{limits | max_entries: 13})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                MathLayout.with_context(fn ->
@@ -1747,7 +2049,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
                  MathLayout.stretch("(", font, 12, :vertical, 80)
                end)
 
-      assert diagnostic.message =~ "max_layout_boxes"
+      assert diagnostic.message =~ "max_entries"
     end
   end
 
@@ -1935,7 +2237,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
     test "decoded byte and expanded entry work uses the cumulative shared limit" do
       data = math_table()
-      Limits.install(%{Limits.effective() | max_font_math_work: byte_size(data)})
+      Limits.install(%{Limits.effective() | max_work: byte_size(data)})
       assert {:ok, _} = MathFontValidator.prepare(data, 8)
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
@@ -1946,13 +2248,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
       assert diagnostic.stage == :font
       assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.message =~ "max_font_math_work"
+      assert diagnostic.message =~ "max_work"
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 241})
+      Limits.install(%{Limits.effective() | max_work: 241})
       assert {:error, {:resource_limit_exceeded, _}} = MathFontValidator.prepare(data, 8)
     end
 
     test "bundled math metrics reflect STIX data and ordinary font loading stays lazy" do
+      # Start with an empty cache so earlier suites cannot evict individual
+      # bundled faces between the ordinary load and the warm low-work check.
+      cache = NativeElixirPdfUtilities.HtmlToPdf.FontCache
+      :ok = Supervisor.terminate_child(NativeElixirPdfUtilities.Supervisor, cache)
+      {:ok, _pid} = Supervisor.restart_child(NativeElixirPdfUtilities.Supervisor, cache)
+
       assert {:ok, registry} = Font.load_registry(system_font_discovery: false)
       assert {:ok, _, font} = Font.resolve("math", 400, :normal, registry)
       assert {:ok, m} = Font.math_metrics(font)
@@ -1972,7 +2280,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       {xmin, ymin, xmax, ymax} = elem(bounds, font.cmap[?√])
       assert xmin < xmax
       assert ymin < ymax
-      Limits.install(%{Limits.effective() | max_font_math_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
       assert {:ok, _} = Font.load_registry(system_font_discovery: false)
       assert {:error, {:resource_limit_exceeded, _}} = Font.math_metrics(font)
     end
@@ -1980,12 +2288,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     test "direct selected-font metrics enforce font source limits before parsing" do
       assert {:ok, registry} = Font.load_registry(system_font_discovery: false)
       assert {:ok, _, font} = Font.resolve("math", 400, :normal, registry)
-      Limits.install(%{Limits.effective() | max_font_source_bytes: 1})
+      Limits.install(%{Limits.effective() | max_input_bytes: 1})
 
       assert {:error, {:resource_limit_exceeded, %{stage: :font, message: message}}} =
                Font.math_metrics(font)
 
-      assert message =~ "max_font_source_bytes"
+      assert message =~ "max_input_bytes"
     end
   end
 
@@ -2208,15 +2516,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert {:error, {:invalid_document, %{source: "selected font GSUB table"}}} =
                Font.math_metrics(invalid)
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 1})
+      Limits.install(%{Limits.effective() | max_work: 1})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                MathFontValidator.prepare_substitutions(gsub, 2)
 
       assert diagnostic.stage == :font
-      assert diagnostic.message =~ "max_font_math_work"
+      assert diagnostic.message =~ "max_work"
 
-      Limits.install(%{Limits.effective() | max_font_math_work: 68})
+      Limits.install(%{Limits.effective() | max_work: 68})
       assert {:ok, _} = MathFontValidator.prepare_substitutions(gsub, 2)
 
       assert {:error, {:resource_limit_exceeded, _}} =
@@ -2323,21 +2631,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
   test "format-12 preparation shares the existing cumulative work budget" do
     full = cmap_format12_table([{0x1D465, 0x1D467, 1}])
     cmap = <<0::16, 2::16, 0::16, 4::16, 20::32, 3::16, 10::16, 20::32, full::binary>>
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 6})
+    Limits.install(%{Limits.effective() | max_work: 6})
     assert {:ok, [[{0x1D465, 0x1D467, 0, {:sequential, 1}}]]} = FontValidator.prepare_cmap(cmap)
 
     for budget <- [1, 2, 5] do
-      Limits.install(%{Limits.effective() | max_font_cmap_work: budget})
+      Limits.install(%{Limits.effective() | max_work: budget})
       assert {:error, {:resource_limit_exceeded, diagnostic}} = FontValidator.prepare_cmap(cmap)
       assert diagnostic.stage == :limits
       assert diagnostic.message =~ "character-map work"
     end
 
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 3})
+    Limits.install(%{Limits.effective() | max_work: 3})
     data = valid_tables() |> Map.put("cmap", cmap) |> ttf_fixture()
 
     assert {:error, {:resource_limit_exceeded, %{module: Font, operation: :load_registry}}} =
-             HtmlToPdf.render("<p>𝑥</p>", fonts: [%{family: "Bounded Unicode", data: data}])
+             Font.load_registry(fonts: [%{family: "Bounded Unicode", data: data}])
   end
 
   test "bundled STIX Two Math is pinned, lazy, and accepts caller overrides" do
@@ -2982,57 +3290,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
              })
   end
 
-  test "TrueType preparation owns binary input validation" do
-    assert :error = FontValidator.prepare_ttf(nil)
-    assert :error = FontValidator.prepare_ttf(123)
-    assert :error = FontValidator.prepare_ttf(<<0, 1, 2>>)
-
-    data =
-      File.read!(
-        Path.join(:code.priv_dir(:native_elixir_pdf_utilities), "fonts/dejavu/DejaVuSans.ttf")
-      )
-
-    assert {:ok, metrics} = FontValidator.prepare_ttf(data)
-    assert metrics.units_per_em == 2048
-    assert metrics.cmap[?A] > 0
-    assert metrics.widths != []
-  end
-
-  test "bundled monospace faces load on demand with deterministic metrics" do
-    assert {:ok, registry} = Font.load_registry(system_font_discovery: false)
-    refute Enum.any?(registry.embedded, &(&1.family == "DejaVu Sans Mono"))
-
-    for {weight, style} <- [{400, :normal}, {700, :normal}, {400, :italic}, {700, :italic}] do
-      assert {:ok, _, font} = Font.resolve("DejaVu Sans Mono", weight, style, registry)
-      assert font.family == "DejaVu Sans Mono"
-      assert font.source == :bundled
-      assert font.weight == weight
-      assert font.style == style
-      assert Font.text_width("iii", font, 10) == Font.text_width("WWW", font, 10)
-    end
-
-    assert {:ok, _, mono} = Font.resolve("monospace", 400, :normal, registry)
-    assert mono.family == "DejaVu Sans Mono"
-  end
-
-  test "high glyph indexes use constant-time widths during repeated text measurement" do
-    font = %{
-      type: :embedded,
-      units_per_em: 1000,
-      cmap: %{?A => 65_534, ?B => 65_535},
-      widths: List.duplicate(600, 65_535),
-      default_width: 700
-    }
-
-    text = String.duplicate("A", 2000)
-    {:reductions, before_work} = Process.info(self(), :reductions)
-    assert Font.text_width(text, font, 10) == 12_000.0
-    {:reductions, after_work} = Process.info(self(), :reductions)
-    # A linked-list lookup per character needs over 100 million reductions here.
-    assert after_work - before_work < 1_000_000
-    assert Font.text_width("B", font, 10) == 7.0
-  end
-
   test "short low-index text avoids scanning the entire font and high-index scans share a budget" do
     font = %{
       type: :embedded,
@@ -3048,7 +3305,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert after_work - before_work < 200_000
 
     limits = Limits.effective()
-    Limits.install(%{limits | max_layout_text_work: 70_000})
+    Limits.install(%{limits | max_work: 70_000})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              NativeElixirPdfUtilities.Validators.HtmlValidator.with_render_budget(fn ->
@@ -3057,7 +3314,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
              end)
 
     assert diagnostic.stage == :layout
-    assert diagnostic.message =~ "max_layout_text_work"
+    assert diagnostic.message =~ "max_work"
     assert Font.text_width("", font, 10) == 0.0
   end
 
@@ -3116,7 +3373,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       default_width: 600
     }
 
-    Limits.install(%{Limits.effective() | max_layout_text_work: 3})
+    Limits.install(%{Limits.effective() | max_work: 3})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              HtmlValidator.with_render_budget(fn ->
@@ -3127,13 +3384,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
              end)
 
     assert diagnostic.stage == :layout
-    assert diagnostic.message =~ "max_layout_text_work"
+    assert diagnostic.message =~ "max_work"
 
     Limits.install(%{
       Limits.effective()
-      | max_layout_text_work: 20,
-        max_layout_measurement_cache_bytes: 1,
-        max_layout_measurement_cache_entries: 1
+      | max_work: 20,
+        max_cache_bytes: 1,
+        max_entries: 1
     })
 
     assert Font.with_measurement_cache(fn ->
@@ -3155,7 +3412,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       default_width: 700
     }
 
-    Limits.install(%{Limits.effective() | max_layout_text_work: 70_000})
+    Limits.install(%{Limits.effective() | max_work: 70_000})
 
     assert HtmlValidator.with_render_budget(fn ->
              Font.with_measurement_cache(fn ->
@@ -3184,14 +3441,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
              assert Font.text_width("B", font, 10) == 7.0
            end)
 
-    Limits.install(%{Limits.effective() | max_layout_measurement_cache_entries: 1})
+    for identity <- [:missing, nil, false] do
+      anonymous =
+        if identity == :missing, do: Map.delete(font, :id), else: Map.put(font, :id, identity)
+
+      assert Font.with_measurement_cache(fn ->
+               assert Font.text_width("A", anonymous, 10) == 6.0
+               assert Font.text_width("A", %{anonymous | widths: [0, 900, 700]}, 10) == 9.0
+               assert Font.text_width("A", anonymous, 10) == 6.0
+             end)
+    end
+
+    Limits.install(%{Limits.effective() | max_entries: 1})
 
     assert Font.with_measurement_cache(fn ->
              assert Font.text_width("A", font, 10) == 6.0
              assert Font.text_width("A", %{font | widths: [0, 900, 700]}, 10) == 9.0
            end)
 
-    Limits.install(%{Limits.defaults() | max_layout_text_work: 100_000})
+    Limits.install(%{Limits.defaults() | max_work: 100_000})
     high = %{font | cmap: %{?A => 65_535}, widths: [0, 600, 700]}
 
     assert HtmlValidator.with_render_budget(fn ->
@@ -3247,7 +3515,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     unsupported = <<0::16, 6::16, 1::8, 1::8>>
     assert {:ok, %{}} = FontValidator.prepare_kerning(<<0::16, 1::16, unsupported::binary>>, 3)
 
-    Limits.install(%{Limits.effective() | max_font_kerning_pairs: 1})
+    Limits.install(%{Limits.effective() | max_work: 1})
 
     for data <- [kern, <<0::16, 2::16>>] do
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
@@ -3260,7 +3528,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert diagnostic.message =~ "kerning"
     end
 
-    Limits.install(%{Limits.effective() | max_font_kerning_pairs: 2})
+    Limits.install(%{Limits.effective() | max_work: 2})
 
     assert {:error, {:resource_limit_exceeded, _}} =
              FontValidator.prepare_kerning(
@@ -3395,63 +3663,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert Font.load_registry(fonts: [%{family: "Missing source"}]) == :error
   end
 
-  test "resolve discovers installed generic families without rewriting the CSS family" do
-    assert {:ok, registry} = Font.load_registry([])
-
-    for family <- ["sans-serif", "serif", "monospace", "system-ui"] do
-      assert {:ok, [^family], font} = Font.resolve(family, 400, :normal, registry)
-      assert font.type == :embedded
-      assert font.source == :system
-    end
-
-    assert {:ok, ["Helvetica"], font} = Font.resolve("Helvetica", 400, :normal, registry)
-    assert font.type == :embedded
-
-    assert {:ok, ["sans-serif"], emphasized} =
-             Font.resolve("sans-serif", 700, :italic, registry)
-
-    assert emphasized.type == :embedded
-    assert emphasized.source == :system
-    assert emphasized.weight >= 600
-  end
-
-  test "load_registry includes bundled fallback faces and discovers installed fonts on demand" do
-    assert {:ok, registry} = Font.load_registry([])
-
-    assert Enum.map(registry.fallback, &{&1.family, &1.weight, &1.style}) == [
-             {"DejaVu Sans", 400, :normal},
-             {"DejaVu Sans", 700, :normal},
-             {"DejaVu Sans", 400, :italic},
-             {"DejaVu Sans", 700, :italic}
-           ]
-
-    assert {:ok, ["DejaVu Sans"], bundled} =
-             Font.resolve("DejaVu Sans", 400, :normal, registry)
-
-    assert bundled.type == :embedded
-    assert bundled.source == :bundled
-    assert is_binary(bundled.data)
-
-    assert Enum.all?(registry.embedded, &(&1.family == "DejaVu Sans"))
-    assert {:ok, ["sans-serif"], system_font} = Font.resolve("sans-serif", 400, :normal, registry)
-    assert system_font.type == :embedded
-    assert system_font.source == :system
-
-    assert {:ok, disabled_registry} = Font.load_registry(system_font_discovery: false)
-
-    assert {:ok, ["sans-serif"], disabled_fallback} =
-             Font.resolve("sans-serif", 400, :normal, disabled_registry)
-
-    assert disabled_fallback.family == "DejaVu Sans"
-    assert disabled_fallback.source == :bundled
-
-    assert {:ok, ["A Font That Is Not Installed 123"], missing_fallback} =
-             Font.resolve("A Font That Is Not Installed 123", 400, :normal, registry)
-
-    assert missing_fallback.family == "DejaVu Sans"
-    assert missing_fallback.source == :bundled
-  end
-
   test "fallback_faces prefers configured families and matches weight and style" do
     font_path = ttf_font_path!()
 
@@ -3482,23 +3693,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert Font.fallback_faces(%{embedded: []}, 400, :normal) == []
   end
 
-  test "supports_text validates built-in and embedded glyph coverage" do
-    built_in = %{type: :built_in, family: "Helvetica", pdf_name: "Helvetica"}
-
-    assert Font.supports_text?(built_in, "ASCII ~")
-    refute Font.supports_text?(built_in, "ASCII\n")
-    refute Font.supports_text?(built_in, "café")
-    refute Font.supports_text?(built_in, <<255>>)
-
-    assert {:ok, registry} = Font.load_registry([])
-    assert {:ok, _families, embedded} = Font.resolve("DejaVu Sans", 400, :normal, registry)
-
-    assert Font.supports_text?(embedded, "café © α €")
-    refute Font.supports_text?(embedded, "漢")
-    refute Font.supports_text?(embedded, <<255>>)
-    refute Font.supports_text?(%{type: :unknown}, "ASCII")
-  end
-
   test "text_width and embedded text encoding use TTF cmap and hmtx data" do
     font_path = ttf_font_path!()
 
@@ -3517,129 +3711,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert encoding.cid_to_gid == %{1 => shared_glyph, 2 => shared_glyph}
     assert encoding.cid_to_unicode == %{1 => ?A, 2 => ?B}
     assert Font.encode_embedded_text("AB", encoding) == "00010002"
-  end
-
-  test "actual three-map encodings retain legacy ligatures without overriding explicit metadata" do
-    encoding = %{
-      codepoint_to_cid: %{99 => 3, 101 => 4, 111 => 1, 64259 => 2},
-      cid_to_gid: %{1 => 82, 2 => 5044, 3 => 70, 4 => 72},
-      cid_to_unicode: %{1 => 111, 2 => 64259, 3 => 99, 4 => 101}
-    }
-
-    assert Font.encode_embedded_text("office", encoding) == "0001000200030004"
-    assert Font.encode_embedded_text("oﬃce", encoding) == "0001000200030004"
-
-    mixed = %{
-      encoding
-      | codepoint_to_cid: Map.merge(encoding.codepoint_to_cid, %{?f => 5, ?i => 6})
-    }
-
-    unshaped = "000100050005000600030004"
-    assert Font.encode_embedded_text("office", mixed, 4) == unshaped
-    assert Font.encode_embedded_text("office", Map.put(mixed, :latin_ligatures, %{})) == unshaped
-
-    assert Font.encode_embedded_text(
-             "office",
-             Map.put(mixed, :latin_ligatures, %{"ffi" => 0xFB03})
-           ) ==
-             "0001000200030004"
-  end
-
-  test "nonzero letter spacing preserves individual glyphs in measurement and encoding" do
-    assert {:ok, registry} = Font.load_registry([])
-    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 400, :normal, registry)
-
-    without_ligatures = %{
-      font
-      | cmap: Map.drop(font.cmap, [0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04])
-    }
-
-    for spacing <- [4, -1] do
-      assert Font.shape_ligatures("ffi file", font, spacing) == "ffi file"
-
-      assert Font.text_width("ffi file", font, 20, spacing) ==
-               Font.text_width("ffi file", without_ligatures, 20)
-
-      encoding = Font.pdf_encoding([{"ffi", spacing}], font)
-      assert Map.has_key?(encoding.codepoint_to_cid, ?f)
-      assert Map.has_key?(encoding.codepoint_to_cid, ?i)
-      refute Map.has_key?(encoding.codepoint_to_cid, 0xFB03)
-    end
-
-    mixed = Font.pdf_encoding([{"ffi", 4}, "ffi"], font)
-    assert Map.has_key?(mixed.codepoint_to_cid, ?f)
-    assert Map.has_key?(mixed.codepoint_to_cid, 0xFB03)
-  end
-
-  test "encoding accepts original ligature text with either a font or a prepared encoding" do
-    assert {:ok, registry} = Font.load_registry([])
-    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 400, :normal, registry)
-
-    for text <- ["ffi", "office file", "fluff afflict", "ﬃ"], spacing <- [0, 4] do
-      encoding = Font.pdf_encoding([{text, spacing}], font)
-
-      expected =
-        text
-        |> Font.shape_ligatures(font, spacing)
-        |> String.to_charlist()
-        |> Enum.map_join(fn codepoint ->
-          Base.encode16(<<Map.fetch!(encoding.codepoint_to_cid, codepoint)::16>>)
-        end)
-
-      assert Font.encode_embedded_text(text, font, spacing) == expected
-      assert Font.encode_embedded_text(text, encoding, spacing) == expected
-    end
-
-    encoding = Font.pdf_encoding(["ffi"], font)
-    assert Font.encode_embedded_text("ffi", font) == "0001"
-    assert Font.encode_embedded_text("ffi", encoding) == "0001"
-
-    mixed = Font.pdf_encoding(["ffi", {"ffi", 4}], font)
-    assert Font.encode_embedded_text("ffi", mixed, 4) == "000200020003"
-  end
-
-  test "embedded fonts shape Latin ligatures before measuring and encoding" do
-    assert {:ok, registry} = Font.load_registry([])
-    assert {:ok, _, font} = Font.resolve("DejaVu Sans", 700, :normal, registry)
-
-    assert Font.shape_ligatures("Office file flow", font) == "Oﬃce ﬁle ﬂow"
-    assert Font.text_width("Officer", font, 9) == Font.text_width("Oﬃcer", font, 9)
-
-    encoding = Font.pdf_encoding(["Officer"], font)
-    assert Map.has_key?(encoding.codepoint_to_cid, 0xFB03)
-    refute Map.has_key?(encoding.codepoint_to_cid, ?f)
-
-    without_ligatures = %{
-      font
-      | cmap: Map.drop(font.cmap, [0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04])
-    }
-
-    assert Font.shape_ligatures("Office file", without_ligatures) == "Office file"
-  end
-
-  test "ligature shaping preserves replacement order and unavailable glyphs" do
-    font = %{
-      cmap: %{0xFB00 => 1, 0xFB01 => 2, 0xFB02 => 3, 0xFB03 => 4, 0xFB04 => 5},
-      latin_ligatures: %{
-        "ff" => 0xFB00,
-        "fi" => 0xFB01,
-        "fl" => 0xFB02,
-        "ffi" => 0xFB03,
-        "ffl" => 0xFB04
-      }
-    }
-
-    original = "é ffi ffl ff fi fl 中文"
-
-    assert Font.shape_ligatures(original, font) == "é ﬃ ﬄ ﬀ ﬁ ﬂ 中文"
-
-    partial = %{font | cmap: %{0xFB00 => 1, 0xFB01 => 2, 0xFB02 => 0}}
-    assert Font.shape_ligatures(original, partial) == "é ﬀi ﬀl ﬀ ﬁ fl 中文"
-    assert Font.shape_ligatures(original, %{font | cmap: %{}}) == original
-
-    for spacing <- [-1, 1] do
-      assert Font.shape_ligatures(original, font, spacing) == original
-    end
   end
 
   test "Latin GSUB rejection preserves diagnostics and extension/filtering contracts" do
@@ -3680,31 +3751,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert diagnostic.operation == :font_ligatures
     assert diagnostic.source == "selected font GSUB table"
     assert diagnostic.message =~ "truncated table"
-  end
-
-  test "selected Mono cmap ligatures stay inactive without a Latin liga feature" do
-    mono_path =
-      Path.join(:code.priv_dir(:native_elixir_pdf_utilities), "fonts/dejavu/DejaVuSansMono.ttf")
-
-    assert {:ok, registry} =
-             Font.load_registry(
-               fonts: [%{family: "Selected Mono", path: mono_path}],
-               system_font_discovery: false
-             )
-
-    assert {:ok, _, mono} = Font.resolve("Selected Mono", 400, :normal, registry)
-    assert Map.fetch!(mono.cmap, 0xFB01) > 0
-    assert mono.latin_ligatures == %{}
-    assert Font.shape_ligatures("No file chosen", mono) == "No file chosen"
-    encoding = Font.pdf_encoding(["file"], mono)
-    refute Map.has_key?(encoding.codepoint_to_cid, 0xFB01)
-    assert Font.text_width("file", mono, 10.5) == 4 * Font.text_width("f", mono, 10.5)
-    assert String.length(Font.encode_embedded_text("file", encoding)) == 16
-
-    assert {:ok, _, sans} = Font.resolve("DejaVu Sans", 400, :normal, registry)
-    assert sans.latin_ligatures["fi"] == 0xFB01
-    assert Font.shape_ligatures("file", sans) == "ﬁle"
-    refute Font.shape_ligatures("file", Map.delete(sans, :latin_ligatures)) == "ﬁle"
   end
 
   test "load_registry skips an empty preferred cmap subtable" do
@@ -3762,11 +3808,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     format4 = cmap_format4_table(65, 65, 1, 0)
     duplicated = <<0::16, 2::16, 0::16, 0::16, 20::32, 1::16, 0::16, 20::32, format4::binary>>
 
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 4})
+    Limits.install(%{Limits.effective() | max_work: 4})
     assert {:ok, [[{65, 65, 1, nil}]]} = FontValidator.prepare_cmap(duplicated)
 
     for budget <- [1, 2, 3] do
-      Limits.install(%{Limits.effective() | max_font_cmap_work: budget})
+      Limits.install(%{Limits.effective() | max_work: budget})
 
       assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
                FontValidator.prepare_cmap(duplicated)
@@ -3783,12 +3829,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       <<0::16, 2::16, 3::16, 10::16, 20::32, 3::16, 1::16, 44::32, malformed::binary,
         format4::binary>>
 
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 4})
+    Limits.install(%{Limits.effective() | max_work: 4})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              FontValidator.prepare_cmap(alternatives)
 
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 6})
+    Limits.install(%{Limits.effective() | max_work: 6})
     assert {:ok, [[{65, 65, 1, nil}]]} = FontValidator.prepare_cmap(alternatives)
   end
 
@@ -3800,7 +3846,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
 
     File.write!(path, data)
     on_exit(fn -> File.rm(path) end)
-    Limits.install(%{Limits.effective() | max_font_cmap_work: 1})
+    Limits.install(%{Limits.effective() | max_work: 1})
 
     for source <- [%{data: data}, %{path: path}] do
       fonts = [Map.put(source, :family, "Bounded Font")]
@@ -3809,9 +3855,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
       assert diagnostic.stage == :limits
       assert diagnostic.module == Font
       assert diagnostic.operation == :load_registry
-      assert diagnostic.message =~ "character-map work"
+      assert diagnostic.message =~ "max_work"
 
-      assert {:error, {:resource_limit_exceeded, %{module: Font, operation: :load_registry}}} =
+      assert {:error,
+              {:resource_limit_exceeded,
+               %{module: HtmlValidator, operation: :render, stage: :html}}} =
                HtmlToPdf.render("<p>A</p>", fonts: fonts)
     end
   end
@@ -3930,21 +3978,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     File.rm(bad_range_path)
   end
 
-  test "load_registry and the HTML facade reject malformed zero-table fonts without crashing" do
-    path = Path.join(System.tmp_dir!(), "native-elixir-pdf-zero-table-font.ttf")
-    File.write!(path, <<0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>>)
-
-    assert Font.load_registry(fonts: [%{family: "Bad", path: path}]) == :error
-
-    assert {:error,
-            {:invalid_document, %{stage: :style, reason: :invalid_document, operation: :render}}} =
-             NativeElixirPdfUtilities.HtmlToPdf.render("<p>hello</p>",
-               fonts: [%{family: "Bad", path: path}]
-             )
-  after
-    File.rm(Path.join(System.tmp_dir!(), "native-elixir-pdf-zero-table-font.ttf"))
-  end
-
   test "rejects fonts whose OS/2 metadata prohibits outline embedding" do
     restricted_font =
       valid_tables()
@@ -3975,31 +4008,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
              )
   end
 
-  test "rejects variable fonts instead of using their default instance" do
+  test "rejects malformed variation metadata with actionable source context" do
     variable_font =
       valid_tables()
       |> Map.put("fvar", <<1::16, 0::16>>)
       |> ttf_fixture()
 
     assert {:error,
-            {:invalid_document,
-             %{
-               stage: :font,
-               reason: :invalid_document,
-               source: "Variable Sans",
-               message:
-                 "font \"Variable Sans\" uses OpenType variations; provide a static font instance for PDF embedding"
-             }}} =
+            {:invalid_font, %{stage: :font, source: "OpenType variations", message: message}}} =
              Font.load_registry(fonts: [%{family: "Variable Sans", data: variable_font}])
 
+    assert message =~ "fvar header"
+
     assert {:error,
-            {:invalid_document,
+            {:invalid_font,
              %{
                stage: :font,
-               reason: :invalid_document,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
-               source: "Variable Sans"
+               operation: :instantiate_font,
+               module: NativeElixirPdfUtilities.Validators.FontVariationValidator,
+               source: "OpenType variations"
              }}} =
              NativeElixirPdfUtilities.HtmlToPdf.render("<p>hello</p>",
                fonts: [%{family: "Variable Sans", data: variable_font}]
@@ -4015,6 +4042,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontTest do
     assert {:ok, ["Legacy Sans"],
             %{family: "Legacy Sans", embedding_flags: 0, variable_font?: false}} =
              Font.resolve(["Legacy Sans"], 400, :normal, registry)
+  end
+
+  defp family_name_table(records) do
+    {headers, bytes, _} =
+      Enum.reduce(records, {<<>>, <<>>, 0}, fn {platform, encoding, language, id, text},
+                                               {headers, bytes, offset} ->
+        header =
+          <<platform::16, encoding::16, language::16, id::16, byte_size(text)::16, offset::16>>
+
+        {headers <> header, bytes <> text, offset + byte_size(text)}
+      end)
+
+    <<0::16, length(records)::16, 6 + length(records) * 12::16, headers::binary, bytes::binary>>
+  end
+
+  defp pair_position_table(subtable, type) do
+    scripts = <<1::16, "latn", 8::16, 4::16, 0::16, 0::16, 0xFFFF::16, 1::16, 0::16>>
+    features = <<1::16, "kern", 8::16, 0::16, 1::16, 0::16>>
+    lookups = <<1::16, 4::16, type::16, 0::16, 1::16, 8::16, subtable::binary>>
+
+    <<1::16, 0::16, 10::16, 10 + byte_size(scripts)::16,
+      10 + byte_size(scripts) + byte_size(features)::16, scripts::binary, features::binary,
+      lookups::binary>>
   end
 
   defp ttf_font_path! do

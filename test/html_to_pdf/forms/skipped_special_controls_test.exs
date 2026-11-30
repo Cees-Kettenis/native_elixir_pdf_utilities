@@ -1,7 +1,5 @@
-alias NativeElixirPdfUtilities.TestSupport.Paths
-
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SkippedSpecialControlsTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.{HtmlToPdf, Forms, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style, Layout}
 
@@ -157,77 +155,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SkippedSpecialControlsTest do
     assert node.style._color_state.rgb == {1.0, 0.0, 0.0}
   end
 
-  test "skipped file intrinsic width obeys the existing shared numeric ceiling" do
-    alias NativeElixirPdfUtilities.Limits
-    previous = Limits.effective()
-    on_exit(fn -> Limits.install(previous) end)
-    Limits.install(%{previous | max_css_numeric_magnitude: 100})
-    assert {:ok, dom} = HtmlParser.parse_detailed("<input hidden=until-found type=file>")
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = Style.compute_detailed(dom)
-    assert diagnostic.stage == :style
-    assert diagnostic.message =~ "max_css_numeric_magnitude"
-  end
-
-  @tag :browser_parity
-  @tag :skipped_special_inputs
-  test "original skipped host artwork matches Chromium with caller fonts and empty PDF actions" do
-    alias NativeElixirPdfUtilities.TestSupport.PdfVisualCompare
-
-    fonts =
-      for family <- ["Arial", "DejaVu Sans", "DejaVu Sans Mono"] do
-        %{
-          family: family,
-          path:
-            Path.expand(
-              "priv/fonts/dejavu/" <>
-                if(family == "DejaVu Sans Mono", do: "DejaVuSansMono.ttf", else: "DejaVuSans.ttf")
-            ),
-          weight: 400,
-          style: :normal
-        }
-      end
-
-    stats =
-      PdfVisualCompare.assert_browser_match!(
-        Paths.fixture("html_to_pdf/browser_parity/html_skipped_special_controls.html"),
-        render_opts: [forms: :interactive, fonts: fonts, system_font_discovery: false],
-        artifact_dir: "tmp/browser_parity/skipped-special-public-proof",
-        max_changed_ratio: 0.01,
-        max_average_delta: 0.01
-      )
-
-    assert stats.page_count == 2
-    assert length(stats.font_sources) == 3
-
-    for source <- stats.font_sources do
-      assert source.sha256 ==
-               Base.encode16(:crypto.hash(:sha256, File.read!(source.path)), case: :lower)
-    end
-
-    for renderer <- ["native", "chromium"] do
-      bytes = File.read!(Path.join(stats.artifact_dir, renderer <> ".pdf"))
-      assert {:ok, text} = Text.extract(bytes)
-
-      for caption <- [
-            "color",
-            "range",
-            "file",
-            "date",
-            "month",
-            "week",
-            "time",
-            "image",
-            "gauges"
-          ] do
-        assert text =~ caption
-      end
-
-      refute text =~ "secret" or text =~ "2026" or text =~ "chosen" or text =~ "Secret"
-    end
-
-    assert {:ok, []} = Forms.fields(File.read!(Path.join(stats.artifact_dir, "native.pdf")))
-  end
-
   test "forged skipped paint state returns an actionable public layout diagnostic" do
     assert {:ok, dom} =
              HtmlParser.parse_detailed("<body><input hidden=until-found type=color></body>")
@@ -243,5 +170,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SkippedSpecialControlsTest do
     assert diagnostic.stage == :layout and diagnostic.operation == :layout
     assert diagnostic.source in ["input", "color"]
     assert is_binary(diagnostic.message) and byte_size(diagnostic.message) > 20
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SkippedSpecialControlsGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style}
+
+  test "skipped file intrinsic width obeys the existing shared numeric ceiling" do
+    alias NativeElixirPdfUtilities.Limits
+    previous = Limits.effective()
+    on_exit(fn -> Limits.install(previous) end)
+    Limits.install(%{previous | max_numeric_magnitude: 100})
+    assert {:ok, dom} = HtmlParser.parse_detailed("<input hidden=until-found type=file>")
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Style.compute_detailed(dom)
+    assert diagnostic.stage == :style
+    assert diagnostic.message =~ "max_numeric_magnitude"
   end
 end

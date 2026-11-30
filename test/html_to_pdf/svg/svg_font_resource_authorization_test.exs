@@ -1,14 +1,8 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgFontResourceAuthorizationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style, SvgRasterizer}
   alias NativeElixirPdfUtilities.Validators.{FontValidator, HtmlValidator}
   alias NativeElixirPdfUtilities.Limits
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "SVG image paints with the explicitly authorized independent font bytes and does not request another resource" do
     font = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
@@ -67,6 +61,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgFontResourceAuthorizationTest do
     assert image.style.image.data == decoded.data
     assert Enum.any?(for(<<r, g, b <- decoded.data>>, do: {r, g, b}), &(&1 == {255, 255, 255}))
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgFontResourceAuthorizationGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer}
+  alias NativeElixirPdfUtilities.Validators.{FontValidator}
+  alias NativeElixirPdfUtilities.Limits
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
 
   test "selected image font transport retains canonical failures and shared source byte limits" do
     assert {:ok, []} = FontValidator.prepare_svg_image_fonts([])
@@ -77,7 +84,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgFontResourceAuthorizationTest do
       assert is_binary(diagnostic.message)
     end
 
-    Limits.install(Map.put(Limits.effective(), :max_font_source_bytes, 1))
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 1))
     assert {:ok, []} = FontValidator.prepare_svg_image_fonts([])
 
     result =
@@ -91,7 +98,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgFontResourceAuthorizationTest do
       end)
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} = result
-    assert diagnostic.stage == :font and diagnostic.message =~ "max_font_source_bytes"
+    assert diagnostic.stage == :font and diagnostic.message =~ "max_input_bytes"
 
     assert {:error, {:invalid_options, invalid_context}} =
              SvgRasterizer.rasterize("<svg/>", [], nil, :invalid)

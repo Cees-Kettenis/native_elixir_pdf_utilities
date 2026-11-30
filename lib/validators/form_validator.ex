@@ -43,13 +43,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     count = String.length(value)
     # Bound the rendered bytes before allocating the grapheme masks. Form writes
     # also reserve aggregate appearance bytes before reaching this helper.
-    if count * byte_size("•") <= Limits.get(:max_rendered_text_bytes) do
+    if count * byte_size("•") <= Limits.get(:max_output_bytes) do
       {:ok, String.duplicate("•", count)}
     else
       Diagnostics.error(
         stage,
         :resource_limit_exceeded,
-        "password display exceeds max_rendered_text_bytes; reduce the value",
+        "password display exceeds max_output_bytes; reduce the value",
         module: __MODULE__
       )
     end
@@ -113,13 +113,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
       operation == :flatten and Keyword.get(opts, :fields, :all) != :all ->
         with {:ok, count} <-
-               CollectionValidator.bounded_length(opts[:fields], Limits.get(:max_pdf_form_fields)),
+               CollectionValidator.bounded_length(opts[:fields], Limits.get(:max_entries)),
              true <- Enum.all?(opts[:fields], &is_binary/1),
              true <- length(Enum.uniq(opts[:fields])) == count do
           {:ok, Map.new(opts)}
         else
           :limit_exceeded ->
-            error(:resource_limit_exceeded, "field selection exceeds max_pdf_form_fields")
+            error(:resource_limit_exceeded, "field selection exceeds max_entries")
 
           _ ->
             error(:invalid_options, "fields must be :all or a list of unique field names")
@@ -256,7 +256,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   @doc false
   @spec capacity(map(), non_neg_integer()) :: :ok | {:error, {atom(), map()}}
   def capacity(context, count) do
-    if context.document.trailer["Size"] + count <= Limits.get(:max_pdf_objects),
+    if context.document.trailer["Size"] + count <= Limits.get(:max_entries),
       do: :ok,
       else:
         error(:resource_limit_exceeded, "PDF object count cannot accommodate form appearances")
@@ -290,19 +290,142 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end)
     |> case do
       {:ok, placements} ->
-        ordered =
-          placements
-          |> Enum.group_by(& &1.widget.page)
-          |> Enum.sort_by(&elem(&1, 0))
-          |> Enum.flat_map(fn {_page, placements} ->
-            order = hd(placements).annots |> Enum.with_index() |> Map.new()
-            Enum.sort_by(placements, &Map.fetch!(order, &1.widget.ref))
-          end)
+        placements
+        |> Enum.group_by(& &1.widget.page)
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.reduce_while({:ok, []}, fn {page, placements}, {:ok, pages} ->
+          case order_flattened_widgets(context.document, placements) do
+            {:ok, ordered} ->
+              {:cont, {:ok, [ordered | pages]}}
 
-        {:ok, ordered}
+            {:error, {reason, diagnostic}} ->
+              {:halt,
+               {:error, {reason, Diagnostics.with_context(diagnostic, source: "page #{page}")}}}
+          end
+        end)
+        |> case do
+          {:ok, pages} -> {:ok, pages |> Enum.reverse() |> List.flatten()}
+          error -> error
+        end
 
       failure ->
         failure
+    end
+  end
+
+  # Page content paints below the entire live annotation array. Only a retained
+  # annotation preceding a selected, visible widget can reverse their order.
+  defp order_flattened_widgets(document, placements) do
+    selected = Map.new(placements, &{&1.widget.ref, &1})
+
+    hd(placements).annots
+    |> Enum.reverse()
+    |> Enum.reduce_while({[], [], 0}, fn ref, {ordered, painted, count} = state ->
+      case Map.fetch(selected, ref) do
+        {:ok, %{stream: nil} = placement} ->
+          {:cont, {[placement | ordered], painted, count}}
+
+        {:ok, placement} ->
+          {:cont, {[placement | ordered], [placement.painted_rect | painted], count + 1}}
+
+        :error when count == 0 ->
+          {:cont, state}
+
+        :error ->
+          case validate_retained_annotation(document, hd(placements).page, ref, painted, count) do
+            :ok -> {:cont, state}
+            error -> {:halt, error}
+          end
+      end
+    end)
+    |> case do
+      {ordered, _, _} ->
+        if Enum.any?(ordered, &Map.get(&1, :layer)) do
+          # Page resources can be inherited, with a shared indirect Properties
+          # dictionary. Add layer names to a page-local copy in the writer.
+          with {:ok, entry} <-
+                 PdfValidator.optional_entry(document, hd(ordered).resources, "Properties", %{}),
+               {:ok, properties} <- PdfValidator.dictionary(document, entry) do
+            {:ok, Enum.map(ordered, &put_in(&1.resources["Properties"], properties))}
+          end
+        else
+          {:ok, ordered}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp validate_retained_annotation(document, page, ref, painted, count) do
+    with {:ok, annotation} <- PdfValidator.dictionary(document, ref),
+         {:ok, flags} <- PdfValidator.optional_entry(document, annotation, "F", 0) do
+      cond do
+        not is_integer(flags) or flags < 0 ->
+          error(:invalid_form, "retained annotation F flags must be a non-negative integer")
+
+        hidden_flags(flags) ->
+          :ok
+
+        true ->
+          with {:ok, [x0, y0, x1, y1]} <-
+                 PdfValidator.number_array(document, annotation["Rect"], 4),
+               {:ok, _, [left, bottom, right, top]} <-
+                 annotation_frame(document, page, flags, [
+                   min(x0, x1),
+                   min(y0, y1),
+                   max(x0, x1),
+                   max(y0, y1)
+                 ]),
+               :ok <-
+                 NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
+                   :max_work,
+                   count,
+                   :forms
+                 ) do
+            overlaps? =
+              Enum.any?(painted, fn [widget_left, widget_bottom, widget_right, widget_top] ->
+                max(left, widget_left) < min(right, widget_right) and
+                  max(bottom, widget_bottom) < min(top, widget_top)
+              end)
+
+            if overlaps? and not borderless_link?(document, annotation) do
+              error(
+                :unsupported_form,
+                "flattening would move a widget behind an overlapping retained annotation"
+              )
+            else
+              :ok
+            end
+          end
+      end
+    end
+  end
+
+  # A link with no normal appearance and zero border width has no resting paint.
+  # A BS dictionary takes precedence over the legacy Border array.
+  defp borderless_link?(document, annotation) do
+    with true <- PdfValidator.named?(document, annotation["Subtype"], "Link"),
+         {:ok, appearance} <- PdfValidator.optional_entry(document, annotation, "AP", %{}),
+         true <- is_map(appearance),
+         {:ok, nil} <- PdfValidator.optional_entry(document, appearance, "N", nil),
+         {:ok, style} <- PdfValidator.optional_entry(document, annotation, "BS", nil) do
+      width =
+        case style do
+          nil ->
+            with {:ok, [_, _, width | _]} <- PdfValidator.resolve(document, annotation["Border"]),
+                 do: PdfValidator.resolve(document, width)
+
+          style when is_map(style) ->
+            PdfValidator.optional_entry(document, style, "W", 1)
+
+          _ ->
+            :invalid
+        end
+
+      width == {:ok, 0}
+    else
+      _ -> false
     end
   end
 
@@ -323,6 +446,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
         ap: static.ap,
         normal: static.normal,
         states: [],
+        flags: static.flags,
         hidden: hidden_flags(static.flags)
       }
 
@@ -348,7 +472,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           do: normal,
           else: widget.normal[widget.appearance_state]
 
-      with {:ok, stream} <- PdfValidator.validate_stream(document, normal),
+      with {:ok, layer} <- flatten_layer(document, widget.dictionary),
+           {:ok, frame, painted_rect} <-
+             annotation_frame(document, placement.page, widget.flags, widget.rect),
+           {:ok, stream} <- PdfValidator.validate_stream(document, normal),
            {:ok, bbox} <- PdfValidator.number_array(document, stream.dictionary["BBox"], 4),
            {:ok, matrix} <-
              PdfValidator.number_array(
@@ -367,10 +494,17 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
         height = Enum.max(ys) - min_y
         [left, bottom, right, top] = widget.rect
 
-        if width > 0 and height > 0 do
+        if width > 0 and height > 0 and x0 != x1 and y0 != y1 and
+             invertible_appearance_matrix?(a, b, c, d) do
           sx = (right - left) / width
           sy = (top - bottom) / height
           placement_matrix = [sx, 0, 0, sy, left - sx * min_x, bottom - sy * min_y]
+
+          placement_matrix =
+            if frame,
+              do: PdfValidator.multiply_matrices(frame, placement_matrix),
+              else: placement_matrix
+
           composed = PdfValidator.multiply_matrices(placement_matrix, matrix)
           [combined_a, combined_b, combined_c, combined_d, _, _] = composed
 
@@ -381,6 +515,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                 {:ok,
                  Map.merge(placement, %{
                    stream: stream.ref,
+                   layer: layer,
+                   painted_rect: painted_rect,
                    matrix: placement_matrix
                  })}
 
@@ -391,12 +527,78 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
             appearance_geometry_error(widget)
           end
         else
-          error(:unsupported_form, "appearance has a degenerate BBox or Matrix")
+          Diagnostics.error(
+            :forms,
+            :unsupported_form,
+            "appearance has a degenerate BBox or Matrix",
+            source: "widget #{inspect(widget.ref)} on page #{widget.page}"
+          )
         end
       end
     end
   rescue
     ArithmeticError -> appearance_geometry_error(widget)
+  end
+
+  # Compare a*d and b*c exactly for the admitted PDF numbers. A floating-point
+  # product can round a narrow, invertible shear to the same value on both sides.
+  defp invertible_appearance_matrix?(a, b, c, d) do
+    [{an, ad}, {bn, bd}, {cn, cd}, {dn, dd}] =
+      Enum.map([a, b, c, d], fn number ->
+        if is_integer(number), do: {number, 1}, else: Float.ratio(number)
+      end)
+
+    an * dn * bd * cd != bn * cn * ad * dd
+  end
+
+  # NoRotate keeps the upper-left corner fixed in default user space (PDF 12.5.3).
+  # Apply the same transform to artwork and to the bounds used for stacking.
+  defp annotation_frame(document, page, flags, [l, b, r, t] = rect) do
+    if (flags &&& 16) == 0 do
+      {:ok, nil, rect}
+    else
+      case PdfValidator.resolve(document, page.rotate || 0) do
+        {:ok, degrees} when is_integer(degrees) and rem(degrees, 90) == 0 ->
+          case Integer.mod(degrees, 360) do
+            0 -> {:ok, nil, rect}
+            90 -> {:ok, [0, 1, -1, 0, l + t, t - l], [l, t, l + (t - b), t + (r - l)]}
+            180 -> {:ok, [-1, 0, 0, -1, 2 * l, 2 * t], [l - (r - l), t, l, t + (t - b)]}
+            270 -> {:ok, [0, -1, 1, 0, l - t, t + l], [l - (t - b), t - (r - l), l, t]}
+          end
+
+        {:ok, _} ->
+          error(:invalid_form, "NoRotate requires a page rotation in multiples of 90 degrees")
+
+        failure ->
+          failure
+      end
+    end
+  end
+
+  defp flatten_layer(document, dictionary) do
+    membership = dictionary["OC"]
+
+    with {:ok, group} <- PdfValidator.resolve(document, membership) do
+      case group do
+        nil ->
+          {:ok, nil}
+
+        %{"Type" => type} ->
+          with {:ok, type} <- PdfValidator.resolve(document, type) do
+            if type == {:name, "OCMD"} or
+                 (type == {:name, "OCG"} and match?({:ref, _}, membership)),
+               do: {:ok, membership},
+               else:
+                 error(
+                   :unsupported_form,
+                   "widget OC requires an indirect group or a membership dictionary"
+                 )
+          end
+
+        _ ->
+          error(:unsupported_form, "widget OC requires an optional-content dictionary")
+      end
+    end
   end
 
   defp appearance_geometry_error(widget, failure \\ nil) do
@@ -406,7 +608,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           {:resource_limit_exceeded, diagnostic.message}
 
         _ ->
-          {:invalid_form, "values must remain representable within max_pdf_numeric_magnitude"}
+          {:invalid_form, "values must remain representable within max_numeric_magnitude"}
       end
 
     source = "widget #{inspect(widget.ref)} on page #{widget.page}"
@@ -426,7 +628,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
            true <- is_list(annots) do
         with :ok <-
                FormInspectionValidator.reserve(
-                 :max_pdf_form_preparation_entries,
+                 :max_entries,
                  length(annots),
                  "Annots"
                ) do
@@ -449,14 +651,14 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           {:ok, walk_state()} | {:error, {atom(), map()}}
   defp walk(document, refs, inherited, prefix, depth, state) do
     cond do
-      depth > Limits.get(:max_pdf_form_depth) ->
-        error(:resource_limit_exceeded, "field tree exceeds max_pdf_form_depth")
+      depth > Limits.get(:max_depth) ->
+        error(:resource_limit_exceeded, "field tree exceeds max_depth")
 
       true ->
         Enum.reduce_while(refs, {:ok, state}, fn ref, {:ok, state} ->
           cond do
-            map_size(state.seen) >= Limits.get(:max_pdf_form_fields) ->
-              {:halt, error(:resource_limit_exceeded, "field tree exceeds max_pdf_form_fields")}
+            map_size(state.seen) >= Limits.get(:max_entries) ->
+              {:halt, error(:resource_limit_exceeded, "field tree exceeds max_entries")}
 
             not match?({:ref, _}, ref) or Map.has_key?(state.seen, ref) ->
               {:halt,
@@ -474,7 +676,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                    true <-
                      is_list(kids) and
                        length(kids) + 1 + map_size(state.seen) <=
-                         Limits.get(:max_pdf_form_fields),
+                         Limits.get(:max_entries),
                    {:ok, child_dicts, terminals} <- resolve_children(document, kids),
                    {:ok, subtype} <- PdfValidator.resolve(document, dictionary["Subtype"]),
                    {:ok, name} <- prepare_field_name(prefix, partial) do
@@ -544,10 +746,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     bytes =
       byte_size(prefix) + byte_size(partial) + if(prefix != "" and partial != "", do: 1, else: 0)
 
-    if bytes > Limits.get(:max_pdf_form_text_bytes) do
-      error(:resource_limit_exceeded, "field name exceeds max_pdf_form_text_bytes")
+    if bytes > Limits.get(:max_input_bytes) do
+      error(:resource_limit_exceeded, "field name exceeds max_input_bytes")
     else
-      with :ok <- FormInspectionValidator.reserve(:max_pdf_form_metadata_bytes, bytes, partial) do
+      with :ok <- FormInspectionValidator.reserve(:max_decoded_bytes, bytes, partial) do
         {:ok, Enum.reject([prefix, partial], &(&1 == "")) |> Enum.join(".")}
       end
     end
@@ -610,7 +812,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
          {:ok, value} <- read_value(document, Map.get(effective, "V"), type),
          :ok <-
            FormInspectionValidator.reserve(
-             :max_pdf_form_metadata_bytes,
+             :max_decoded_bytes,
              if(is_binary(value), do: byte_size(value), else: 0),
              name
            ) do
@@ -656,13 +858,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       states when is_map(states) ->
         with :ok <-
                FormInspectionValidator.reserve(
-                 :max_pdf_form_preparation_entries,
+                 :max_entries,
                  map_size(states),
                  "AP"
                ),
              :ok <-
                FormInspectionValidator.reserve(
-                 :max_pdf_form_metadata_bytes,
+                 :max_decoded_bytes,
                  Enum.reduce(states, 0, fn {name, _}, bytes -> bytes + byte_size(name) end),
                  "AP"
                ),
@@ -706,6 +908,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
         widget = %{
           ref: ref,
           dictionary: dictionary,
+          flags: flags,
           hidden: hidden_flags(flags),
           page: page,
           rect: rect,
@@ -742,7 +945,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   defp choices(document, value) do
     with {:ok, values} <- PdfValidator.resolve(document, value), true <- is_list(values) do
       Enum.reduce_while(values, {:ok, []}, fn value, {:ok, choices} ->
-        with :ok <- FormInspectionValidator.reserve(:max_pdf_form_preparation_entries, 1, "Opt"),
+        with :ok <- FormInspectionValidator.reserve(:max_entries, 1, "Opt"),
              {:ok, value} <- PdfValidator.resolve(document, value),
              {export, display} =
                (case value do
@@ -755,7 +958,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
              {:ok, display} <- text(display),
              :ok <-
                FormInspectionValidator.reserve(
-                 :max_pdf_form_metadata_bytes,
+                 :max_decoded_bytes,
                  byte_size(export) + byte_size(display),
                  "Opt"
                ) do
@@ -795,12 +998,12 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
             {:choice, values} when is_list(values) ->
               Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
                 with :ok <-
-                       FormInspectionValidator.reserve(:max_pdf_form_preparation_entries, 1, "V"),
+                       FormInspectionValidator.reserve(:max_entries, 1, "V"),
                      {:ok, value} <- PdfValidator.resolve(document, value),
                      {:ok, value} <- text(value),
                      :ok <-
                        FormInspectionValidator.reserve(
-                         :max_pdf_form_metadata_bytes,
+                         :max_decoded_bytes,
                          byte_size(value),
                          "V"
                        ) do
@@ -910,8 +1113,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           not is_binary(value) or not String.valid?(value) ->
             error(:invalid_form_value, "text value must be valid UTF-8")
 
-          byte_size(value) > Limits.get(:max_pdf_form_text_bytes) ->
-            error(:resource_limit_exceeded, "text exceeds max_pdf_form_text_bytes")
+          byte_size(value) > Limits.get(:max_input_bytes) ->
+            error(:resource_limit_exceeded, "text exceeds max_input_bytes")
 
           not is_nil(max_length) and (not is_integer(max_length) or max_length < 0) ->
             error(:invalid_form, "MaxLen must be a non-negative integer")
@@ -1013,13 +1216,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
     bytes = bytes + text_bytes * length(field.widgets)
 
-    if count <= Limits.get(:max_appearance_widgets) and
-         bytes <= Limits.get(:max_appearance_text_bytes),
+    if count <= Limits.get(:max_entries) and
+         bytes <= Limits.get(:max_output_bytes),
        do: {:ok, count, bytes},
        else:
          error(
            :resource_limit_exceeded,
-           "form appearances exceed the aggregate text or widget count limit"
+           "form appearances exceed the aggregate text or widget count limit (max_output_bytes or max_entries)"
          )
   end
 
@@ -1072,59 +1275,58 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                     |> then(&{:ok, &1})
                 end
 
-              with {:ok, text} <- text do
-                lines = String.split(String.replace(text, "\r\n", "\n"), "\n")
+              # reserve_appearances/5 admitted every widget's complete display
+              # bytes before this allocation, including password grapheme masks.
+              {:ok, text} = text
+              lines = String.split(String.replace(text, "\r\n", "\n"), "\n")
 
-                max_width =
-                  Enum.map(lines, &Font.text_width(&1, font, 1.0)) |> Enum.max(fn -> 0 end)
+              max_width =
+                Enum.map(lines, &Font.text_width(&1, font, 1.0)) |> Enum.max(fn -> 0 end)
 
-                size =
+              size =
+                min(
+                  12.0,
                   min(
-                    12.0,
-                    min(
-                      (height - 4) / max(length(lines) * 1.2, 1),
-                      (width - 4) / max(max_width, 0.001)
-                    )
+                    (height - 4) / max(length(lines) * 1.2, 1),
+                    (width - 4) / max(max_width, 0.001)
                   )
+                )
 
-                cond do
-                  size <= 0 ->
-                    {:halt, error(:unsupported_form, "widget is too small to draw an appearance")}
+              cond do
+                size <= 0 ->
+                  {:halt, error(:unsupported_form, "widget is too small to draw an appearance")}
 
-                  not Enum.all?(lines, &Font.supports_text?(font, &1)) ->
-                    {:halt,
-                     error(
-                       :unsupported_form,
-                       "value contains glyphs unsupported by the bundled appearance font"
-                     )}
+                not Enum.all?(lines, &Font.covers_shaping_input?(font, &1)) ->
+                  {:halt,
+                   error(
+                     :unsupported_form,
+                     "value contains glyphs unsupported by the bundled appearance font"
+                   )}
 
-                  true ->
-                    boxes =
-                      lines
-                      |> Enum.with_index()
-                      |> Enum.reject(fn {line, _index} -> line == "" end)
-                      |> Enum.map(fn {line, index} ->
-                        %{
-                          type: :text,
-                          text: line,
-                          x:
-                            case Map.get(field.effective, "Q", 0) do
-                              0 -> 2.0
-                              1 -> (width - Font.text_width(line, font, size)) / 2
-                              2 -> width - 2.0 - Font.text_width(line, font, size)
-                            end,
-                          y: height - 2 - size - index * size * 1.2,
-                          font_size: size,
-                          font: Font.pdf_name(font),
-                          font_face: font,
-                          color: {0, 0, 0}
-                        }
-                      end)
+                true ->
+                  boxes =
+                    lines
+                    |> Enum.with_index()
+                    |> Enum.reject(fn {line, _index} -> line == "" end)
+                    |> Enum.map(fn {line, index} ->
+                      %{
+                        type: :text,
+                        text: line,
+                        x:
+                          case Map.get(field.effective, "Q", 0) do
+                            0 -> 2.0
+                            1 -> (width - Font.text_width(line, font, size)) / 2
+                            2 -> width - 2.0 - Font.text_width(line, font, size)
+                          end,
+                        y: height - 2 - size - index * size * 1.2,
+                        font_size: size,
+                        font: Font.pdf_name(font),
+                        font_face: font,
+                        color: {0, 0, 0}
+                      }
+                    end)
 
-                    {:cont, {:ok, [%{size: {width, height}, boxes: boxes} | pages]}}
-                end
-              else
-                {:error, _} = error -> {:halt, error}
+                  {:cont, {:ok, [%{size: {width, height}, boxes: boxes} | pages]}}
               end
             end)
             |> case do

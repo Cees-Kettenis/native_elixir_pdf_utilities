@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.HtmlToPdf.{EmbeddedViewport, Layout, ResourceContext}
 
@@ -9,12 +9,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
     HtmlValidator,
     WriterValidator
   }
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "child controls issue opaque scoped fields and retain clipped appearance paint" do
     ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
@@ -103,6 +97,78 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
     end)
   end
 
+  test "unknown, tampered, cross-document and expired descriptors cannot become fields" do
+    descriptor =
+      ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
+        assert {:ok, first} =
+                 EmbeddedViewport.prepare_iframe_document({:blank, "about:blank"}, parent)
+
+        assert {:ok, second} =
+                 EmbeddedViewport.prepare_iframe_document({:blank, "about:blank"}, parent)
+
+        assert {:ok, descriptor} = EmbeddedFormValidator.issue(first.context, [])
+
+        assert {:error, {:invalid_form, slice_diagnostic}} =
+                 EmbeddedFormValidator.issue_slice(%{descriptor | token: make_ref()})
+
+        assert slice_diagnostic.operation == :compose_child_widgets
+
+        assert {:error, {:invalid_form, diagnostic}} =
+                 EmbeddedFormValidator.resolve(%{descriptor | token: make_ref()})
+
+        assert diagnostic.operation == :compose_child_widgets
+
+        assert {:error, {:invalid_form, diagnostic}} =
+                 EmbeddedFormValidator.resolve(%{descriptor | context: second.context})
+
+        assert diagnostic.message =~ "different document"
+
+        assert {:error, {:invalid_options, _}} =
+                 EmbeddedFormValidator.resolve(%{
+                   descriptor
+                   | context: %{first.context | authorization_root: "/changed"}
+                 })
+
+        assert {:error, {:invalid_form, _}} = EmbeddedFormValidator.resolve(%{fields: []})
+        descriptor
+      end)
+
+    assert {:error, {:invalid_options, diagnostic}} = EmbeddedFormValidator.resolve(descriptor)
+    assert diagnostic.message =~ "immutable scope"
+  end
+
+  test "geometry authority rejects malformed or excessive rect coordinates before appearance allocation" do
+    for values <- [
+          [],
+          [0, 0, 1, 1],
+          List.duplicate(:invalid, 8),
+          [0, 0, Limits.get(:max_numeric_magnitude) + 1, 1, 0, 0, 1, 1]
+        ] do
+      assert {:error, {:invalid_pdf_input, diagnostic}} =
+               WriterValidator.validate_pdf_geometry(values)
+
+      assert diagnostic.stage == :pdf and diagnostic.message != ""
+    end
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.HtmlToPdf.{EmbeddedViewport, Layout, ResourceContext}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    EmbeddedFormValidator,
+    HtmlFormValidator,
+    HtmlValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
   test "public axis projections validate geometry and preserve empty clips" do
     assert true =
              ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
@@ -167,7 +233,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
                         )
 
                assert elem(bounds, 0) >= elem(bounds, 2)
-               Limits.install(%{Limits.effective() | max_pdf_numeric_magnitude: 100})
+               Limits.install(%{Limits.effective() | max_numeric_magnitude: 100})
+
+               for operation <- [
+                     &EmbeddedFormValidator.compose/2,
+                     &EmbeddedFormValidator.validate_composition/2,
+                     &EmbeddedFormValidator.projection_bounds/2
+                   ] do
+                 assert {:error, {:invalid_form, diagnostic}} =
+                          operation.(descriptor, {1, 1, 200, 0, nil, 60})
+
+                 assert diagnostic.message =~ "axis placement"
+               end
 
                for operation <- [
                      &EmbeddedFormValidator.compose/2,
@@ -175,12 +252,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
                      &EmbeddedFormValidator.projection_bounds/2
                    ] do
                  assert {:error, {:invalid_pdf_input, diagnostic}} =
-                          operation.(descriptor, {1, 1, 200, 0, nil, 60})
+                          operation.(descriptor, {99, 99, 0, 0, nil, nil})
 
-                 assert diagnostic.message =~ "max_pdf_numeric_magnitude"
+                 assert diagnostic.stage == :pdf and diagnostic.message =~ "max_numeric_magnitude"
                end
 
-               Limits.install(%{Limits.defaults() | max_pdf_objects: 1})
+               Limits.install(%{Limits.defaults() | max_entries: 1})
 
                assert {:error, {:resource_limit_exceeded, diagnostic}} =
                         EmbeddedFormValidator.compose_affine(
@@ -190,9 +267,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
                           nil
                         )
 
-               assert diagnostic.message =~ "max_pdf_objects"
+               assert diagnostic.message =~ "max_entries"
 
-               Limits.install(%{Limits.defaults() | max_appearance_widgets: 0})
+               Limits.install(%{Limits.defaults() | max_entries: 0})
 
                assert {:error, {:resource_limit_exceeded, diagnostic}} =
                         EmbeddedFormValidator.compose_affine(
@@ -202,7 +279,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
                           nil
                         )
 
-               assert diagnostic.message =~ "max_appearance_widgets"
+               assert diagnostic.message =~ "max_entries"
              end)
   end
 
@@ -215,11 +292,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
     end
 
     ResourceContext.run([], HtmlValidator.new_image_budget(), fn context ->
-      assert {:ok, surface} =
-               EmbeddedViewport.prepare_html(
-                 {:srcdoc, "<input name=actual value=Source>"},
-                 context
-               )
+      html =
+        Enum.map_join(~w(actual second third fourth fifth), fn name ->
+          "<input name='#{name}' value=Source style='display:block;width:40px;height:10px'>"
+        end)
+
+      assert {:ok, surface} = EmbeddedViewport.prepare_html({:srcdoc, html}, context)
 
       assert {:ok, layout} = Layout.layout_viewport(surface.tree, 90, 60)
 
@@ -256,54 +334,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
       assert {:ok, identity} = EmbeddedFormValidator.source_identity(descriptor)
       assert {:ok, ^identity} = EmbeddedFormValidator.source_identity(slice)
       assert {:ok, ^fields} = EmbeddedFormValidator.resolve(slice)
-      Limits.install(%{Limits.effective() | max_pdf_form_fields: 0})
+      assert length(fields) == 5
+      Limits.install(%{Limits.effective() | max_entries: 4})
+
+      assert {:error, {:resource_limit_exceeded, sliced_diagnostic}} =
+               EmbeddedFormValidator.issue_drawing_slice(group)
+
+      assert sliced_diagnostic.stage == :forms and sliced_diagnostic.message =~ "max_entries"
+
+      Limits.install(%{Limits.effective() | max_entries: 0})
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                EmbeddedFormValidator.issue_drawing_slice(group)
 
-      assert diagnostic.message =~ "max_pdf_form_fields"
+      assert diagnostic.message =~ "max_entries"
       assert diagnostic.stage == :forms
     end)
-  end
-
-  test "unknown, tampered, cross-document and expired descriptors cannot become fields" do
-    descriptor =
-      ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
-        assert {:ok, first} =
-                 EmbeddedViewport.prepare_iframe_document({:blank, "about:blank"}, parent)
-
-        assert {:ok, second} =
-                 EmbeddedViewport.prepare_iframe_document({:blank, "about:blank"}, parent)
-
-        assert {:ok, descriptor} = EmbeddedFormValidator.issue(first.context, [])
-
-        assert {:error, {:invalid_form, slice_diagnostic}} =
-                 EmbeddedFormValidator.issue_slice(%{descriptor | token: make_ref()})
-
-        assert slice_diagnostic.operation == :compose_child_widgets
-
-        assert {:error, {:invalid_form, diagnostic}} =
-                 EmbeddedFormValidator.resolve(%{descriptor | token: make_ref()})
-
-        assert diagnostic.operation == :compose_child_widgets
-
-        assert {:error, {:invalid_form, diagnostic}} =
-                 EmbeddedFormValidator.resolve(%{descriptor | context: second.context})
-
-        assert diagnostic.message =~ "different document"
-
-        assert {:error, {:invalid_options, _}} =
-                 EmbeddedFormValidator.resolve(%{
-                   descriptor
-                   | context: %{first.context | authorization_root: "/changed"}
-                 })
-
-        assert {:error, {:invalid_form, _}} = EmbeddedFormValidator.resolve(%{fields: []})
-        descriptor
-      end)
-
-    assert {:error, {:invalid_options, diagnostic}} = EmbeddedFormValidator.resolve(descriptor)
-    assert diagnostic.message =~ "immutable scope"
   end
 
   test "source widget charging is cumulative and does not abandon the caller callback" do
@@ -325,30 +371,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedFormValidatorTest do
                )
 
       assert [%{value: "Real source"}] = fields
-      Limits.install(Map.put(Limits.effective(), :max_pdf_form_fields, 0))
+      Limits.install(Map.put(Limits.effective(), :max_entries, 0))
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                EmbeddedFormValidator.issue(surface.context, fields)
 
       assert diagnostic.operation == :compose_child_widgets
-      assert diagnostic.message =~ "max_pdf_form_fields"
+      assert diagnostic.message =~ "max_entries"
       assert ResourceContext.current() == parent
       :continued
     end)
     |> then(&assert(&1 == :continued))
-  end
-
-  test "geometry authority rejects malformed or excessive rect coordinates before appearance allocation" do
-    for values <- [
-          [],
-          [0, 0, 1, 1],
-          List.duplicate(:invalid, 8),
-          [0, 0, Limits.get(:max_pdf_numeric_magnitude) + 1, 1, 0, 0, 1, 1]
-        ] do
-      assert {:error, {:invalid_pdf_input, diagnostic}} =
-               WriterValidator.validate_pdf_geometry(values)
-
-      assert diagnostic.stage == :pdf and diagnostic.message != ""
-    end
   end
 end

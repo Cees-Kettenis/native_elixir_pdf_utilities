@@ -18,9 +18,16 @@ For a binary already in memory, use `Text.extract(pdf)`.
 | `layout: true`, the default | Approximate visual lines and spacing; text pages separated by `"\f"` |
 | `layout: false` | Text in drawing order; text pages separated by `"\n"` |
 
+For connected text on quarter-turned pages, line reconstruction follows the
+text baseline. Separate lines with a common starting position also follow
+that baseline. Other independently positioned labels retain display order. On pages that mix orientations, line order
+is approximate. Use `layout: false`
+for drawing order when a diagram or sidebar has its own reading sequence.
+
 Both omit pages with no painted text. A document with no extractable painted
 text returns `:no_extractable_text`. Extraction fails if shown text cannot be
-decoded reliably; it does not return a partial result.
+decoded reliably. `max_output_bytes` bounds the complete UTF-8 result, including
+inserted spaces, line breaks and page separators.
 
 ## Replacement text
 
@@ -45,7 +52,7 @@ endpoint, rather than the group's bounding box. An image drawn with an
 position. This reads the label; it does not perform OCR.
 
 Covered text still needs reliable font mappings and valid geometry. Text and
-labels share the [extraction limits](resource-limits.md#text-extraction).
+labels share the [extraction limits](resource-limits.md#shared-processing-budgets).
 Unbalanced marked-content groups return diagnostics. Structure-tree recovery
 and replacement text for vector-only artwork are unsupported.
 
@@ -134,7 +141,7 @@ whitespace, including between digits. An odd final digit is padded with zero
 after whitespace removal. Invalid or mismatched codespace endpoints return
 `:invalid_pdf_input` with page and font context.
 
-[Extraction limits](resource-limits.md#text-extraction) cap content, work, spans,
+[Extraction limits](resource-limits.md#shared-processing-budgets) cap content, work, spans,
 and reconstructed spacing. Oversized numeric operands or font metrics return
 `:invalid_pdf_input` before execution. Overflow in composed transforms or text
 positioning also returns `:invalid_pdf_input`, with the page and failing

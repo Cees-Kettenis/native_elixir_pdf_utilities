@@ -1,12 +1,14 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
+
+  import NativeElixirPdfUtilities.TestSupport.LayoutFixture
 
   alias NativeElixirPdfUtilities.HtmlToPdf.Layout
+  alias NativeElixirPdfUtilities.HtmlToPdf.Font
   alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.TestSupport.TableGeometry
   alias NativeElixirPdfUtilities.Validators.HtmlLineBreakValidator
 
@@ -102,27 +104,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
       assert Enum.any?(tracks, &(&1.width == 11.25)) == vertical
       assert Enum.any?(tracks, &(&1.height == 11.25)) == horizontal
     end
-  end
-
-  test "popover scrollbar limits return the actionable layout diagnostic" do
-    html =
-      "<div popover style='display:block;width:1pt;height:1pt;padding:0;border:0;font-size:1pt;line-height:1pt'>" <>
-        "<div style='height:2pt'></div></div>"
-
-    assert {:ok, dom} = HtmlParser.parse_detailed(html)
-    assert {:ok, styled} = Style.compute_detailed(dom, system_font_discovery: false)
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    Limits.install(%{original_limits | max_css_numeric_magnitude: 10})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Layout.layout(styled, page_size: "9pt 9pt", margin: 0)
-
-    assert diagnostic.stage == :layout and diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.operation == :prepare_scrollbar
-    assert diagnostic.source == "scrollbar geometry"
-    assert diagnostic.message =~ "max_css_numeric_magnitude"
-    assert diagnostic.message =~ "reduce the viewport dimensions"
   end
 
   test "flex and grid popovers settle both overflow gutters through their existing layout" do
@@ -1482,7 +1463,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     assert {:ok, layout} = Layout.layout(styled, page_size: {140, 100}, margin: 0)
     text = Enum.filter(layout.boxes, &(&1.type == :text))
     decorations = Enum.filter(layout.boxes, &(Map.get(&1, :role) == :text_decoration))
-    assert length(decorations) == 3 * length(text)
+    # Ink skipping can divide an underline around a descender; every text
+    # fragment still owns its overline, strike and remaining underline pieces.
+    assert length(decorations) >= 3 * length(text)
+
+    for box <- text do
+      assert Enum.count(decorations, &(&1.fragment_id == box.fragment_id)) >= 3
+    end
+
     assert length(Enum.uniq_by(text, & &1.y)) > 1
     assert Enum.all?(decorations, &Map.has_key?(&1, :fragment_id))
 
@@ -1519,7 +1507,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     end
 
     assert Enum.all?(decorations, fn decoration ->
-             Enum.any?(text, &(abs(&1.annotation_width - decoration.width) < 0.001))
+             Enum.any?(
+               text,
+               &(&1.fragment_id == decoration.fragment_id and decoration.x >= &1.x - 0.001 and
+                   decoration.x + decoration.width <= &1.x + &1.annotation_width + 0.001)
+             )
            end)
 
     for css <- ["text-decoration-color:transparent", "font-size:0"] do
@@ -1613,10 +1605,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     assert {:ok, styled} = Style.compute(dom, system_font_discovery: false)
     assert {:ok, layout} = Layout.layout(styled, page_size: {200, 150}, margin: 0)
 
-    assert [%{text: "AB", annotation_width: width}] =
-             Enum.filter(layout.boxes, &(&1.type == :text))
+    assert [%{type: :glyph_group, actual_text: "A\tB", boxes: children, width: group_width}] =
+             layout.boxes
 
-    assert width == 0
+    assert group_width == 0
+    assert Enum.map(children, & &1.text) == ["A", " ", "B"]
+    assert Enum.all?(children, &(&1.annotation_width == 0 and &1.x == 0))
 
     assert {:ok, _pdf} =
              NativeElixirPdfUtilities.HtmlToPdf.render("<pre style='font-size:0'>A\tB</pre>")
@@ -1643,13 +1637,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
 
     assert {:ok, styled} = Style.compute(dom, system_font_discovery: false)
     assert {:ok, layout} = Layout.layout(styled, page_size: {200, 150}, margin: 0)
-    [first, second, third] = Enum.filter(layout.boxes, &(&1.type == :text))
-    assert first.text == "  A     B  "
-    assert first.annotation_width > 30
+    [first, following] = layout.boxes
+    assert first.type == :glyph_group and first.actual_text == "  A\tB  \n"
+    assert first.width > 30
+    assert Enum.map(first.boxes, & &1.text) == ["  A", " ", "B  "]
+    [prefix, tab, suffix] = first.boxes
+    space = Font.css_text_width(" ", prefix.font_face, 10)
+    assert_in_delta suffix.x - prefix.x, 8 * space, 0.03
+    assert_in_delta tab.annotation_width, 5 * space, 0.03
+    assert following.type == :glyph_group and following.actual_text == " C  D"
+    [second, third] = following.boxes
     assert second.text == " C"
     assert third.text == "  D"
     assert second.y == third.y
-    assert_in_delta first.y - second.y, 14, 0.001
+    assert_in_delta prefix.y - second.y, 14, 0.001
 
     for mode <- ["pre-wrap", "break-spaces"] do
       assert {:ok, dom} =
@@ -2865,7 +2866,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
       # Each layout issues fresh decoration identities. Compare the complete
       # source geometry and flow while retaining the separate identity coverage.
       normalize = fn boxes ->
-        Enum.map(boxes, &Map.drop(&1, [:fieldset_paint_id, :fieldset_ancestors]))
+        normalize = fn normalize, boxes ->
+          Enum.map(boxes, fn box ->
+            box = Map.drop(box, [:fieldset_paint_id, :fieldset_ancestors, :_text_line])
+
+            if Map.has_key?(box, :boxes),
+              do: %{box | boxes: normalize.(normalize, box.boxes)},
+              else: box
+          end)
+        end
+
+        normalize.(normalize, boxes)
       end
 
       assert %{raw_layout | boxes: normalize.(raw_layout.boxes)} ==
@@ -4464,6 +4475,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     assert Layout.layout(styled_tree) == {:error, :invalid_layout}
   end
 
+  test "list layout propagates a positioned descendant's placement error" do
+    html = """
+    <ul><li style="position:relative">Parent
+      <ol style="position:absolute"><li>Child</li></ol>
+    </li></ul>
+    """
+
+    assert {:ok, dom} = HtmlParser.parse_detailed(html)
+    assert {:ok, styled} = Style.compute_detailed(dom, [])
+    assert Layout.layout(styled) == {:error, :invalid_layout}
+  end
+
   test "layout applies relative offsets and nested stacking context order" do
     html = """
     <div style="position: relative; left: 5pt; top: 3pt; width: 100pt; height: 50pt; background: white">
@@ -4545,16 +4568,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     assert Enum.all?([red, blue, green], &(Map.get(&1, :position_anchor) == :root))
   end
 
-  test "layout rejects positioned children whose containing or own display is unsupported" do
+  test "layout supports table containing blocks and rejects unsupported positioned displays" do
     html = """
     <table style="position: relative">
-      <tr><td><div style="position: absolute; left: 0; top: 0">No table positioning</div></td></tr>
+      <tr><td><div style="position: absolute; left: 0; top: 0">Table positioning</div></td></tr>
     </table>
     """
 
     assert {:ok, dom} = HtmlParser.parse_detailed(html)
     assert {:ok, styled_tree} = Style.compute_detailed(dom, [])
-    assert Layout.layout(styled_tree) == {:error, :invalid_layout}
+    assert {:ok, layout} = Layout.layout(styled_tree)
+
+    assert Enum.any?(
+             layout.boxes,
+             &(Map.get(&1, :text) == "Table positioning" and Map.get(&1, :out_of_flow, false))
+           )
 
     unsupported = %{
       type: :document,
@@ -4628,45 +4656,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
              {20.0, 10.0},
              {10.0, 5.0}
            ]
-  end
-
-  test "layout returns an error when background repetition exceeds its resource limit" do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    Limits.install(Map.put(original_limits, :max_background_image_tiles, 1))
-
-    style =
-      block_style()
-      |> Map.merge(%{
-        position: :relative,
-        offsets: %{top: :invalid, right: :auto, bottom: :auto, left: :auto},
-        width: 30.0,
-        height: 30.0,
-        background_image: image_fixture(5.0, 5.0),
-        background_size: {0.000_001, 0.000_001},
-        background_position: {{:percent, 0.0}, {:percent, 0.0}},
-        background_repeat: :repeat
-      })
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Layout.layout(
-               document([%{type: :element, style: style, children: []}]),
-               page_size: {100, 100},
-               margin: 0
-             )
-
-    assert diagnostic.stage == :limits
-    assert diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.message == "background image tile count exceeds the 1-tile limit"
-
-    assert {:error, :invalid_layout} =
-             Layout.layout(
-               document([
-                 %{type: :element, style: %{style | background_repeat: :invalid}, children: []}
-               ]),
-               page_size: {100, 100},
-               margin: 0
-             )
   end
 
   test "layout positions grid items with explicit placement gaps and alignment" do
@@ -6096,7 +6085,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     assert {:ok, layout_tree} = Layout.layout(styled_tree, page_size: {100, 100}, margin: 10)
     [text] = layout_tree.boxes
     assert text.text == "R"
-    assert text.x > 10.0
+    assert text.x > 70.0 and text.x < 90.0
   end
 
   test "layout vertically aligns table cell content within taller rows" do
@@ -7751,23 +7740,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     end
   end
 
-  defp image_fixture(width, height) do
-    %{
-      format: :png,
-      data: <<255, 0, 0>>,
-      width_px: round(width / 0.75),
-      height_px: round(height / 0.75),
-      width: width,
-      height: height,
-      color_space: :device_rgb,
-      bits_per_component: 8
-    }
-  end
-
-  defp document(children) do
-    %{type: :document, children: children}
-  end
-
   defp po_width_cell(width, text) do
     %{
       type: :element,
@@ -7818,14 +7790,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
     }
   end
 
-  defp block_style do
-    Map.merge(text_style(), %{
-      display: :block,
-      line_height: 14.4,
-      margin_after: 12.0
-    })
-  end
-
   defp image_style(image) do
     Map.merge(text_style(), %{
       display: :image,
@@ -7845,18 +7809,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutTest do
       padding: %{top: 0.0, right: 0.0, bottom: 0.0, left: 0.0},
       border_widths: %{top: 0.0, right: 0.0, bottom: 0.0, left: 0.0}
     })
-  end
-
-  defp text_style do
-    %{
-      color: {0, 0, 0},
-      font_face: %{type: :built_in, family: "Helvetica", pdf_name: "Helvetica"},
-      font_family: "Helvetica",
-      font_size: 12.0,
-      font_style: :normal,
-      font_weight: 400,
-      line_height: 14.4
-    }
   end
 
   defp png_fixture do

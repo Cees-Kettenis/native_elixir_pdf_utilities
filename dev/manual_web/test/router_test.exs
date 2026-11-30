@@ -109,14 +109,29 @@ defmodule ManualWeb.RouterTest do
     assert svg["responses"]["422"]["content"]["text/html"]
     schema = svg["requestBody"]["content"]["multipart/form-data"]["schema"]
     assert schema["anyOf"] == [%{"required" => ["svg_file"]}, %{"required" => ["svg"]}]
+
+    html = document["paths"]["/html-to-pdf"]["post"]
+    assert html["responses"]["200"]["content"]["application/pdf"]
+    assert html["responses"]["422"]["content"]["text/html"]
+    assert html["summary"] =~ "uploaded file takes precedence"
+    schema = html["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert schema["required"] == ["page_size", "orientation"]
+
+    assert schema["anyOf"] == [
+             %{"required" => ["html_file"]},
+             %{"required" => ["html"], "properties" => %{"html" => %{"pattern" => "\\S"}}}
+           ]
   end
 
   test "converts SVG uploads and text using explicit canvas dimensions or a single proportional axis" do
     svg =
       ~s(<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>)
 
+    maximum = NativeElixirPdfUtilities.Limits.get(:max_raster_dimension)
+
     for {params, width, height, disposition} <- [
           {%{"svg" => svg}, 20, 10, "inline"},
+          {%{"svg" => svg, "width" => to_string(maximum), "height" => "1"}, maximum, 1, "inline"},
           {%{"svg" => svg, "width" => "40", "height" => ""}, 40, 20, "inline"},
           {%{"svg" => svg, "height" => "30"}, 60, 30, "inline"},
           {%{
@@ -157,8 +172,7 @@ defmodule ManualWeb.RouterTest do
           {%{"svg_file" => upload(<<255>>, "invalid.svg")}, ":invalid_document", "UTF-8"},
           {%{
              "svg" => valid,
-             "width" =>
-               to_string(NativeElixirPdfUtilities.Limits.get(:max_svg_raster_dimension) + 1)
+             "width" => to_string(NativeElixirPdfUtilities.Limits.get(:max_raster_dimension) + 1)
            }, ":resource_limit_exceeded", "limit"}
         ] do
       response = post("/svg-to-png", params)
@@ -167,9 +181,13 @@ defmodule ManualWeb.RouterTest do
       assert response.resp_body =~ reason
       assert response.resp_body =~ message
 
-      if reason != ":invalid_input" do
-        assert response.resp_body =~ "operation: :svg_to_png"
-        assert response.resp_body =~ "stage: :"
+      assert response.resp_body =~ "operation: :svg_to_png"
+      assert response.resp_body =~ "stage: :"
+
+      if reason == ":resource_limit_exceeded" do
+        assert response.resp_body =~ "stage: :limits"
+        assert response.resp_body =~ "NativeElixirPdfUtilities.Validators.SvgValidator"
+        assert response.resp_body =~ "max_raster_dimension"
       end
     end
   end
@@ -209,6 +227,52 @@ defmodule ManualWeb.RouterTest do
            ]
 
     assert {:ok, [%{title: "Manual"}]} = Outlines.get(response.resp_body)
+  end
+
+  test "HTML source selection requires uploaded or pasted content and prefers the upload" do
+    options = %{"page_size" => "a4", "orientation" => "portrait"}
+    file = upload("<p>Uploaded</p>", "input.html")
+
+    for {source, expected} <- [
+          {%{"html_file" => file}, "Uploaded"},
+          {%{"html" => "<p>Pasted</p>"}, "Pasted"},
+          {%{"html_file" => file, "html" => "<p>Pasted</p>"}, "Uploaded"}
+        ] do
+      response = post("/html-to-pdf", Map.merge(options, source))
+      assert response.status == 200
+      assert {:ok, text} = Text.extract(response.resp_body)
+      assert String.trim(text) == expected
+    end
+
+    for source <- [%{}, %{"html" => "  "}] do
+      response = post("/html-to-pdf", Map.merge(options, source))
+      assert response.status == 422
+      assert response.resp_body =~ "upload an HTML file or paste HTML"
+    end
+  end
+
+  test "HTML outline selection overrides CSS bookmarks in the returned PDF" do
+    html = "<style>p{bookmark-level:1}</style><h1>Heading</h1><p>CSS bookmark</p>"
+    params = %{"html" => html, "page_size" => "a4", "orientation" => "portrait"}
+    assert {:ok, library_default} = HtmlToPdf.render(html)
+    assert {:ok, [%{title: "CSS bookmark"}]} = Outlines.get(library_default)
+
+    for {selection, titles} <- [
+          {%{}, []},
+          {%{"outlines_mode" => "none"}, []},
+          {%{"outlines_mode" => "headings"}, ["Heading"]},
+          {%{"outlines_mode" => "exact", "outlines" => ~s([{"title":"Chosen","page":1}])},
+           ["Chosen"]}
+        ] do
+      response = post("/html-to-pdf", Map.merge(params, selection))
+      assert response.status == 200
+      assert {:ok, items} = Outlines.get(response.resp_body)
+      assert Enum.map(items, &{&1.title, &1.page}) == Enum.map(titles, &{&1, 1})
+    end
+
+    invalid = post("/html-to-pdf", Map.put(params, "outlines_mode", "unknown"))
+    assert invalid.status == 422
+    assert invalid.resp_body =~ "select a supported outline mode"
   end
 
   test "merges uploaded PDFs and returns an attachment when requested" do
@@ -486,6 +550,42 @@ defmodule ManualWeb.RouterTest do
             }} = Info.get(update.resp_body)
   end
 
+  test "multipart merge uses the published field name and preserves upload order" do
+    operation = ManualWeb.OpenApi.document()["paths"]["/merge"]["post"]
+    schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
+    [field] = schema["required"]
+    assert schema["properties"][field]["minItems"] == 2
+    boundary = "manual-pdf-form"
+
+    submit = fn labels ->
+      parts =
+        Enum.map(labels, fn label ->
+          [
+            "--",
+            boundary,
+            "\r\nContent-Disposition: form-data; name=\"",
+            field,
+            "\"; filename=\"",
+            label,
+            ".pdf\"\r\nContent-Type: application/pdf\r\n\r\n",
+            rendered_pdf(label),
+            "\r\n"
+          ]
+        end)
+
+      :post
+      |> conn("/merge", IO.iodata_to_binary([parts, "--", boundary, "--\r\n"]))
+      |> put_req_header("content-type", "multipart/form-data; boundary=" <> boundary)
+      |> Router.call(@router_options)
+    end
+
+    assert %{status: 200, resp_body: bytes} = submit.(["Alpha", "Beta"])
+    assert {:ok, text} = Text.extract(bytes)
+    assert text =~ ~r/Alpha.*Beta/s
+    assert %{status: 422} = submit.(["Alpha"])
+    assert %{status: 422} = post("/tokenize", %{})
+  end
+
   test "shows tokenizer diagnostics as operation errors" do
     response = post("/tokenize", %{"source" => "(unfinished"})
 
@@ -580,5 +680,37 @@ defmodule ManualWeb.RouterTest do
     on_exit(fn -> File.rm(path) end)
 
     %Plug.Upload{path: path, filename: filename, content_type: "application/pdf"}
+  end
+end
+
+defmodule ManualWeb.RouterBudgetTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+
+  test "manual conversion and tokenization enforce the request allowance and recover" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+
+    svg =
+      "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'><rect width='2' height='2'/></svg>"
+
+    post = fn path, params ->
+      Plug.Test.conn(:post, path, params) |> ManualWeb.Router.call(ManualWeb.Router.init([]))
+    end
+
+    for {path, params} <- [
+          {"/svg-to-png", %{"svg" => svg}},
+          {"/tokenize", %{"source" => "/A /B"}}
+        ] do
+      Limits.install(%{original | max_operation_memory_bytes: 1})
+      assert %{status: 422, resp_body: error} = post.(path, params)
+      assert error =~ "max_operation_memory_bytes"
+      Limits.install(original)
+      assert %{status: 200} = post.(path, params)
+    end
+
+    Limits.install(%{original | max_entries: 1})
+    assert %{status: 422, resp_body: error} = post.("/tokenize", %{"source" => "/A /B"})
+    assert error =~ "max_entries"
   end
 end

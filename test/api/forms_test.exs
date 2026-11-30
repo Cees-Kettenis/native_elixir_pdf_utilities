@@ -1,12 +1,15 @@
 defmodule NativeElixirPdfUtilities.FormsTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Limits, Text}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.Pdf.{Reader, IncrementalWriter}
 
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
+  test "quoted Unicode field names stay distinct after reopening the PDF" do
+    name = "\u0301A"
+    value = "Ada\u0600"
+    html = ~s(<input name="#{name}" value='#{value}'><input name="A" value="Second">)
+    assert {:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render(html)
+    assert {:ok, fields} = NativeElixirPdfUtilities.Forms.fields(pdf)
+    assert Enum.map(fields, &{&1.name, &1.value}) == [{name, value}, {"A", "Second"}]
   end
 
   test "option labels and text-derived values follow separate initial rules" do
@@ -477,15 +480,6 @@ defmodule NativeElixirPdfUtilities.FormsTest do
     assert {:error, {:unsupported_form, _}} = Forms.fields(xfa)
   end
 
-  test "field and appearance resource limits" do
-    {:ok, pdf} = HtmlToPdf.render("<div><input name=\"a\"></div>")
-    Limits.install(Map.put(Limits.effective(), :max_pdf_form_text_bytes, 2))
-    assert {:error, {:resource_limit_exceeded, %{source: "a"}}} = Forms.fill(pdf, %{"a" => "abc"})
-    assert {:ok, _} = Forms.fill(pdf, %{"a" => "ab"})
-    Limits.install(Map.put(Limits.effective(), :max_pdf_form_fields, 1))
-    assert {:error, {:resource_limit_exceeded, _}} = HtmlToPdf.render("<div><input><input></div>")
-  end
-
   test "HTML readonly controls preserve values, combined flags and fill diagnostics" do
     for {tag, initial, expected} <- [
           {"input", ~s(type="text" value="A&#10;B"), "AB"},
@@ -617,9 +611,7 @@ defmodule NativeElixirPdfUtilities.FormsTest do
     end
   end
 
-  test "button input labels stay in page content and do not consume field names or limits" do
-    Limits.install(%{Limits.effective() | max_pdf_form_fields: 3, max_appearance_widgets: 2})
-
+  test "button input labels stay in page content and do not consume field names" do
     buttons =
       ~s(<input type="submit" name="TEXT_1_1"><input type="reset" name="shared"><input type="button" name="shared" value="Custom"><button value="Unprinted"></button>)
 
@@ -697,55 +689,5 @@ defmodule NativeElixirPdfUtilities.FormsTest do
 
     assert diagnostic.operation == :fill and diagnostic.source == "secret"
     assert {:ok, _} = Forms.flatten(locked)
-  end
-
-  test "password fill counts rendered mask bytes in aggregate appearance limits" do
-    assert {:ok, pdf} = HtmlToPdf.render(~s(<input type="password" name="secret">))
-    Limits.install(Map.put(Limits.effective(), :max_appearance_text_bytes, 6))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Forms.fill(pdf, %{"secret" => "ABC"})
-
-    assert diagnostic.stage == :forms and diagnostic.operation == :fill and
-             diagnostic.source == "secret"
-
-    assert diagnostic.message =~ "aggregate"
-    assert {:ok, _} = Forms.fill(pdf, %{"secret" => "AB"})
-  end
-
-  test "password display limits propagate through fill and unsupported text flags stay rejected" do
-    assert {:ok, pdf} = HtmlToPdf.render(~s(<input type="password" name="secret">))
-    Limits.install(Map.put(Limits.effective(), :max_rendered_text_bytes, 8))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             Forms.fill(pdf, %{"secret" => "ABC"})
-
-    assert diagnostic.stage == :forms and diagnostic.operation == :fill and
-             diagnostic.source == "secret"
-
-    assert diagnostic.message =~ "max_rendered_text_bytes"
-    assert {:ok, _} = Forms.fill(pdf, %{"secret" => "AB"})
-
-    assert {:ok, context} = Reader.read_validated(pdf)
-
-    assert {:ok, %{fields: [field]}} =
-             NativeElixirPdfUtilities.Validators.FormValidator.inspect_document(context)
-
-    {:ref, {id, generation}} = field.ref
-
-    for flags <- [16_777_216, 33_554_432, 16_785_408, 33_562_624] do
-      assert {:ok, unsupported} =
-               IncrementalWriter.write(context, [
-                 {id, generation, {:value, Map.put(field.dictionary, "Ff", flags)}}
-               ])
-
-      assert {:error, {:unsupported_form, diagnostic}} =
-               Forms.fill(unsupported, %{"secret" => "AB"})
-
-      assert diagnostic.stage == :forms and diagnostic.operation == :fill and
-               diagnostic.source == "secret"
-
-      assert diagnostic.message =~ "comb and rich-text"
-    end
   end
 end

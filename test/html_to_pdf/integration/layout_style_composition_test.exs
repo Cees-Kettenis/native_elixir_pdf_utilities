@@ -1,9 +1,9 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutStyleCompositionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.{HtmlToPdf}
   alias NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
@@ -15,24 +15,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutStyleCompositionTest do
   }
 
   alias NativeElixirPdfUtilities.Validators.{
-    CssSizingValidator,
     CssTransformValidator,
     HtmlValidator
   }
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
-
-  defp source_layout(html, options) do
-    with {:ok, dom} <- HtmlParser.parse_document_detailed(html),
-         {:ok, tree} <- Style.compute_detailed(dom, system_font_discovery: false),
-         {:ok, layout} <- Layout.layout(tree, options) do
-      {:ok, layout}
-    end
-  end
 
   test "avoided empty and nonempty source blocks consume their reserved height" do
     for contents <- ["", "<p>Reserved</p>"], decoration <- ["", "background:#eee"] do
@@ -225,31 +210,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutStyleCompositionTest do
     assert String.trim(extracted) == "After"
   end
 
-  test "root border metadata and oversized calculations return shared actionable diagnostics" do
-    edges = %{top: :solid, right: :solid, bottom: :solid, left: :solid}
-    colors = Map.new(Map.keys(edges), &{&1, {0, 0, 0}})
-    assert :ok = CssSizingValidator.validate_root(%{border_styles: edges, border_colors: colors})
-
-    for root <- [
-          %{border_styles: %{edges | top: :invalid}},
-          %{border_styles: :invalid},
-          %{border_colors: %{colors | left: :invalid}},
-          %{border_colors: :invalid},
-          %{margin: :invalid}
-        ] do
-      assert {:error, {:invalid_layout, diagnostic}} = CssSizingValidator.validate_root(root)
-      assert diagnostic.stage == :layout and diagnostic.module == CssSizingValidator
-      assert diagnostic.source == "document_root_sizing"
-    end
-
-    Limits.install(%{Limits.effective() | max_html_numeric_token_bytes: 4})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             CssSizingValidator.prepare_math("calc(1pt)")
-
-    assert diagnostic.message =~ "max_html_numeric_token_bytes"
-  end
-
   test "lazy image resolution retains its surviving source viewport" do
     bytes =
       File.read!(Paths.fixture("html_to_pdf/browser_parity/assets/iframe-bars.png"))
@@ -316,5 +276,110 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutStyleCompositionTest do
 
       assert is_binary(diagnostic.message) and diagnostic.message =~ "color"
     end)
+  end
+
+  test "named page groups retain generated labels and clipped grid links on both continuations" do
+    guide = File.read!(Paths.project("docs/html-to-pdf-examples.md"))
+
+    [_, chapter_css] =
+      Regex.run(
+        ~r/### Number pages within each chapter.*?```css
+(.*?)```/s,
+        guide
+      )
+
+    html = """
+    <style>
+    #{chapter_css}
+    @page {size: 200pt 120pt;}
+    html, body, p {margin:0;}
+    .detail {break-before:page; display:grid; grid-template-columns: 112pt 40pt;}
+    .tile {transform:translateX(6pt);clip-path:inset(0 9pt 0 0);}
+    a::before {content:"Read ";}
+    </style>
+    <section class=chapter>
+      <p>First chapter</p>
+      <div class=detail><div class=tile><a href="https://example.test/one">first note</a></div></div>
+    </section>
+    <section class=chapter>
+      <p>Second chapter</p>
+      <div class=detail><div class=tile><a href="https://example.test/two">second note</a></div></div>
+    </section>
+    """
+
+    assert {:ok, pdf} =
+             HtmlToPdf.render(html, system_font_discovery: false, compress_streams: false)
+
+    assert {:ok, text} = NativeElixirPdfUtilities.Text.extract(pdf)
+    assert NativeElixirPdfUtilities.Info.page_count(pdf) == {:ok, 4}, inspect(text)
+    [first, continued, second, continued_again] = String.split(text, "\f")
+    assert first =~ "First chapter"
+    assert second =~ "Second chapter"
+    assert continued =~ "Read first note"
+    assert continued_again =~ "Read second note"
+    assert continued =~ "Chapter continued"
+    assert continued_again =~ "Chapter continued"
+    assert length(:binary.matches(text, "Chapter continued")) == 2
+
+    assert {:ok, source} = NativeElixirPdfUtilities.Pdf.Reader.read_validated(pdf)
+    assert Enum.map(source.pages, &length(Map.get(&1.dictionary, "Annots", []))) == [0, 2, 0, 2]
+
+    for {page_number, url} <- [{2, "https://example.test/one"}, {4, "https://example.test/two"}] do
+      for reference <- Enum.at(source.pages, page_number - 1).dictionary["Annots"] do
+        assert {:ok, %{"Rect" => [left, bottom, right, top], "A" => %{"URI" => {:string, ^url}}}} =
+                 NativeElixirPdfUtilities.Pdf.Reader.resolve(source.document, reference)
+
+        assert left >= 30 and right <= 133 and left < right and bottom < top
+      end
+    end
+  end
+
+  defp source_layout(html, options) do
+    with {:ok, dom} <- HtmlParser.parse_document_detailed(html),
+         {:ok, tree} <- Style.compute_detailed(dom, system_font_discovery: false),
+         {:ok, layout} <- Layout.layout(tree, options) do
+      {:ok, layout}
+    end
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.LayoutStyleCompositionGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{Limits}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    CssSizingValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "root border metadata and oversized calculations return shared actionable diagnostics" do
+    edges = %{top: :solid, right: :solid, bottom: :solid, left: :solid}
+    colors = Map.new(Map.keys(edges), &{&1, {0, 0, 0}})
+    assert :ok = CssSizingValidator.validate_root(%{border_styles: edges, border_colors: colors})
+
+    for root <- [
+          %{border_styles: %{edges | top: :invalid}},
+          %{border_styles: :invalid},
+          %{border_colors: %{colors | left: :invalid}},
+          %{border_colors: :invalid},
+          %{margin: :invalid}
+        ] do
+      assert {:error, {:invalid_layout, diagnostic}} = CssSizingValidator.validate_root(root)
+      assert diagnostic.stage == :layout and diagnostic.module == CssSizingValidator
+      assert diagnostic.source == "document_root_sizing"
+    end
+
+    Limits.install(%{Limits.effective() | max_numeric_token_bytes: 4})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             CssSizingValidator.prepare_math("calc(123pt)")
+
+    assert diagnostic.message =~ "max_numeric_token_bytes"
   end
 end

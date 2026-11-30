@@ -24,6 +24,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
           names: map(),
           links: map(),
           selected: MapSet.t(),
+          initial_target: identity() | nil,
           document_targets: [map()]
         }
   @type destination :: {:xyz, pos_integer(), number(), number()}
@@ -94,7 +95,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
   # clone children; the original authored validation tree stays immutable.
   defp logical_target_children(nodes, composition, prepared) do
     Enum.flat_map(nodes, fn original ->
-      HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :html)
 
       node =
         Map.get(
@@ -148,6 +149,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
         names: %{},
         links: %{},
         selected: MapSet.new(),
+        initial_target: nil,
         document_targets: [],
         logical_scope: HtmlMetadataValidator.tree_scope(targets)
       })
@@ -166,10 +168,17 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
                error -> {:halt, error}
              end
            end) do
+      initial_fragment =
+        case url_context.fallback_base do
+          url when is_binary(url) -> URI.parse(url).fragment
+          nil -> nil
+        end
+
       index =
-        if Enum.any?(links, fn {_href, destination} -> match?({:fragment, _}, destination) end),
-          do: HtmlMetadataValidator.first_tree_ids(targets),
-          else: %{}
+        if initial_fragment not in [nil, ""] or
+             Enum.any?(links, fn {_href, destination} -> match?({:fragment, _}, destination) end),
+           do: HtmlMetadataValidator.first_tree_ids(targets),
+           else: %{}
 
       ids =
         Map.new(index, fn {{_logical_document, _logical_tree, id}, node} ->
@@ -177,6 +186,25 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
         end)
 
       context = %{context | ids: ids, links: links}
+
+      context =
+        if initial_fragment not in [nil, ""] do
+          {:ok, {:fragment, decoded}} =
+            HtmlUrlValidator.prepare_anchor("#" <> initial_fragment, %{
+              url_context
+              | resolution_base: url_context.fallback_base
+            })
+
+          target =
+            case select("#" <> initial_fragment, decoded, context) do
+              {:target, identity} -> identity
+              _ -> nil
+            end
+
+          %{context | initial_target: target}
+        else
+          context
+        end
 
       context =
         Enum.reduce(links, context, fn {href, destination}, context ->
@@ -344,7 +372,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
         true
 
       [%{identity: identity, dx: dx, dy: dy} | tail] ->
-        HtmlValidator.reserve_render_resource(:max_css_work, 1, :pagination)
+        HtmlValidator.reserve_render_resource(:max_work, 1, :pagination)
 
         valid_identity?(identity) and
           match?({:ok, _}, HtmlValidator.normalize_geometry_number(dx)) and
@@ -501,7 +529,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
                false
            end
          end) do
-      HtmlValidator.reserve_render_resource(:max_css_work, length(targets), :pagination)
+      HtmlValidator.reserve_render_resource(:max_work, length(targets), :pagination)
       :ok
     else
       Diagnostics.error(
@@ -586,7 +614,29 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
                                                                                              number},
                                                                                             acc ->
           {width, height} = page.size
-          collect_positions(page.boxes, number, {1, 1, 0, 0, {0, 0, width, height}, height}, acc)
+
+          collect_positions(
+            page.boxes,
+            number,
+            if(
+              NativeElixirPdfUtilities.Validators.CssProjectionValidator.scoped_boxes?(
+                page.boxes
+              ),
+              do: %{
+                transform: {1, 0, 0, 1, 0, 0},
+                clip: {0, 0, width, height},
+                height: height,
+                css_projection_matrix:
+                  NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.identity(),
+                css_projection_viewport: {0, 0, width, height},
+                css_projection_hidden: false,
+                css_projection_orientation:
+                  NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.identity()
+              },
+              else: {1, 1, 0, 0, {0, 0, width, height}, height}
+            ),
+            acc
+          )
         end)
 
       missing = Enum.find(expected, &(not Map.has_key?(positions, &1.identity)))
@@ -698,7 +748,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
               box.x + target.dx,
               box.y + target.dy,
               page,
-              transform,
+              target_transform(composition),
               target_clip
             )
 
@@ -707,8 +757,60 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
 
       case box do
         %{type: :drawing_group, boxes: children} ->
+          parent = composition
           composition = DrawingGeometry.compose_group(box, composition)
-          {transform, clip, _height} = DrawingGeometry.composition_parts(composition)
+
+          composition =
+            case parent do
+              %{css_projection_matrix: matrix, css_projection_viewport: viewport} ->
+                {_own, child} =
+                  case NativeElixirPdfUtilities.Validators.CssProjectionValidator.compose_group(
+                         matrix,
+                         box,
+                         elem(DrawingGeometry.composition_parts(parent), 2)
+                       ) do
+                    {:ok, matrices} -> matrices
+                    error -> throw({:render_resource_limit, error})
+                  end
+
+                {facing, oriented_child} =
+                  NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.group_matrices(
+                    parent.css_projection_orientation,
+                    box,
+                    elem(DrawingGeometry.composition_parts(parent), 2)
+                  )
+
+                projection =
+                  Map.get(box, :css_projection, %{
+                    preserve: false,
+                    perspective: NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.identity()
+                  })
+
+                orientation =
+                  if projection.preserve, do: oriented_child, else: projection.perspective
+
+                {native, clip, height} = DrawingGeometry.composition_parts(composition)
+
+                hidden =
+                  parent.css_projection_hidden or
+                    (get_in(box, [:css_projection, :backface]) == :hidden and
+                       NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.backface?(facing))
+
+                %{
+                  transform: DrawingGeometry.affine_matrix(native),
+                  clip: clip,
+                  height: height,
+                  css_projection_matrix: child,
+                  css_projection_viewport: viewport,
+                  css_projection_hidden: hidden,
+                  css_projection_orientation: orientation
+                }
+
+              _ ->
+                composition
+            end
+
+          {_transform, clip, _height} = DrawingGeometry.composition_parts(composition)
 
           positions =
             Enum.reduce(Map.get(box, :link_document_targets, []), positions, fn target,
@@ -716,7 +818,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
               put_visible_target_position(
                 positions,
                 target.identity,
-                target_position(target.x, target.y, page, transform, clip)
+                target_position(target.x, target.y, page, target_transform(composition), clip)
               )
             end)
 
@@ -731,7 +833,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
                 Map.put_new(
                   beginnings,
                   scope,
-                  target_position(origin.x, origin.y, page, transform, clip)
+                  target_position(origin.x, origin.y, page, target_transform(composition), clip)
                 )
             end
 
@@ -768,14 +870,50 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlLinkValidator do
     end)
   end
 
-  defp target_position(x, y, page, transform, clip) do
-    {x, y} = DrawingGeometry.transform_point(x, y, transform)
-    HtmlValidator.check_render_resource(:max_pdf_numeric_magnitude, abs(x), :pagination)
-    HtmlValidator.check_render_resource(:max_pdf_numeric_magnitude, abs(y), :pagination)
+  defp target_transform(composition) do
+    case composition do
+      %{
+        css_projection_matrix: matrix,
+        css_projection_viewport: viewport,
+        css_projection_hidden: hidden
+      } ->
+        %{
+          projection: matrix,
+          affine: elem(DrawingGeometry.composition_parts(composition), 0),
+          viewport: viewport,
+          hidden: hidden
+        }
 
-    if DrawingGeometry.clip_contains?(clip, x, y),
-      do: {:xyz, page, x, y},
-      else: {:unavailable, page, x, y}
+      _ ->
+        elem(DrawingGeometry.composition_parts(composition), 0)
+    end
+  end
+
+  defp target_position(x, y, page, transform, clip) do
+    {x, y, visible} =
+      case transform do
+        %{projection: matrix, affine: affine, viewport: viewport, hidden: hidden} ->
+          {sx, sy} = DrawingGeometry.transform_point(x, y, affine)
+
+          {px, py, _, w} =
+            NativeElixirPdfUtilities.HtmlToPdf.ProjectionGeometry.point(matrix, x, y)
+
+          if w > 0 do
+            {px / w, py / w,
+             not hidden and DrawingGeometry.clip_contains?(clip, sx, sy) and
+               DrawingGeometry.clip_contains?(viewport, px / w, py / w)}
+          else
+            {sx, sy, false}
+          end
+
+        _ ->
+          {x, y} = DrawingGeometry.transform_point(x, y, transform)
+          {x, y, DrawingGeometry.clip_contains?(clip, x, y)}
+      end
+
+    HtmlValidator.check_render_resource(:max_numeric_magnitude, abs(x), :pagination)
+    HtmlValidator.check_render_resource(:max_numeric_magnitude, abs(y), :pagination)
+    if visible, do: {:xyz, page, x, y}, else: {:unavailable, page, x, y}
   end
 
   defp resolve_boxes(boxes, positions, beginnings) do

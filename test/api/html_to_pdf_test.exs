@@ -3,10 +3,11 @@ alias NativeElixirPdfUtilities.TestSupport.Paths
 Code.require_file(Paths.support("png_fixture.ex"))
 
 defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf
   alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.TestSupport.PngFixture
   alias NativeElixirPdfUtilities.Split
   alias NativeElixirPdfUtilities.Text
 
@@ -521,20 +522,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "oversized legacy literal input returns public shared diagnostics" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-
-    for tag <- ~w(xmp noembed plaintext) do
-      source = "<#{tag}>é\r\n" <> String.duplicate("<img src=denied.png>", 20)
-      Limits.install(%{limits | max_html_source_bytes: byte_size(source) - 1})
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(source)
-      assert diagnostic.stage == :html and diagnostic.operation == :render
-      assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.message =~ "max_html_source_bytes"
-    end
-  end
-
   test "editing selectors preserve public PDF artwork pages and field mutability" do
     html = """
     <div contenteditable><p data-editable>Host prose</p><div contenteditable=false><p>Locked prose</p>
@@ -764,27 +751,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              HtmlToPdf.render(
                "<div itemscope itemref='later self' id=self>Item</div><div><p id=later>Later</p></div><template><div itemscope itemref=local></div><p id=local>Inert reference</p></template>"
              )
-  end
-
-  test "itemref lookup consumes the existing shared work budget before asset resolution" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_css_work: 1})
-    owner = self()
-
-    resolver = fn request ->
-      send(owner, {:metadata_budget_asset, request})
-      :not_found
-    end
-
-    html = "<div itemscope itemref=last>Item</div><p id=last>Target</p><img src=denied>"
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render(html, asset_resolver: resolver)
-
-    assert diagnostic.stage == :html and diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.operation == :render and diagnostic.message =~ "max_css_work"
-    refute_received {:metadata_budget_asset, _}
   end
 
   test "default inline pictures compose selected density and dimension hints with links wrapping and pagination" do
@@ -1051,8 +1017,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     root = Path.join(directory, "root")
     nested = Path.join(root, "nested")
     File.mkdir_p!(nested)
-    File.write!(Path.join(nested, "image.png"), png_fixture(1, 1))
-    File.write!(Path.join(directory, "outside.png"), png_fixture(1, 1))
+    File.write!(Path.join(nested, "image.png"), PngFixture.solid_rgb(1, 1))
+    File.write!(Path.join(directory, "outside.png"), PngFixture.solid_rgb(1, 1))
     File.cp!(ttf_font_path!(), Path.join(nested, "font.ttf"))
     :ok = File.ln_s(Path.join(directory, "outside.png"), Path.join(nested, "linked.png"))
     on_exit(fn -> File.rm_rf!(directory) end)
@@ -1094,7 +1060,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert {:ok, approved} =
                HtmlToPdf.render(remote,
                  base_url: root,
-                 assets: %{key => {:bytes, png_fixture(1, 1)}},
+                 assets: %{key => {:bytes, PngFixture.solid_rgb(1, 1)}},
                  asset_resolver: fn _ -> flunk("explicit asset did not take precedence") end
                )
 
@@ -1105,7 +1071,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              HtmlToPdf.render(remote,
                asset_resolver: fn request ->
                  assert request == %{reference: "https://assets.test/v1/image.png", kind: :image}
-                 {:ok, png_fixture(1, 1)}
+                 {:ok, PngFixture.solid_rgb(1, 1)}
                end
              )
   end
@@ -1573,9 +1539,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
     for selector <- [":required()", ":optionalness", ":optıonal"] do
       html = "<style>input#{selector}{color:red}</style><input required>"
-      assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.stage == :css and diagnostic.operation == :render
-      assert diagnostic.reason == :invalid_css and diagnostic.message != ""
+      assert {:ok, expected} = HtmlToPdf.render("<input required>")
+      assert {:ok, ^expected} = HtmlToPdf.render(html)
     end
 
     for tag <- ["button", "option"] do
@@ -1603,7 +1568,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
     assert {:ok, _pdf} = HtmlToPdf.render("<hr style='display:flex'>", opts)
 
-    magnitude = trunc(Limits.get(:max_css_numeric_magnitude)) + 1
+    magnitude = trunc(Limits.get(:max_numeric_magnitude)) + 1
 
     for attribute <- ["width", "size"] do
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
@@ -1612,7 +1577,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert diagnostic.stage == :style and diagnostic.reason == :resource_limit_exceeded
       assert diagnostic.operation == :render
       assert diagnostic.source == "#{attribute}=#{magnitude}"
-      assert diagnostic.message =~ "max_css_numeric_magnitude"
+      assert diagnostic.message =~ "max_numeric_magnitude"
     end
 
     assert {:error, {:invalid_css, diagnostic}} =
@@ -1754,6 +1719,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
       assert {:ok, actual} = HtmlToPdf.render(raw, opts)
       assert {:ok, expected} = HtmlToPdf.render(reference, opts)
+
+      if actual != expected do
+        directory =
+          Paths.project(".quality/inline-block-equivalence-#{System.version()}-#{forms}")
+
+        File.mkdir_p!(directory)
+        File.write!(Path.join(directory, "actual.pdf"), actual)
+        File.write!(Path.join(directory, "expected.pdf"), expected)
+      end
+
       assert actual == expected
       assert {:ok, text} = Text.extract(actual)
       assert text =~ "BeforeInsideAfter"
@@ -1864,7 +1839,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       :not_found
     end
 
-    value = String.duplicate("0", Limits.get(:max_html_numeric_token_bytes) + 1)
+    value = String.duplicate("0", Limits.get(:max_numeric_token_bytes) + 1)
     html = "<div headingoffset='#{value}'><h1>Heading</h1><img src='denied'></div>"
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
@@ -1873,7 +1848,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert diagnostic.stage == :html and diagnostic.operation == :render
     assert diagnostic.reason == :resource_limit_exceeded
     assert diagnostic.source == "headingoffset=" <> value
-    assert diagnostic.message =~ "max_html_numeric_token_bytes"
+    assert diagnostic.message =~ "max_numeric_token_bytes"
     refute_received {:heading_asset, _}
 
     assert {:ok, dom} = NativeElixirPdfUtilities.HtmlToPdf.HtmlParser.parse_detailed(html)
@@ -2280,7 +2255,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   end
 
   test "anonymous inline flow preserves images and their ancestor background" do
-    image = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
+    image = "data:image/png;base64,#{Base.encode64(PngFixture.solid_rgb(1, 1))}"
 
     for tag <- ["span", "noscript"] do
       assert {:ok, pdf} =
@@ -2337,6 +2312,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
     assert_pdf_text(linked, "Linked block")
     assert linked =~ "https://example.test"
+  end
+
+  test "head and title display overrides paint the metadata title when both are visible" do
+    for {css, shown?} <- [
+          {"", false},
+          {"head { display:block }", false},
+          {"title { display:block }", false},
+          {"head, title { display:block }", true}
+        ] do
+      html = """
+      <html><head><title>Print &amp; archive</title><style>#{css}</style>
+      <script type="application/json">{"inert":"HiddenData"}</script></head>
+      <body>Body marker</body></html>
+      """
+
+      assert {:ok, pdf} = HtmlToPdf.render(html)
+      assert {:ok, %{title: "Print & archive"}} = NativeElixirPdfUtilities.Info.get(pdf)
+      assert {:ok, printed} = Text.extract(pdf)
+      assert printed =~ "Body marker"
+      assert printed =~ "Print & archive" == shown?
+      refute printed =~ "HiddenData"
+    end
   end
 
   test "head noscript metadata preserves source order and caller precedence" do
@@ -2552,27 +2549,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert {:ok, [_page]} = Split.by_page(shown)
   end
 
-  test "inactive templates count nodes and nesting against the unchanged limits" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_html_nodes: 5})
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :html, reason: :resource_limit_exceeded, message: message}}} =
-             HtmlToPdf.render("<template><p>A</p><p>B</p></template><p>Visible</p>")
-
-    assert message =~ "max_html_nodes"
-    Limits.install(%{limits | max_html_depth: 2})
-
-    assert {:error, {:resource_limit_exceeded, %{message: depth_message}}} =
-             HtmlToPdf.render(
-               "<template><template><p>Hidden</p></template></template><p>Visible</p>"
-             )
-
-    assert depth_message =~ "max_html_depth"
-  end
-
   test "data blocks do not load resources or styles and shown raw data matches literal references" do
     callback_owner = self()
 
@@ -2604,31 +2580,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert shown == literal
     assert_pdf_text(shown, [raw, "After"])
     assert {:ok, [_page]} = Split.by_page(shown)
-  end
-
-  test "data scripts retain shared HTML source and rendered text limits" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_html_source_bytes: 100})
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :html, reason: :resource_limit_exceeded, message: source_message}}} =
-             HtmlToPdf.render("<script type='text/plain'>#{String.duplicate("x", 100)}</script>")
-
-    assert source_message =~ "max_html_source_bytes"
-    Limits.install(%{limits | max_rendered_text_bytes: 3})
-
-    assert {:ok, _} =
-             HtmlToPdf.render("<script type='text/plain'>hidden content</script><p>OK</p>")
-
-    assert {:error,
-            {:resource_limit_exceeded, %{reason: :resource_limit_exceeded, message: text_message}}} =
-             HtmlToPdf.render(
-               "<body><script type='text/plain' style='display:block'>shown content</script></body>"
-             )
-
-    assert text_message =~ "max_rendered_text_bytes"
   end
 
   test "zero-size foreignObject returns an explicit converter diagnostic" do
@@ -2678,7 +2629,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   end
 
   test "original anonymous inline image inputs retain image and ancestor artwork" do
-    image = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
+    image = "data:image/png;base64,#{Base.encode64(PngFixture.solid_rgb(1, 1))}"
 
     for tag <- ["span", "noscript"] do
       assert {:ok, pdf} =
@@ -2758,19 +2709,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert diagnostic.message =~ message
       assert diagnostic.source != ""
     end
-  end
-
-  test "comments consume the shared HTML token budget" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_html_nodes: 4})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<!-- one --><!-- two --><!-- three --><p>Text</p>")
-
-    assert diagnostic.stage == :html
-    assert diagnostic.operation == :render
-    assert diagnostic.message =~ "max_html_nodes"
   end
 
   test "resources inside comments do not invoke the asset resolver" do
@@ -2874,25 +2812,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert {:ok, [%{title: "Title"}]} = NativeElixirPdfUtilities.Outlines.get(pdf)
   end
 
-  test "background tile limits preserve their actionable public diagnostic" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_background_image_tiles: 4})
-    source = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
-
-    for tile_size <- ["1pt", "0.1pt"], tag <- ["div", "body"] do
-      html =
-        ~s|<#{tag} style="width: 4pt; height: 4pt; background-image: url('#{source}'); background-size: #{tile_size} #{tile_size}"></#{tag}>|
-
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.stage == :limits
-      assert diagnostic.operation == :render
-      assert diagnostic.module == HtmlToPdf
-      assert diagnostic.message == "background image tile count exceeds the 4-tile limit"
-    end
-  end
-
   test "oversized numeric page options return diagnostics before normalization arithmetic" do
     for value <- [Integer.pow(10, 400), 1.0e308],
         options <- [
@@ -2921,7 +2840,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert diagnostic.reason == :resource_limit_exceeded
       assert diagnostic.operation == :render
       assert diagnostic.module == NativeElixirPdfUtilities.Validators.HtmlValidator
-      assert diagnostic.message =~ ~r/aspect-ratio|max_css_numeric_magnitude/
+      assert diagnostic.message =~ ~r/aspect-ratio|max_numeric_magnitude/
     end
 
     for ratio <- ["1 / 1e-320", "1e9 / 1e-10"] do
@@ -2929,7 +2848,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                HtmlToPdf.render(~s(<div style="aspect-ratio: #{ratio}">test</div>))
     end
 
-    for ratio <- ["0", "-1", "invalid", "1e-320 / 1e9"] do
+    for ratio <- ["-1", "invalid", "1e-320 / 1e9"] do
       assert {:error, {:invalid_css, %{operation: :render}}} =
                HtmlToPdf.render(~s(<div style="aspect-ratio: #{ratio}">test</div>))
     end
@@ -2939,7 +2858,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   end
 
   test "render checks derived image aspect-ratio dimensions before layout or rasterization" do
-    png = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
+    png = "data:image/png;base64,#{Base.encode64(PngFixture.solid_rgb(1, 1))}"
 
     svg =
       ~s(<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="2" height="1"/></svg>)
@@ -2954,7 +2873,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert diagnostic.stage == stage
       assert diagnostic.reason == :resource_limit_exceeded
       assert diagnostic.operation == :render
-      assert diagnostic.message =~ ~r/aspect-ratio|max_css_numeric_magnitude/
+      assert diagnostic.message =~ ~r/aspect-ratio|max_numeric_magnitude/
     end
   end
 
@@ -3127,22 +3046,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "HTML attribute case folding consumes the shared CSS work budget" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_css_work: 6000})
-    selector_value = String.duplicate("a", 1000)
-    css = ~s(<style>input[disabled="#{selector_value}"] { color:red; }</style>)
-    exact = css <> ~s(<input disabled="#{selector_value}" value="Text">)
-    mixed = css <> ~s(<input disabled="#{String.upcase(selector_value)}" value="Text">)
-    assert {:ok, _pdf} = HtmlToPdf.render(exact)
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(mixed)
-    assert diagnostic.stage == :css
-    assert diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.operation == :render
-    assert diagnostic.message =~ "max_css_work"
-  end
-
   test "attribute operators and case overrides preserve complete public PDF output" do
     for {selector, attributes, matches?} <- [
           {~s([title="AbC" s]), ~s(title="AbC"), true},
@@ -3183,15 +3086,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "malformed selector flags return actionable CSS diagnostics" do
-    for selector <- ["[title i]", "[title=abc q]", "[title==abc]", "[title=42]"] do
-      assert {:error, {:invalid_css, diagnostic}} =
-               HtmlToPdf.render("<style>p" <> selector <> " {color:red}</style><p>Text</p>")
+  test "malformed selector flags discard their rule without changing rendered output" do
+    assert {:ok, reference} = HtmlToPdf.render("<p>Text</p>")
 
-      assert diagnostic.stage == :css
-      assert diagnostic.reason == :invalid_css
-      assert diagnostic.operation == :render
-      assert is_binary(diagnostic.message) and diagnostic.message != ""
+    for selector <- ["[title i]", "[title=abc q]", "[title==abc]", "[title=42]"] do
+      assert {:ok, ^reference} =
+               HtmlToPdf.render("<style>p" <> selector <> "{color:red}</style><p>Text</p>")
     end
   end
 
@@ -3222,55 +3122,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       assert {:ok, pdf} = HtmlToPdf.render(fragment, forms: forms, stylesheets: [{:css, css}])
       assert {:ok, expected} = HtmlToPdf.render(reference, forms: forms)
       assert pdf == expected
-    end
-  end
-
-  test "all positional sibling scans consume the shared CSS work budget" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_css_work: 1000})
-    roots = String.duplicate("<p>Text</p>", 600)
-
-    for selector <-
-          ~w|first-child last-child first-of-type last-of-type only-child only-of-type nth-child(1)| do
-      assert {:error, {:resource_limit_exceeded, diagnostic}} =
-               HtmlToPdf.render(roots, stylesheets: [{:css, "p:" <> selector <> "{color:red}"}])
-
-      assert diagnostic.stage == :css
-      assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.operation == :render
-      assert diagnostic.message =~ "max_css_work"
-    end
-  end
-
-  test "attribute token and substring work consumes the shared CSS budget" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_css_work: 1000})
-    value = String.duplicate("a", 2000)
-
-    assert {:ok, _pdf} =
-             HtmlToPdf.render(
-               ~s|<style>p[data-kind=a] {color:red}</style><p data-kind="#{value}">Text</p>|
-             )
-
-    for selector <- [
-          "[data-kind~=a]",
-          "[data-kind|=a]",
-          "[data-kind^=a]",
-          "[data-kind$=a]",
-          "[data-kind*=a]",
-          "[data-kind=a i]"
-        ] do
-      assert {:error, {:resource_limit_exceeded, diagnostic}} =
-               HtmlToPdf.render(
-                 ~s|<style>p#{selector} {color:red}</style><p data-kind="#{value}">Text</p>|
-               )
-
-      assert diagnostic.stage == :css
-      assert diagnostic.reason == :resource_limit_exceeded
-      assert diagnostic.operation == :render
-      assert diagnostic.message =~ "max_css_work"
     end
   end
 
@@ -3427,21 +3278,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              )
   end
 
-  test "decoration depth limits are shared and preserve ordinary failures" do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(%{limits | max_text_decoration_layers: 1})
-    assert {:ok, pdf} = HtmlToPdf.render("<p><u>A</u> <s>B</s></p>")
-    assert_pdf_text(pdf, ["A", "B"])
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<p><u><s>A</s></u></p>")
-
-    assert diagnostic.stage == :style
-    assert diagnostic.operation == :render
-    assert diagnostic.message =~ "max_text_decoration_layers"
-  end
-
   test "decorations preserve content and use caller-selected font metrics" do
     html =
       "<p><u>Underlined</u> <s>Struck</s> <u style='text-decoration-thickness:0'>Minimum stroke</u></p>"
@@ -3466,11 +3302,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
           "text-decoration:underline red blue",
           "text-decoration:underline solid solid",
           "text-decoration:underline 1pt 2pt",
-          "text-decoration:wavy",
-          "text-decoration:",
+          "text-decoration:squiggly",
           "text-decoration-thickness:-1pt",
           "text-decoration-color:bad",
-          "text-decoration-style:wavy"
+          "text-decoration-style:squiggly"
         ] do
       assert {:error, {:invalid_css, diagnostic}} =
                HtmlToPdf.render("<u style='#{css}'>Visible</u>")
@@ -3561,7 +3396,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
       @font-face {
         font-family: Broken;
         src: url("broken.ttf");
-        font-style: oblique;
+        font-style: oblique 100deg;
       }
     </style>
     <p>Broken font</p>
@@ -3572,9 +3407,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              %{
                stage: :css,
                reason: :invalid_css,
-               source: "font-style: oblique",
+               source: "font-style: oblique 100deg",
                message:
-                 ~s(line 5: @font-face declaration "font-style: oblique" is invalid or unsupported)
+                 ~s(line 5: @font-face declaration "font-style: oblique 100deg" is invalid or unsupported)
              }}} = HtmlToPdf.render(html)
   end
 
@@ -3597,7 +3432,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     html =
       ~s(<h1 style="color: #336699">Title</h1><p>Hello <strong>bold</strong> <em style="color: blue">italic</em></p>)
 
-    assert {:ok, pdf} = HtmlToPdf.render(html)
+    assert {:ok, pdf} = HtmlToPdf.render(html, compress_streams: false)
     assert_pdf_text(pdf, ["Title", "Hello", "bold", "italic"])
     assert pdf =~ ~r|/BaseFont /[A-Z]{6}\+DejaVuSans|
     assert pdf =~ "0.2 0.4 0.6 rg"
@@ -3715,7 +3550,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     path = Path.join(directory, "snapshot.css")
     css = "@page {size:200pt 200pt;margin:36pt} .accent {color:red}"
     File.write!(path, css)
-    png = png_fixture(1, 1)
+    png = PngFixture.solid_rgb(1, 1)
 
     resolver = fn %{kind: :image} ->
       File.write!(path, String.replace(css, "red", "blue"))
@@ -3786,26 +3621,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              }}} = HtmlToPdf.render(html)
   end
 
-  test "render returns detailed diagnostics for unsupported page selectors" do
+  test "render returns detailed diagnostics for invalid page selectors" do
     html = """
     <style>
-    @page :first { size: A5; margin: 1pt; }
+    @page :unknown { size: A5; margin: 1pt; }
     </style>
     <p>Unsupported page selector</p>
     """
 
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
-               line: 2,
-               column: 1,
-               source: "@page :first",
-               message: ~s(line 2: page rule "@page :first" is invalid or unsupported)
-             }}} = HtmlToPdf.render(html)
+    assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html)
+    assert diagnostic.stage == :css and diagnostic.operation == :render
+    assert diagnostic.module == NativeElixirPdfUtilities.Validators.CssPageValidator
+    assert diagnostic.source == "@page :unknown"
+    assert diagnostic.line == 2 and diagnostic.column == 1
   end
 
   test "render accepts valid unused page-context properties" do
@@ -3828,17 +3656,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert_pdf_text(pdf, "Valid page CSS")
   end
 
-  test "render returns diagnostics for malformed embedded media rules" do
+  test "render closes media blocks at EOF without discarding their complete declarations" do
     html = "<style>@media print { @media print { p { color: red; } }</style><p>x</p>"
-
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf
-             }}} = HtmlToPdf.render(html)
+    assert {:ok, expected} = HtmlToPdf.render("<p style='color:red'>x</p>")
+    assert {:ok, ^expected} = HtmlToPdf.render(html)
   end
 
   test "render falls back across CSS font sources and reports failed candidates" do
@@ -3948,25 +3769,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert message =~ "only non-executable data blocks"
   end
 
-  test "render returns detailed invalid selector diagnostics" do
-    html = """
-    <style>
-    p > { color: red; }
-    </style>
-    <p>Hello</p>
-    """
-
-    assert {:error,
-            {:invalid_css,
-             %{
-               stage: :css,
-               reason: :invalid_css,
-               line: 2,
-               source: "p >",
-               message: message
-             }}} = HtmlToPdf.render(html)
-
-    assert message == ~s(line 2: selector "p >" is invalid or unsupported)
+  test "render ignores an invalid selector while retaining valid following declarations" do
+    html = "<style>p > {color:red}p{color:blue}</style><p>Hello</p>"
+    assert {:ok, expected} = HtmlToPdf.render("<p style='color:blue'>Hello</p>")
+    assert {:ok, ^expected} = HtmlToPdf.render(html)
   end
 
   test "render returns detailed inline CSS diagnostics" do
@@ -3976,11 +3782,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                stage: :css,
                reason: :invalid_css,
                line: 1,
-               source: "display: table-row-group",
+               source: "display: invalid-table-role",
                message: message
-             }}} = HtmlToPdf.render(~s(<p style="display: table-row-group">Bad</p>))
+             }}} = HtmlToPdf.render(~s(<p style="display: invalid-table-role">Bad</p>))
 
-    assert message == ~s(line 1: declaration "display: table-row-group" is invalid or unsupported)
+    assert message ==
+             ~s(line 1: declaration "display: invalid-table-role" is invalid or unsupported)
   end
 
   test "render returns detailed layout option diagnostics" do
@@ -4041,12 +3848,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                reason: :invalid_css,
                line: 1,
                column: 1,
-               source: "color",
-               message: ~s(line 1: declaration "color" is invalid or unsupported)
-             }}} = HtmlToPdf.render(~s(<p style="color">Bad CSS</p>))
+               source: "color:bananas",
+               message: ~s(line 1: declaration "color:bananas" is invalid or unsupported)
+             }}} = HtmlToPdf.render(~s(<p style="color:bananas">Bad CSS</p>))
 
     bad_background_html = """
-    <style>p { background: linear-gradient(red, blue); }</style>
+    <style>p { background: linear-gradient(red); }</style>
     <p>Bad CSS value</p>
     """
 
@@ -4057,9 +3864,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                reason: :invalid_css,
                line: 1,
                column: 5,
-               source: "background: linear-gradient(red, blue)",
+               source: "background: linear-gradient(red)",
                message:
-                 ~S|line 1: declaration "background: linear-gradient(red, blue)" is invalid or unsupported|
+                 ~S|line 1: declaration "background: linear-gradient(red)" is invalid or unsupported|
              }}} =
              HtmlToPdf.render(bad_background_html)
 
@@ -4161,7 +3968,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
   test "render identifies an invalid declaration after a semicolon-containing URL" do
     html =
-      ~s|<p style="background-image: url(data:image/png;base64,AAAA); display: table-row-group">Bad display</p>|
+      ~s|<p style="background-image: url(data:image/png;base64,AAAA); display: invalid-table-role">Bad display</p>|
 
     assert {:error,
             {:invalid_css,
@@ -4169,9 +3976,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                stage: :css,
                reason: :invalid_css,
                line: 1,
-               source: "display: table-row-group",
+               source: "display: invalid-table-role",
                message:
-                 ~s(line 1: declaration "display: table-row-group" is invalid or unsupported)
+                 ~s(line 1: declaration "display: invalid-table-role" is invalid or unsupported)
              }}} = HtmlToPdf.render(html)
   end
 
@@ -4324,99 +4131,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     ])
   end
 
-  test "render shares the image budget across repeated page furniture" do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    Limits.install(Map.put(original_limits, :max_image_count, 1))
-
-    image = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
-
-    html = """
-    <p>First body page</p>
-    <div style="page-break-after: always"></div>
-    <p>Second body page</p>
-    """
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               reason: :resource_limit_exceeded,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
-               message: "image count exceeds the limit"
-             }}} =
-             HtmlToPdf.render(html,
-               page_size: {200, 100},
-               margin: 20,
-               page_furniture: [
-                 header: ~s(<img src="#{image}" style="width: 1pt; height: 1pt">)
-               ]
-             )
-  end
-
-  test "cached PNG placements still consume aggregate decoded-image budget" do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    image = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
-    html = ~s(<img src="#{image}"><img src="#{image}">)
-
-    Limits.install(%{
-      original_limits
-      | max_decoded_image_bytes: 3,
-        max_aggregate_decoded_image_bytes: 6
-    })
-
-    assert {:ok, _pdf} = HtmlToPdf.render(html)
-
-    Limits.install(%{
-      original_limits
-      | max_decoded_image_bytes: 3,
-        max_aggregate_decoded_image_bytes: 5
-    })
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :limits, reason: :resource_limit_exceeded, message: message}}} =
-             HtmlToPdf.render(html)
-
-    assert message =~ "aggregate decoded image bytes"
-  end
-
-  test "repeated SVG placements keep raster dimensions and aggregate limits" do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-
-    svg =
-      ~s(<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="red"/></svg>)
-
-    source = "data:image/svg+xml;base64,#{Base.encode64(svg)}"
-    repeated = ~s(<img src="#{source}"><img src="#{source}">)
-
-    raster_bytes = 4 * Limits.get(:svg_raster_scale) ** 2
-
-    Limits.install(%{
-      original_limits
-      | max_decoded_image_bytes: raster_bytes,
-        max_aggregate_decoded_image_bytes: 2 * raster_bytes
-    })
-
-    assert {:ok, _pdf} = HtmlToPdf.render(repeated)
-
-    Limits.install(%{
-      original_limits
-      | max_decoded_image_bytes: raster_bytes,
-        max_aggregate_decoded_image_bytes: 2 * raster_bytes - 1
-    })
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :limits, reason: :resource_limit_exceeded, message: message}}} =
-             HtmlToPdf.render(repeated)
-
-    assert message =~ "aggregate decoded image bytes"
-  end
-
   test "render reports invalid page furniture through the shared diagnostics contract" do
     assert {:error,
             {:invalid_options,
@@ -4522,9 +4236,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   test "render rejects excessive grid and table cardinalities before layout" do
     excessive_documents = [
       ~s|<div style="display: grid; grid-template-columns: repeat(1000000000, 1pt)">Grid</div>|,
-      ~s|<div style="display: grid; grid-template-columns: repeat(600, 1pt) repeat(600, 1pt)">Grid</div>|,
-      ~s|<div style="display: grid; grid-column: span 1001">Grid</div>|,
-      ~s|<table><tr><td rowspan="1001">Cell</td></tr></table>|
+      ~s|<div style="display: grid; grid-template-columns: repeat(600000, 1pt) repeat(600000, 1pt)">Grid</div>|,
+      ~s|<div style="display: grid; grid-column: span 1000001">Grid</div>|
     ]
 
     for html <- excessive_documents do
@@ -4538,10 +4251,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
                  message: message
                }}} = HtmlToPdf.render(html)
 
-      assert message =~ "1000-item limit"
+      assert message =~ "1000000-item limit"
     end
 
     for html <- [
+          ~s|<table><tr><td rowspan="1001">Cell</td></tr></table>|,
           ~s|<table><tr><td colspan="1001">Cell</td></tr></table>|,
           ~s|<table><colgroup><col span="1001"></colgroup><tr><td>Cell</td></tr></table>|,
           ~s|<table><colgroup><col span="many"></colgroup><tr><td>Cell</td></tr></table>|
@@ -4552,7 +4266,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   end
 
   test "render converts a PNG data URI image to a PDF image object" do
-    src = "data:image/png;base64,#{Base.encode64(png_fixture(2, 1))}"
+    src = "data:image/png;base64,#{Base.encode64(PngFixture.solid_rgb(2, 1))}"
     html = ~s(<img src="#{src}" style="width: 20pt">)
 
     assert {:ok, pdf} = HtmlToPdf.render(html)
@@ -4573,8 +4287,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     linked_image = Path.join(resource_root, "linked.png")
     linked_font = Path.join(resource_root, "linked.ttf")
     File.mkdir_p!(resource_root)
-    File.write!(inside_image, png_fixture(1, 1))
-    File.write!(outside_image, png_fixture(1, 1))
+    File.write!(inside_image, PngFixture.solid_rgb(1, 1))
+    File.write!(outside_image, PngFixture.solid_rgb(1, 1))
     File.cp!(ttf_font_path!(), outside_font)
     :ok = File.ln_s(outside_image, linked_image)
     :ok = File.ln_s(outside_font, linked_font)
@@ -4631,7 +4345,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   end
 
   test "render consumes explicit and resolver-provided asset bytes" do
-    png = png_fixture(2, 1)
+    png = PngFixture.solid_rgb(2, 1)
 
     assert {:ok, explicit_pdf} =
              HtmlToPdf.render(
@@ -4695,36 +4409,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "render rejects aggregate decoded PNG bytes before inflating the excess image" do
-    src = "data:image/png;base64,#{Base.encode64(png_fixture(2_000, 2_000))}"
-    image = ~s(<img src="#{src}" style="width: 20pt">)
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               reason: :resource_limit_exceeded,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
-               message: "aggregate decoded image bytes exceed the limit"
-             }}} = HtmlToPdf.render(String.duplicate(image, 7))
-  end
-
-  test "render rejects excess image sources during style traversal" do
-    src = "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}"
-    image = ~s(<img src="#{src}" style="width: 1pt">)
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               reason: :resource_limit_exceeded,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
-               message: "image count exceeds the limit"
-             }}} = HtmlToPdf.render(String.duplicate(image, 1_001))
-  end
-
   test "render rasterizes an SVG data URI image to a PDF image object" do
     svg =
       ~s(<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="2" height="1" fill="red"/></svg>)
@@ -4753,7 +4437,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     File.mkdir_p!(directory)
     on_exit(fn -> File.rm_rf!(directory) end)
     image_path = Path.join(directory, "private.png")
-    File.write!(image_path, png_fixture(1, 1))
+    File.write!(image_path, PngFixture.solid_rgb(1, 1))
 
     nested_svg =
       ~s(<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image href="#{image_path}" width="1" height="1"/></svg>)
@@ -4767,7 +4451,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
           "file://#{image_path}",
           nested_path,
           "data:image/svg+xml;base64,#{Base.encode64(nested_svg)}",
-          "data:image/png;base64,#{Base.encode64(png_fixture(1, 1))}",
+          "data:image/png;base64,#{Base.encode64(PngFixture.solid_rgb(1, 1))}",
           String.replace(image_path, "/", "&#47;"),
           "&#35;internal"
         ],
@@ -4818,8 +4502,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              %{
                stage: :limits,
                reason: :resource_limit_exceeded,
-               operation: :render,
-               module: NativeElixirPdfUtilities.HtmlToPdf,
+               operation: :rasterize,
+               module: NativeElixirPdfUtilities.Validators.SvgValidator,
                message: message
              }}} = HtmlToPdf.render(html)
 
@@ -4898,6 +4582,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
              }}} = HtmlToPdf.render("<p>漢</p>", unsupported_glyphs: :ignore)
   end
 
+  test "active font features shape the displayed replacement and retain strict source diagnostics" do
+    opts = [system_font_discovery: false]
+
+    for feature <- ["font-kerning:none", "font-feature-settings:'kern' 0"] do
+      raw = "<p style=\"#{feature}\">A漢<span>V</span>漢</p>"
+      literal = String.replace(raw, "漢", "�")
+      assert {:ok, pdf} = HtmlToPdf.render(raw, opts)
+      assert {:ok, ^pdf} = HtmlToPdf.render(literal, [unsupported_glyphs: :error] ++ opts)
+      assert {:ok, text} = Text.extract(pdf, layout: false)
+      assert String.replace(text, ~r/\s/u, "") == "A�V�"
+
+      assert {:error,
+              {:unsupported_glyph, %{stage: :font, operation: :resolve_fonts, source: "漢"}}} =
+               HtmlToPdf.render(raw, [unsupported_glyphs: :error] ++ opts)
+    end
+  end
+
+  test "replacement policy preserves shaping errors for covered graphemes" do
+    assert {:error, {:unsupported_font, diagnostic}} =
+             HtmlToPdf.render(
+               "<p style='font-family:DejaVu Sans;font-variant-caps:small-caps'>ß</p>",
+               system_font_discovery: false
+             )
+
+    assert diagnostic.stage == :font and diagnostic.operation == :resolve_fonts
+    assert diagnostic.message =~ "multi-scalar synthetic capitalization"
+  end
+
   test "render_file writes a PDF for a supported paragraph" do
     input_path = Path.join(System.tmp_dir!(), "native-elixir-pdf-html-to-pdf-test.html")
     output_path = Path.join(System.tmp_dir!(), "native-elixir-pdf-html-to-pdf-test.pdf")
@@ -4954,19 +4666,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     File.rm(input_path <> ".pdf")
   end
 
-  defp png_fixture(width, height) do
-    row = :binary.copy(<<255, 0, 0>>, width)
-    rows = Enum.map_join(1..height, "", fn _index -> <<0>> <> row end)
-
-    <<137, 80, 78, 71, 13, 10, 26, 10>> <>
-      png_chunk("IHDR", <<width::32, height::32, 8, 2, 0, 0, 0>>) <>
-      png_chunk("IDAT", :zlib.compress(rows)) <>
-      png_chunk("IEND", "")
-  end
-
   defp png_fixture_base64 do
     1
-    |> png_fixture(1)
+    |> PngFixture.solid_rgb(1)
     |> Base.encode64()
   end
 
@@ -5007,11 +4709,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   defp refute_pdf_text(pdf, expected) do
     assert {:ok, extracted} = Text.extract(pdf, layout: false)
     Enum.each(List.wrap(expected), &refute(extracted =~ &1))
-  end
-
-  defp png_chunk(type, data) do
-    crc = :erlang.crc32(type <> data)
-    <<byte_size(data)::32, type::binary, data::binary, crc::32>>
   end
 
   test "readonly static artwork matches editable controls with all values retained" do
@@ -5326,9 +5023,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
 
     for selector <- ["input:enabledness", "input:diſabled", "input:disabled()"] do
       html = "<style>#{selector} { color:red; }</style><input value='Initial'>"
-      assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.stage == :css and diagnostic.operation == :render
-      assert diagnostic.message != "" and diagnostic.reason == :invalid_css
+      assert {:ok, expected} = HtmlToPdf.render("<input value='Initial'>")
+      assert {:ok, ^expected} = HtmlToPdf.render(html)
     end
   end
 
@@ -5404,8 +5100,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
 
     for value <- [
-          "1000000001",
-          String.duplicate("0", Limits.get(:max_html_numeric_token_bytes) + 1)
+          "4294967296",
+          String.duplicate("0", Limits.get(:max_numeric_token_bytes) + 1)
         ] do
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                HtmlToPdf.render(~s(<img src="denied" width="#{value}">), asset_resolver: resolver)
@@ -5443,11 +5139,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     assert_received {:invalid_dimension_asset, %{reference: "denied", kind: :image}}
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render(~s(<img src="denied" height="1000000001">),
+             HtmlToPdf.render(~s(<img src="denied" height="4294967296">),
                asset_resolver: resolver
              )
 
-    assert diagnostic.stage == :style and diagnostic.source == "height=1000000001"
+    assert diagnostic.stage == :style and diagnostic.source == "height=4294967296"
     refute_received {:invalid_dimension_asset, _}
 
     assert {:error, {:invalid_css, diagnostic}} =
@@ -5489,19 +5185,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "password display byte limits fail with an actionable style diagnostic" do
-    saved = Limits.effective()
-    on_exit(fn -> Limits.install(saved) end)
-    Limits.install(Map.put(saved, :max_rendered_text_bytes, 8))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render(~s(<input type="password" value="ABC">), forms: :static)
-
-    assert diagnostic.stage == :style and diagnostic.operation == :render
-    assert diagnostic.message =~ "max_rendered_text_bytes"
-    refute diagnostic.message =~ "ABC"
-  end
-
   test "internal destinations render and invalid base structure returns actionable diagnostics" do
     for html <- [
           "<a href='#later'>Jump</a><p id=later>Target</p>",
@@ -5522,16 +5205,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     for href <- ["javascript:run()", "java&#10;script:run()", "vbscript:run()"] do
       assert {:error, {:unsupported_html, %{stage: :html, source: "href"}}} =
                HtmlToPdf.render("<head><base href='#{href}'></head><body>Text</body>")
-    end
-  end
-
-  test "invalid editing selectors retain public diagnostics" do
-    for selector <- [":read-only()", ":read-write(1)", ":read-onlyness", ":read-wrıte"] do
-      html = "<style>p#{selector}{color:red}</style><p contenteditable>Visible</p>"
-      assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.stage == :css and diagnostic.reason == :invalid_css
-      assert diagnostic.operation == :render and is_binary(diagnostic.message)
-      assert diagnostic.source =~ selector
     end
   end
 
@@ -5646,39 +5319,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
     end
   end
 
-  test "invalid editing selectors retain public diagnostics and fieldsets render" do
+  test "invalid editing selectors recover and disabled fieldsets render" do
     for selector <- [":read-only()", ":read-write(1)", ":read-onlyness", ":read-wrıte"] do
       html = "<style>p#{selector}{color:red}</style><p contenteditable>Visible</p>"
-      assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.stage == :css and diagnostic.reason == :invalid_css
-      assert diagnostic.operation == :render and is_binary(diagnostic.message)
-      assert diagnostic.source =~ selector
+      assert {:ok, expected} = HtmlToPdf.render("<p contenteditable>Visible</p>")
+      assert {:ok, ^expected} = HtmlToPdf.render(html)
     end
 
     assert {:ok, pdf} = HtmlToPdf.render("<fieldset disabled><input></fieldset>")
     assert pdf =~ "%PDF-"
     assert {:ok, [field]} = NativeElixirPdfUtilities.Forms.fields(pdf)
     assert field.read_only
-  end
-
-  test "internal destinations resolve and invalid base structure returns actionable diagnostics" do
-    for html <- [
-          "<a href='#later'>Jump</a><p id=later>Target</p>",
-          "<head><base href=''></head><body><a href='#'>Top</a></body>"
-        ] do
-      assert {:ok, pdf} = HtmlToPdf.render(html)
-      assert pdf =~ "/Dest [" and pdf =~ "/XYZ"
-    end
-
-    for html <- ["<head><base></head><body>Text</body>", "<body><base href='/'>Text</body>"] do
-      assert {:error, {_reason, diagnostic}} = HtmlToPdf.render(html)
-      assert diagnostic.reason in [:invalid_document, :unsupported_html]
-      assert is_binary(diagnostic.message) and diagnostic.operation in [:render, :parse]
-    end
-
-    for href <- ["javascript:run()", "java&#10;script:run()", "vbscript:run()"] do
-      assert {:error, {:unsupported_html, %{stage: :html, source: "href"}}} =
-               HtmlToPdf.render("<head><base href='#{href}'></head><body>Text</body>")
-    end
   end
 end

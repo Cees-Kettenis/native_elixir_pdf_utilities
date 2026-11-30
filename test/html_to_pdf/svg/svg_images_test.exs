@@ -8,7 +8,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgImagesTest do
   alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
   alias NativeElixirPdfUtilities.HtmlToPdf.{ResourceContext, SvgRasterizer}
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
-  alias NativeElixirPdfUtilities.TestSupport.PngFixture
+  alias NativeElixirPdfUtilities.TestSupport.{JpegFixture, PngFixture, SvgPublicWorkflow}
 
   setup do
     limits = Limits.effective()
@@ -31,6 +31,63 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgImagesTest do
 
     File.write!(Path.join(dir, "nested/paint.png"), png)
     %{dir: dir, png: png, limits: limits}
+  end
+
+  test "selected SVG data-URI failures preserve their source-budget diagnostic" do
+    alias NativeElixirPdfUtilities.Validators.SvgImageValidator
+
+    image = %{
+      type: :element,
+      namespace: :svg,
+      style: %{},
+      tag: "image",
+      attributes: %{"href" => "data:image/png;base64,AAAA", "width" => "2", "height" => "2"},
+      children: []
+    }
+
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 3))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgImageValidator.prepare_tree(image, HtmlValidator.new_image_budget(), [], [])
+
+    assert diagnostic.stage == :limits and diagnostic.message =~ "image source"
+  end
+
+  test "a standalone SVG resource keeps its byte ceiling without an aggregate image counter" do
+    alias NativeElixirPdfUtilities.Validators.SvgImageValidator
+
+    image = %{
+      type: :element,
+      namespace: :svg,
+      style: %{},
+      tag: "image",
+      attributes: %{"href" => "art.png", "width" => "2", "height" => "2"},
+      children: []
+    }
+
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 3))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgImageValidator.prepare_tree(
+               image,
+               nil,
+               [assets: %{"art.png" => {:bytes, "1234"}}],
+               []
+             )
+
+    assert diagnostic.source == "art.png" and diagnostic.message =~ "max_input_bytes"
+  end
+
+  test "prepared SVG resource descriptors enforce the shared source allowance" do
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 3))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             NativeElixirPdfUtilities.Validators.SvgImageValidator.validate_descriptors(%{
+               "svg-resource:oversize" => %{data: "1234", media_type: "image/png"}
+             })
+
+    assert diagnostic.stage == :limits and diagnostic.source == "svg-resource:oversize"
+    assert diagnostic.message =~ "max_input_bytes"
   end
 
   test("unused definitions and display none never call the root resolver", %{png: png}) do
@@ -225,6 +282,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgImagesTest do
     end
   end
 
+  test "embedded JPEGs obey the source dimension limit even in a smaller SVG", %{
+    limits: limits,
+    png: png
+  } do
+    Limits.install(%{limits | max_raster_dimension: 8})
+    html = "<svg width='4' height='2'><image href='photo' width='4' height='2'/></svg>"
+
+    for {width, height} <- [{9, 8}, {8, 9}] do
+      jpeg = JpegFixture.baseline(width, height)
+
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               HtmlToPdf.render(html, assets: %{"photo" => {:bytes, jpeg}})
+
+      assert diagnostic.stage == :style
+      assert diagnostic.message =~ "max_raster_dimension"
+    end
+
+    for bytes <- [JpegFixture.baseline(8, 8), png] do
+      assert {:ok, pdf} = HtmlToPdf.render(html, assets: %{"photo" => {:bytes, bytes}})
+      assert :ok = SvgPublicWorkflow.assert_image(pdf)
+    end
+  end
+
   test "JPEG resources and invalid selected JPEGs use the shared diagnostic contract" do
     jpeg =
       File.read!(Paths.fixture("html_to_pdf/browser_parity/assets/embedded-neutral.jpg"))
@@ -379,7 +459,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgImagesTest do
       "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'><foreignObject width='4' height='2'><div xmlns='http://www.w3.org/1999/xhtml'><img src='paint.png' width='2' height='1'/></div></foreignObject></svg>"
     )
 
-    Limits.install(Map.put(limits, :max_aggregate_decoded_image_bytes, 10))
+    Limits.install(Map.put(limits, :max_decoded_bytes, 10))
 
     assert {:error, {:unsupported_html, diagnostic}} =
              HtmlToPdf.render(

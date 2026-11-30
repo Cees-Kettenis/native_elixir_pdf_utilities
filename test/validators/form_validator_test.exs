@@ -1,4 +1,372 @@
 defmodule NativeElixirPdfUtilities.FormValidatorTest do
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf}
+  alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+  alias NativeElixirPdfUtilities.Pdf.{Reader, IncrementalWriter}
+  alias NativeElixirPdfUtilities.Validators.{FormValidator, HtmlFormValidator}
+
+  test "HTML fields reject reserved radio states, duplicate choices and repeated furniture" do
+    for html <- [
+          "<input type='radio' value='Off'>",
+          "<input type='radio' value=''>",
+          "<select><option value='a'>A</option><option value='a'>B</option></select>"
+        ] do
+      assert {:error, {:invalid_form, %{stage: :forms}}} = HtmlToPdf.render("<div>#{html}</div>")
+    end
+
+    control = %{
+      id: make_ref(),
+      order: [0],
+      tag: "input",
+      attributes: %{},
+      children: [],
+      initial_state: %{owner: nil, checked: false, disabled: false, value: ""}
+    }
+
+    page = %{size: {200, 200}, boxes: [%{form_control: control}]}
+
+    assert {:error, {:unsupported_form, %{message: message}}} =
+             HtmlFormValidator.prepare([page, page], [])
+
+    assert message =~ "repeat"
+
+    assert {:ok, pdf} =
+             HtmlToPdf.render("<p>No control</p><div style='break-before:page'><input></div>")
+
+    assert {:ok, [%{name: "TEXT_2_1"}]} = Forms.fields(pdf)
+  end
+
+  test "low-level writer rejects missing or malformed initial HTML control state" do
+    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+
+    box = %{
+      type: :rect,
+      x: 10,
+      y: 10,
+      width: 20,
+      height: 20,
+      fill_color: nil,
+      stroke_color: {0, 0, 0},
+      stroke_width: 1,
+      border_radius: 0
+    }
+
+    control = %{id: make_ref(), order: [0], tag: "input", attributes: %{}, children: []}
+
+    for state <- [
+          :missing,
+          %{},
+          %{checked: false, owner: nil},
+          %{checked: false, owner: nil, disabled: "yes"},
+          %{checked: "yes", owner: nil, disabled: false},
+          %{checked: false, owner: "form", disabled: false}
+        ],
+        mode <- [:static, :interactive] do
+      control = if state == :missing, do: control, else: Map.put(control, :initial_state, state)
+      page = %{size: {200, 200}, boxes: [Map.put(box, :form_control, control)]}
+      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], forms: mode)
+      assert diagnostic.stage == :forms and diagnostic.reason == :invalid_form
+      assert diagnostic.source == "initial_state"
+      assert diagnostic.operation == :write_pdf
+      assert diagnostic.message =~ "validated initial"
+    end
+
+    for selection <- [
+          :missing,
+          %{},
+          %{choices: "wrong", value: nil},
+          %{choices: [], value: 42},
+          %{choices: [%{}], value: nil},
+          %{choices: [%{value: "a", label: nil, selected: true}], value: "a"},
+          %{choices: [%{value: "a", label: "A", selected: "yes"}], value: "a"}
+        ] do
+      state = %{checked: false, owner: nil, disabled: false}
+      state = if selection == :missing, do: state, else: Map.put(state, :selection, selection)
+      control = %{control | tag: "select"} |> Map.put(:initial_state, state)
+      page = %{size: {200, 200}, boxes: [Map.put(box, :form_control, control)]}
+      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], [])
+      assert diagnostic.stage == :forms and diagnostic.source == "initial_state"
+      assert diagnostic.operation == :write_pdf
+      assert diagnostic.message =~ "selection state"
+    end
+  end
+
+  test "transported HTML controls diagnose unsupported field kinds in both form modes" do
+    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+
+    box = %{
+      type: :rect,
+      x: 0,
+      y: 0,
+      width: 20,
+      height: 20,
+      fill_color: nil,
+      stroke_color: {0, 0, 0},
+      stroke_width: 1,
+      border_radius: 0
+    }
+
+    control = %{
+      id: make_ref(),
+      order: [0],
+      tag: "input",
+      children: [],
+      initial_state: %{owner: nil, checked: false, disabled: false, value: ""}
+    }
+
+    for type <- ~w(date range color file image button submit reset hidden),
+        mode <- [:static, :interactive] do
+      page = %{
+        size: {100, 100},
+        boxes: [Map.put(box, :form_control, Map.put(control, :attributes, %{"type" => type}))]
+      }
+
+      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], forms: mode)
+      assert diagnostic.stage == :forms and diagnostic.operation == :write_pdf
+      assert diagnostic.source == "initial_state" and diagnostic.message =~ "validated initial"
+    end
+  end
+
+  test "flatten follows each page's annotation order across nested fields and repeated widgets" do
+    for {rect, selected} <- [
+          {[10, 10, 60, 60], :all},
+          {[10, 10, 60, 60], ["group.blue", "group.red"]},
+          {[60, 10, 85, 60], ["group.red"]},
+          {[60, 10, 85, 60], ["group.blue"]}
+        ] do
+      pdf = overlapping_widgets_pdf(rect)
+      {:ok, context} = Reader.read_validated(pdf)
+      {:ok, form} = FormValidator.inspect_document(context)
+      fields = Enum.filter(form.fields, &(selected == :all or &1.name in selected))
+      widgets = fields |> Enum.flat_map(& &1.widgets) |> Map.new(&{&1.ref, &1})
+
+      assert {:ok, placements} = FormValidator.prepare_flatten(context, fields)
+
+      expected =
+        Enum.flat_map(context.pages, fn page ->
+          {:ok, annots} = Reader.resolve(context.document, page.dictionary["Annots"])
+          Enum.filter(annots, &Map.has_key?(widgets, &1))
+        end)
+
+      assert Enum.map(placements, & &1.widget.ref) == expected
+      assert {:ok, flat} = Forms.flatten(pdf, fields: selected)
+      {:ok, flattened} = Reader.read_validated(flat)
+
+      for {page, original} <- Enum.zip(flattened.pages, context.pages) do
+        {:ok, annots} = Reader.resolve(context.document, original.dictionary["Annots"])
+        assert page.dictionary["Annots"] == Enum.reject(annots, &Map.has_key?(widgets, &1))
+        {:ok, resources} = Reader.dictionary(flattened.document, page.resources)
+        {:ok, xobjects} = Reader.dictionary(flattened.document, resources["XObject"])
+
+        {:ok, contents} =
+          NativeElixirPdfUtilities.Validators.PdfValidator.content_references(
+            flattened.document,
+            page.dictionary
+          )
+
+        {:ok, commands} = Reader.decoded_stream(flattened.document, List.last(contents))
+
+        painted =
+          Regex.scan(~r/\/(NEPUForm\d+) Do/, commands, capture: :all_but_first)
+          |> Enum.map(fn [name] -> Map.fetch!(xobjects, name) end)
+
+        expected =
+          annots
+          |> Enum.filter(&Map.has_key?(widgets, &1))
+          |> Enum.map(&widgets[&1].ap["N"])
+
+        assert painted == expected
+      end
+    end
+  end
+
+  test "selective flattening rejects a visible layer reversal on either page" do
+    pdf = overlapping_widgets_pdf([10, 10, 60, 60])
+
+    for name <- ["group.red", "group.blue"],
+        {operation, result} <- [
+          {:flatten, Forms.flatten(pdf, fields: [name])},
+          {:fill, Forms.fill(pdf, %{name => "Filled"}, flatten: true)}
+        ] do
+      assert {:error, {:unsupported_form, diagnostic}} = result
+      assert diagnostic.module == Forms and diagnostic.operation == operation
+      assert diagnostic.reason == :unsupported_form and diagnostic.stage == :forms
+      assert diagnostic.source == if(name == "group.red", do: "page 1", else: "page 2")
+      assert diagnostic.message =~ "overlapping retained annotation"
+    end
+  end
+
+  @tag :tmp_dir
+  test "flattening a lower widget keeps the live upper field and its visible color", %{
+    tmp_dir: directory
+  } do
+    alias NativeElixirPdfUtilities.TestSupport.PdfVisualCompare
+    source = overlapping_widgets_pdf([10, 10, 60, 60])
+    assert {:ok, context} = Reader.read_validated(source)
+    [_, second] = context.pages
+    {id, generation} = second.ref
+    assert {:ok, annotations} = Reader.resolve(context.document, second.dictionary["Annots"])
+
+    assert {:ok, source} =
+             IncrementalWriter.write(context, [
+               {id, generation,
+                {:value, Map.put(second.dictionary, "Annots", Enum.reverse(annotations))}}
+             ])
+
+    assert {:ok, partial} = Forms.flatten(source, fields: ["group.blue"])
+    assert {:ok, [%{name: "group.red"}]} = Forms.fields(partial)
+    assert {:ok, full} = Forms.flatten(source)
+    assert {:ok, []} = Forms.fields(full)
+
+    for pdf <- [source, partial, full] do
+      pages = PdfVisualCompare.rasterize_pdf!(pdf, artifact_dir: Path.join(directory, "paint"))
+      assert length(pages) == 2
+
+      for page <- pages do
+        assert binary_part(page.pixels, (70 * page.width + 30) * 3, 3) == <<255, 0, 0>>
+      end
+    end
+  end
+
+  test "retained non-widget annotations use resolved flags and normalized rectangles" do
+    disjoint = [60, 10, 85, 60]
+
+    for flags <- [0, 2, 32, {:name, "bad"}] do
+      pdf =
+        overlapping_widgets_pdf(disjoint, %{
+          "Rect" => [55, 55, 15, 15],
+          "F" => flags
+        })
+
+      case flags do
+        0 ->
+          assert {:error, {:unsupported_form, _}} = Forms.flatten(pdf, fields: ["group.red"])
+
+        {:name, "bad"} ->
+          assert {:error, {:invalid_form, %{stage: :forms}}} =
+                   Forms.flatten(pdf, fields: ["group.red"])
+
+        _ ->
+          assert {:ok, _} = Forms.flatten(pdf, fields: ["group.red"])
+      end
+    end
+  end
+
+  test "only links without a visible border or normal appearance can overlap a selected upper widget" do
+    base = %{"Subtype" => {:name, "Link"}, "Rect" => [20, 20, 40, 40], "Border" => [0, 0, 0]}
+
+    for {changes, safe?} <- [
+          {%{}, true},
+          {%{"BS" => %{"W" => 0.0}, "Border" => [0, 0, 2]}, true},
+          {%{"BS" => %{}}, false},
+          {%{"BS" => 42}, false},
+          {%{"AP" => %{"N" => %{}}}, false},
+          {%{"Border" => nil}, false}
+        ] do
+      pdf = overlapping_widgets_pdf([60, 10, 85, 60], Map.merge(base, changes))
+      result = Forms.flatten(pdf, fields: ["group.red"])
+
+      if safe? do
+        assert {:ok, output} = result
+        assert {:ok, [%{name: "group.blue"}]} = Forms.fields(output)
+      else
+        assert {:error, {:unsupported_form, %{source: "page 1"}}} = result
+      end
+    end
+  end
+
+  defp overlapping_widgets_pdf(blue_rect, note \\ %{}) do
+    {:ok, pdf} = PdfWriter.render(List.duplicate(%{size: {100.0, 100.0}, boxes: []}, 2))
+    {:ok, context} = Reader.read_validated(pdf)
+    next = context.document.trailer["Size"]
+    ref = fn offset -> {:ref, {next + offset, 0}} end
+    {catalog_id, catalog_gen} = context.catalog_ref
+
+    fields = [
+      {next, 0, {:value, %{"T" => {:string, "group"}, "Kids" => [ref.(1), ref.(2)]}}},
+      {next + 1, 0,
+       {:value,
+        %{
+          "Parent" => ref.(0),
+          "FT" => {:name, "Tx"},
+          "T" => {:string, "red"},
+          "Kids" => [ref.(3), ref.(4)]
+        }}},
+      {next + 2, 0,
+       {:value,
+        %{
+          "Parent" => ref.(0),
+          "FT" => {:name, "Tx"},
+          "T" => {:string, "blue"},
+          "Kids" => [ref.(5), ref.(6)]
+        }}}
+    ]
+
+    widgets =
+      for {offset, parent, appearance} <- [{3, 1, 7}, {4, 1, 7}, {5, 2, 8}, {6, 2, 8}] do
+        {next + offset, 0,
+         {:value,
+          %{
+            "Type" => {:name, "Annot"},
+            "Subtype" => {:name, "Widget"},
+            "Parent" => ref.(parent),
+            "Rect" => if(parent == 1, do: [10, 10, 60, 60], else: blue_rect),
+            "F" => 4,
+            "AP" => %{"N" => ref.(appearance)}
+          }}}
+      end
+
+    appearances =
+      for {offset, color} <- [{7, "1 0 0"}, {8, "0 0 1"}] do
+        {next + offset, 0,
+         {:stream,
+          %{
+            "Type" => {:name, "XObject"},
+            "Subtype" => {:name, "Form"},
+            "BBox" => [0, 0, 50, 50],
+            "Resources" => %{}
+          }, "#{color} rg 0 0 50 50 re f"}}
+      end
+
+    # The first page reverses field order and interleaves an unrelated annotation.
+    # The second page uses an indirect Annots array in the opposite order.
+    pages =
+      Enum.zip(context.pages, [[ref.(5), ref.(9), ref.(3)], ref.(10)])
+      |> Enum.map(fn {page, annots} ->
+        {id, gen} = page.ref
+        {id, gen, {:value, Map.put(page.dictionary, "Annots", annots)}}
+      end)
+
+    {:ok, pdf} =
+      IncrementalWriter.write(
+        context,
+        fields ++
+          widgets ++
+          appearances ++
+          pages ++
+          [
+            {next + 9, 0,
+             {:value,
+              Map.merge(
+                %{
+                  "Type" => {:name, "Annot"},
+                  "Subtype" => {:name, "Text"},
+                  "Rect" => [80, 80, 90, 90],
+                  "Contents" => {:string, "Keep me"}
+                },
+                note
+              )}},
+            {next + 10, 0, {:value, [ref.(4), ref.(6)]}},
+            {catalog_id, catalog_gen,
+             {:value, Map.put(context.catalog, "AcroForm", %{"Fields" => [ref.(0)]})}}
+          ]
+      )
+
+    pdf
+  end
+end
+
+defmodule NativeElixirPdfUtilities.FormValidatorGlobalStateTest do
   use ExUnit.Case, async: false
   alias NativeElixirPdfUtilities.{Forms, Limits, HtmlToPdf}
   alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
@@ -9,6 +377,68 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
     limits = Limits.effective()
     on_exit(fn -> Limits.install(limits) end)
     :ok
+  end
+
+  @tag :tmp_dir
+  test "an installation missing bundled appearance fonts returns a recoverable diagnostic", %{
+    tmp_dir: directory
+  } do
+    pdf = external_pdf()
+    assert {:ok, _} = Forms.fill(pdf, %{"field" => "Warm font paths"})
+    assert {:ok, dom} = NativeElixirPdfUtilities.HtmlToPdf.HtmlParser.parse("<p>Warm</p>")
+
+    assert {:ok, _} =
+             NativeElixirPdfUtilities.HtmlToPdf.Style.compute_detailed(dom,
+               system_font_discovery: false
+             )
+
+    # Relocate this VM's application lookup only. No source or bundled asset is
+    # removed, renamed or changed, and all modules remain available in memory.
+    {:ok, modules} = :application.get_key(:native_elixir_pdf_utilities, :modules)
+    for module <- modules, do: assert({:module, ^module} = :code.ensure_loaded(module))
+    original = :code.lib_dir(:native_elixir_pdf_utilities)
+    replacement = Path.join([directory, "native_elixir_pdf_utilities", "ebin"])
+    File.mkdir_p!(replacement)
+
+    assert true =
+             :code.replace_path(:native_elixir_pdf_utilities, String.to_charlist(replacement))
+
+    try do
+      assert {:error, {:unsupported_form, diagnostic}} = Forms.fill(pdf, %{"field" => "Updated"})
+      assert diagnostic.operation == :fill and diagnostic.message =~ "bundled appearance font"
+
+      assert {:error, _} =
+               NativeElixirPdfUtilities.HtmlToPdf.Style.compute_detailed(dom,
+                 system_font_discovery: false
+               )
+    after
+      assert true =
+               :code.replace_path(
+                 :native_elixir_pdf_utilities,
+                 :filename.join(original, ~c"ebin")
+               )
+    end
+
+    assert {:ok, _} = Forms.fill(pdf, %{"field" => "Restored"})
+  end
+
+  test "form field names and replacement text retain their own admitted byte diagnostics" do
+    pdf = external_pdf()
+    assert {:ok, context} = Reader.read_validated(pdf)
+    original = Limits.effective()
+    Limits.install(%{original | max_input_bytes: 2})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FormValidator.inspect_document(context)
+
+    assert diagnostic.message =~ "field name exceeds max_input_bytes"
+    limit = byte_size(pdf) + 1
+    Limits.install(%{original | max_input_bytes: limit})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             Forms.fill(pdf, %{"field" => String.duplicate("x", limit + 1)})
+
+    assert diagnostic.operation == :fill and diagnostic.message =~ "text exceeds max_input_bytes"
   end
 
   test "malformed form trees and unresolved entries produce diagnostics" do
@@ -339,19 +769,18 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
   test "form limits and HTML option diagnostics" do
     pdf = external_pdf()
     assert {:ok, source} = Reader.read_validated(pdf)
-    Limits.install(Map.put(Limits.effective(), :max_pdf_objects, 20))
     assert {:ok, filled} = Forms.fill(pdf, %{"field" => "x"})
     assert {:ok, filled_context} = Reader.read_validated(filled)
     assert filled_context.document.trailer["Size"] <= 20
 
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_objects, source.document.trailer["Size"]))
+    Limits.install(Map.put(Limits.defaults(), :max_entries, source.document.trailer["Size"]))
     assert {:error, {:resource_limit_exceeded, diagnostic}} = Forms.fill(pdf, %{"field" => "x"})
     assert diagnostic.reason == :resource_limit_exceeded
     assert diagnostic.operation == :fill and diagnostic.module == NativeElixirPdfUtilities.Forms
-    assert diagnostic.message =~ "max_pdf_objects"
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_form_fields, 1))
+    assert diagnostic.message =~ "max_entries"
+    Limits.install(Map.put(Limits.defaults(), :max_entries, 1))
     assert {:error, _} = Forms.fields(pdf)
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_form_text_bytes, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, 1))
 
     assert {:error, {:resource_limit_exceeded, _}} =
              HtmlToPdf.render("<div><input name=\"long\"></div>")
@@ -363,7 +792,7 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
       state
     end)
 
-    Limits.install(Map.put(Limits.defaults(), :max_font_cmap_work, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_work, 1))
     assert {:error, _} = Forms.fill(pdf, %{"field" => "x"})
   end
 
@@ -373,16 +802,19 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
     assert {:ok, context} = Reader.read_validated(pdf)
     required = context.document.trailer["Size"]
     limits = Limits.effective()
-    Limits.install(%{limits | max_pdf_objects: required})
+    Limits.install(%{limits | max_entries: required})
+    assert :ok = FormValidator.capacity(context, 0)
+    Limits.install(limits)
     assert {:ok, ^pdf} = HtmlToPdf.render(html, system_font_discovery: false)
 
-    Limits.install(%{limits | max_pdf_objects: required - 1})
+    Limits.install(%{limits | max_entries: required - 1})
 
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render(html, system_font_discovery: false)
-
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = FormValidator.capacity(context, 0)
     assert diagnostic.stage == :forms and diagnostic.reason == :resource_limit_exceeded
     assert diagnostic.message =~ "object count cannot accommodate form appearances"
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             HtmlToPdf.render(html, system_font_discovery: false)
   end
 
   test "button updates preserve artwork and reject unusable states" do
@@ -588,12 +1020,20 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
     {:ok, deep} =
       IncrementalWriter.write(context, [
         {5, 0, {:value, %{"Fields" => [{:ref, {12, 0}}]}}},
-        {12, 0, {:value, %{"T" => {:string, "root"}, "Kids" => [{:ref, {10, 0}}]}}}
+        {12, 0, {:value, %{"T" => {:string, "root"}, "Kids" => [{:ref, {13, 0}}]}}},
+        {13, 0, {:value, %{"T" => {:string, "branch"}, "Kids" => [{:ref, {14, 0}}]}}},
+        {14, 0, {:value, %{"T" => {:string, "leaf"}, "Kids" => [{:ref, {10, 0}}]}}}
       ])
 
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_form_depth, 1))
+    assert {:ok, prepared} = Reader.read_validated(deep)
+    Limits.install(Map.put(Limits.defaults(), :max_depth, 2))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FormValidator.inspect_document(prepared)
+
+    assert diagnostic.message == "field tree exceeds max_depth"
     assert {:error, {:resource_limit_exceeded, %{message: message}}} = Forms.fields(deep)
-    assert message =~ "max_pdf_form_depth"
+    assert message =~ "max_depth"
   end
 
   test "validates field alignment and applies left, center and right placement" do
@@ -608,130 +1048,8 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
 
     assert message =~ "alignment"
     pdf = external_pdf()
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_form_text_bytes, 2))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, 2))
     assert {:error, {:resource_limit_exceeded, _}} = Forms.fields(pdf)
-  end
-
-  test "HTML fields reject reserved radio states, duplicate choices and repeated furniture" do
-    for html <- [
-          "<input type='radio' value='Off'>",
-          "<input type='radio' value=''>",
-          "<select><option value='a'>A</option><option value='a'>B</option></select>"
-        ] do
-      assert {:error, {:invalid_form, %{stage: :forms}}} = HtmlToPdf.render("<div>#{html}</div>")
-    end
-
-    control = %{
-      id: make_ref(),
-      order: [0],
-      tag: "input",
-      attributes: %{},
-      children: [],
-      initial_state: %{owner: nil, checked: false, disabled: false, value: ""}
-    }
-
-    page = %{size: {200, 200}, boxes: [%{form_control: control}]}
-
-    assert {:error, {:unsupported_form, %{message: message}}} =
-             HtmlFormValidator.prepare([page, page], [])
-
-    assert message =~ "repeat"
-
-    assert {:ok, pdf} =
-             HtmlToPdf.render("<p>No control</p><div style='break-before:page'><input></div>")
-
-    assert {:ok, [%{name: "TEXT_2_1"}]} = Forms.fields(pdf)
-  end
-
-  test "low-level writer rejects missing or malformed initial HTML control state" do
-    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
-
-    box = %{
-      type: :rect,
-      x: 10,
-      y: 10,
-      width: 20,
-      height: 20,
-      fill_color: nil,
-      stroke_color: {0, 0, 0},
-      stroke_width: 1,
-      border_radius: 0
-    }
-
-    control = %{id: make_ref(), order: [0], tag: "input", attributes: %{}, children: []}
-
-    for state <- [
-          :missing,
-          %{},
-          %{checked: false, owner: nil},
-          %{checked: false, owner: nil, disabled: "yes"},
-          %{checked: "yes", owner: nil, disabled: false},
-          %{checked: false, owner: "form", disabled: false}
-        ],
-        mode <- [:static, :interactive] do
-      control = if state == :missing, do: control, else: Map.put(control, :initial_state, state)
-      page = %{size: {200, 200}, boxes: [Map.put(box, :form_control, control)]}
-      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], forms: mode)
-      assert diagnostic.stage == :forms and diagnostic.reason == :invalid_form
-      assert diagnostic.source == "initial_state"
-      assert diagnostic.operation == :write_pdf
-      assert diagnostic.message =~ "validated initial"
-    end
-
-    for selection <- [
-          :missing,
-          %{},
-          %{choices: "wrong", value: nil},
-          %{choices: [], value: 42},
-          %{choices: [%{}], value: nil},
-          %{choices: [%{value: "a", label: nil, selected: true}], value: "a"},
-          %{choices: [%{value: "a", label: "A", selected: "yes"}], value: "a"}
-        ] do
-      state = %{checked: false, owner: nil, disabled: false}
-      state = if selection == :missing, do: state, else: Map.put(state, :selection, selection)
-      control = %{control | tag: "select"} |> Map.put(:initial_state, state)
-      page = %{size: {200, 200}, boxes: [Map.put(box, :form_control, control)]}
-      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], [])
-      assert diagnostic.stage == :forms and diagnostic.source == "initial_state"
-      assert diagnostic.operation == :write_pdf
-      assert diagnostic.message =~ "selection state"
-    end
-  end
-
-  test "transported HTML controls diagnose unsupported field kinds in both form modes" do
-    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
-
-    box = %{
-      type: :rect,
-      x: 0,
-      y: 0,
-      width: 20,
-      height: 20,
-      fill_color: nil,
-      stroke_color: {0, 0, 0},
-      stroke_width: 1,
-      border_radius: 0
-    }
-
-    control = %{
-      id: make_ref(),
-      order: [0],
-      tag: "input",
-      children: [],
-      initial_state: %{owner: nil, checked: false, disabled: false, value: ""}
-    }
-
-    for type <- ~w(date range color file image button submit reset hidden),
-        mode <- [:static, :interactive] do
-      page = %{
-        size: {100, 100},
-        boxes: [Map.put(box, :form_control, Map.put(control, :attributes, %{"type" => type}))]
-      }
-
-      assert {:error, {:invalid_form, diagnostic}} = PdfWriter.render([page], forms: mode)
-      assert diagnostic.stage == :forms and diagnostic.operation == :write_pdf
-      assert diagnostic.source == "initial_state" and diagnostic.message =~ "validated initial"
-    end
   end
 
   test "fills repeated widgets through inherited fields and preserves unrelated annotations" do
@@ -896,16 +1214,16 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
              ])
 
     limits = Limits.effective()
-    Limits.install(%{limits | max_pdf_numeric_token_bytes: 12})
+    Limits.install(%{limits | max_numeric_token_bytes: 12})
     assert {:error, {:resource_limit_exceeded, diagnostic}} = Forms.flatten(token_source)
-    assert diagnostic.message =~ "max_pdf_numeric_token_bytes" and diagnostic.source =~ "widget"
+    assert diagnostic.message =~ "max_numeric_token_bytes" and diagnostic.source =~ "widget"
     Limits.install(limits)
     assert {:ok, _} = Forms.flatten(token_source)
 
     narrow = external_pdf(%{}, %{"Rect" => [0, 0, 1.0e-323, 20]})
     assert {:error, {:invalid_form, _}} = Forms.flatten(narrow)
 
-    Limits.install(%{limits | max_pdf_numeric_magnitude: 1.0e308})
+    Limits.install(%{limits | max_numeric_magnitude: 1.0e308})
 
     assert {:ok, context} =
              Reader.read_validated(external_pdf(%{}, %{"Rect" => [0, 0, 1.0e-300, 20]}))
@@ -927,142 +1245,6 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
     assert diagnostic.message =~ "appearance geometry"
   end
 
-  test "flatten follows each page's annotation order across nested fields and repeated widgets" do
-    pdf = overlapping_widgets_pdf()
-    {:ok, context} = Reader.read_validated(pdf)
-    {:ok, form} = FormValidator.inspect_document(context)
-
-    for selected <- [:all, ["group.blue", "group.red"], ["group.red"], ["group.blue"]] do
-      fields = Enum.filter(form.fields, &(selected == :all or &1.name in selected))
-      widgets = fields |> Enum.flat_map(& &1.widgets) |> Map.new(&{&1.ref, &1})
-
-      assert {:ok, placements} = FormValidator.prepare_flatten(context, fields)
-
-      expected =
-        Enum.flat_map(context.pages, fn page ->
-          {:ok, annots} = Reader.resolve(context.document, page.dictionary["Annots"])
-          Enum.filter(annots, &Map.has_key?(widgets, &1))
-        end)
-
-      assert Enum.map(placements, & &1.widget.ref) == expected
-      assert {:ok, flat} = Forms.flatten(pdf, fields: selected)
-      {:ok, flattened} = Reader.read_validated(flat)
-
-      for {page, original} <- Enum.zip(flattened.pages, context.pages) do
-        {:ok, annots} = Reader.resolve(context.document, original.dictionary["Annots"])
-        assert page.dictionary["Annots"] == Enum.reject(annots, &Map.has_key?(widgets, &1))
-        {:ok, resources} = Reader.dictionary(flattened.document, page.resources)
-        {:ok, xobjects} = Reader.dictionary(flattened.document, resources["XObject"])
-
-        {:ok, contents} =
-          NativeElixirPdfUtilities.Validators.PdfValidator.content_references(
-            flattened.document,
-            page.dictionary
-          )
-
-        {:ok, commands} = Reader.decoded_stream(flattened.document, List.last(contents))
-
-        painted =
-          Regex.scan(~r/\/(NEPUForm\d+) Do/, commands, capture: :all_but_first)
-          |> Enum.map(fn [name] -> Map.fetch!(xobjects, name) end)
-
-        expected =
-          annots
-          |> Enum.filter(&Map.has_key?(widgets, &1))
-          |> Enum.map(&widgets[&1].ap["N"])
-
-        assert painted == expected
-      end
-    end
-  end
-
-  defp overlapping_widgets_pdf() do
-    {:ok, pdf} = PdfWriter.render(List.duplicate(%{size: {100.0, 100.0}, boxes: []}, 2))
-    {:ok, context} = Reader.read_validated(pdf)
-    next = context.document.trailer["Size"]
-    ref = fn offset -> {:ref, {next + offset, 0}} end
-    {catalog_id, catalog_gen} = context.catalog_ref
-
-    fields = [
-      {next, 0, {:value, %{"T" => {:string, "group"}, "Kids" => [ref.(1), ref.(2)]}}},
-      {next + 1, 0,
-       {:value,
-        %{
-          "Parent" => ref.(0),
-          "FT" => {:name, "Tx"},
-          "T" => {:string, "red"},
-          "Kids" => [ref.(3), ref.(4)]
-        }}},
-      {next + 2, 0,
-       {:value,
-        %{
-          "Parent" => ref.(0),
-          "FT" => {:name, "Tx"},
-          "T" => {:string, "blue"},
-          "Kids" => [ref.(5), ref.(6)]
-        }}}
-    ]
-
-    widgets =
-      for {offset, parent, appearance} <- [{3, 1, 7}, {4, 1, 7}, {5, 2, 8}, {6, 2, 8}] do
-        {next + offset, 0,
-         {:value,
-          %{
-            "Type" => {:name, "Annot"},
-            "Subtype" => {:name, "Widget"},
-            "Parent" => ref.(parent),
-            "Rect" => [10, 10, 60, 60],
-            "F" => 4,
-            "AP" => %{"N" => ref.(appearance)}
-          }}}
-      end
-
-    appearances =
-      for {offset, color} <- [{7, "1 0 0"}, {8, "0 0 1"}] do
-        {next + offset, 0,
-         {:stream,
-          %{
-            "Type" => {:name, "XObject"},
-            "Subtype" => {:name, "Form"},
-            "BBox" => [0, 0, 50, 50],
-            "Resources" => %{}
-          }, "#{color} rg 0 0 50 50 re f"}}
-      end
-
-    # The first page reverses field order and interleaves an unrelated annotation.
-    # The second page uses an indirect Annots array in the opposite order.
-    pages =
-      Enum.zip(context.pages, [[ref.(5), ref.(9), ref.(3)], ref.(10)])
-      |> Enum.map(fn {page, annots} ->
-        {id, gen} = page.ref
-        {id, gen, {:value, Map.put(page.dictionary, "Annots", annots)}}
-      end)
-
-    {:ok, pdf} =
-      IncrementalWriter.write(
-        context,
-        fields ++
-          widgets ++
-          appearances ++
-          pages ++
-          [
-            {next + 9, 0,
-             {:value,
-              %{
-                "Type" => {:name, "Annot"},
-                "Subtype" => {:name, "Text"},
-                "Rect" => [80, 80, 90, 90],
-                "Contents" => {:string, "Keep me"}
-              }}},
-            {next + 10, 0, {:value, [ref.(4), ref.(6)]}},
-            {catalog_id, catalog_gen,
-             {:value, Map.put(context.catalog, "AcroForm", %{"Fields" => [ref.(0)]})}}
-          ]
-      )
-
-    pdf
-  end
-
   test "expanded parent names and decoded field metadata share one inspection allowance" do
     pdf = external_pdf()
     {:ok, context} = Reader.read_validated(pdf)
@@ -1074,15 +1256,15 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
       ])
 
     limits = Limits.effective()
-    Limits.install(%{limits | max_pdf_form_metadata_bytes: 17})
+    Limits.install(%{limits | max_decoded_bytes: 17})
     assert {:ok, [%{name: "root.field", value: "Old"}]} = Forms.fields(pdf)
-    Limits.install(%{limits | max_pdf_form_metadata_bytes: 13})
+    Limits.install(%{limits | max_decoded_bytes: 13})
     assert {:error, {:resource_limit_exceeded, diagnostic}} = Forms.fields(pdf)
 
     assert diagnostic.stage == :forms and diagnostic.operation == :fields and
              diagnostic.module == Forms
 
-    assert diagnostic.message =~ "max_pdf_form_metadata_bytes"
+    assert diagnostic.message =~ "max_decoded_bytes"
     assert diagnostic.source == "field"
   end
 
@@ -1097,24 +1279,22 @@ defmodule NativeElixirPdfUtilities.FormValidatorTest do
 
     limits = Limits.effective()
 
-    Limits.install(%{
-      limits
-      | max_pdf_form_metadata_bytes: 11,
-        max_pdf_form_preparation_entries: 5
-    })
+    assert {:ok, context} = Reader.read_validated(pdf)
+    Limits.install(%{limits | max_decoded_bytes: 11, max_entries: 5})
 
     assert {:ok, [%{choices: [%{value: "a"}, %{value: "b"}], value: ["b", "a"]}]} =
-             Forms.fields(pdf)
+             with({:ok, form} <- FormValidator.inspect_document(context), do: {:ok, form.fields})
 
     for changed <- [
-          %{limits | max_pdf_form_metadata_bytes: 10},
-          %{limits | max_pdf_form_preparation_entries: 4}
+          %{limits | max_decoded_bytes: 10},
+          %{limits | max_entries: 4}
         ] do
       Limits.install(changed)
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = Forms.fields(pdf)
 
-      assert diagnostic.stage == :forms and diagnostic.operation == :fields and
-               diagnostic.source in ["Opt", "V"]
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               FormValidator.inspect_document(context)
+
+      assert diagnostic.stage == :forms and diagnostic.source in ["Opt", "V"]
     end
   end
 

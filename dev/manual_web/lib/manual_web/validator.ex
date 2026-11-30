@@ -137,7 +137,7 @@ defmodule ManualWeb.Validator do
           upload,
           "SVG",
           :svg_to_png,
-          NativeElixirPdfUtilities.Limits.get(:max_svg_bytes)
+          NativeElixirPdfUtilities.Limits.get(:max_input_bytes)
         )
 
       _ ->
@@ -166,7 +166,7 @@ defmodule ManualWeb.Validator do
   @spec read_token_source(term(), term()) :: {:ok, binary()} | {:error, detailed_error()}
   def read_token_source(upload, pasted_source) do
     case upload do
-      %Plug.Upload{} -> read_upload(upload, "tokenizer source", :tokenize)
+      %Plug.Upload{} -> read_upload(upload, "tokenizer source", :tokenize, :remaining_input)
       _ -> required_text(pasted_source, "upload a PDF or paste PDF syntax", :tokenize)
     end
   end
@@ -205,18 +205,16 @@ defmodule ManualWeb.Validator do
           error(:html_to_pdf, "select a supported missing-glyph policy")
 
         true ->
-          options = [page_size: {page_size, orientation}, unsupported_glyphs: unsupported_glyphs]
+          options = [
+            page_size: {page_size, orientation},
+            unsupported_glyphs: unsupported_glyphs,
+            outlines: outlines
+          ]
 
           options =
             if Map.get(params, "forms") == "static",
               do: Keyword.put(options, :forms, :static),
               else: options
-
-          options =
-            case outlines do
-              nil -> options
-              outlines -> Keyword.put(options, :outlines, outlines)
-            end
 
           case optional_text(Map.get(params, "margin")) do
             nil -> {:ok, options}
@@ -228,7 +226,7 @@ defmodule ManualWeb.Validator do
 
   @doc "Parses comma-separated page numbers and inclusive ranges such as 1,3-5."
   @spec page_selection(term(), boolean(), atom()) ::
-          {:ok, [pos_integer() | Range.t()]} | {:error, detailed_error()}
+          {:ok, [integer() | Range.t()]} | {:error, detailed_error()}
   def page_selection(value, allow_empty, operation) do
     case {optional_text(value), allow_empty} do
       {nil, true} ->
@@ -433,7 +431,7 @@ defmodule ManualWeb.Validator do
 
   defp html_outlines(params) do
     case Map.get(params, "outlines_mode", "none") do
-      "none" -> {:ok, nil}
+      "none" -> {:ok, false}
       "headings" -> {:ok, :headings}
       "exact" -> outline_items(Map.get(params, "outlines"), :html_to_pdf)
       _ -> error(:html_to_pdf, "select a supported outline mode")

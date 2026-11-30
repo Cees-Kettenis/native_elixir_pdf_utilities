@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedResourceContextTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     CssParser,
@@ -43,7 +43,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedResourceContextTest do
 
     assert dormant.rules == []
 
-    assert {:error, {:invalid_css, _}} =
+    assert {:ok, %{rules: [%{declarations: [{"color", "red"}]}]}} =
              CssParser.prepare_source_stylesheet("@media print {p{color:red}", nil, context)
   end
 
@@ -138,7 +138,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedResourceContextTest do
 
     assert rounded_pdf =~ "/Annots"
 
-    corrupt = put_in(text.clip.inner_clip.x, 1_000_000_000)
+    corrupt = put_in(text.clip.inner_clip.x, 4_294_967_295)
 
     assert {:error, {:invalid_pdf_input, diagnostic}} =
              PdfWriter.render([%{size: {200, 200}, boxes: [%{group | boxes: [corrupt]}]}])
@@ -201,11 +201,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ComposedResourceContextTest do
   end
 
   test "ordinary font descriptor errors use the validator's exact superseded declaration index" do
-    css = "@font-face{font-family:X;src:url(x.ttf);font-style:normal;font-style:oblique}"
+    css = "@font-face{font-family:X;src:url(x.ttf);font-style:normal;font-style:oblique 100deg}"
 
     for prepare <- [&CssParser.prepare_stylesheet/1, &CssParser.prepare_source_stylesheet/1] do
       assert {:error, {:invalid_css, diagnostic}} = prepare.(css)
-      assert diagnostic.source == "font-style:oblique"
+      assert diagnostic.source == "font-style:oblique 100deg"
       assert diagnostic.stage == :css
     end
   end

@@ -85,8 +85,11 @@ equal counts. `:pages` selects the target pages and defaults to `:all`.
 | `:stretch` | Scales width and height independently |
 
 `:opacity` defaults to `1.0` and fades the composed overlay, not the target.
-Only artwork and its resources are imported. Overlay annotations, bookmarks,
-metadata, and interactive forms are not copied.
+The overlay keeps its artwork, resources and optional-content layer settings.
+A hidden overlay layer stays hidden, and layers from the target and overlay keep
+their own identities. The same [layer configuration rules](pdf-merging.md#what-the-output-keeps)
+apply as for merging. Overlay annotations, bookmarks, metadata and interactive
+forms are omitted.
 
 ## Coordinates and page geometry
 
@@ -105,6 +108,6 @@ Stamping appends a revision and preserves the target's original content,
 metadata, bookmarks, and form configuration. Existing signatures may not cover
 the new content. Stamping is not redaction.
 
-Text and overlays are bounded by [stamping limits](resource-limits.md#stamping).
+Text and overlays are bounded by [stamping limits](resource-limits.md#shared-processing-budgets).
 Invalid selections, unavailable fonts, missing glyphs, unsupported PDFs, and
 limit failures return [diagnostics](diagnostics.md).

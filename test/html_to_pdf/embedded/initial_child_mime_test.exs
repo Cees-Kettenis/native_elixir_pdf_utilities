@@ -115,6 +115,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.InitialChildMimeTest do
 
         assert {:bytes, bytes} = prepared.options[:assets][path]
         assert bytes == File.read!(path)
+        assert :atomics.get(parent.image_budget, 1) == previous_count + 1
+        assert :atomics.get(parent.image_budget, 2) == previous_bytes + byte_size(bytes)
         assert {:ok, surface} = EmbeddedViewport.style_viewport(prepared, 90, 60)
         assert :atomics.get(parent.image_budget, 1) == previous_count + 1
         [body] = surface.tree.children
@@ -201,18 +203,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.InitialChildMimeTest do
     assert text =~ "Inline selected"
   end
 
+  test "sibling raster documents share the source allowance before styling", %{
+    root: root,
+    png: png
+  } do
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
+    original = Limits.effective()
+
+    ResourceContext.run([authorization_root: root], HtmlValidator.new_image_budget(), fn parent ->
+      assert {:ok, _} = EmbeddedViewport.prepare_iframe_document("image.png", parent)
+      used = ResourceBudgetValidator.snapshot().max_input_bytes
+      Limits.install(%{original | max_input_bytes: used + byte_size(png) - 1})
+
+      assert {:error, {:resource_limit_exceeded, _}} =
+               EmbeddedViewport.prepare_iframe_document("image.png", parent)
+
+      assert :atomics.get(parent.image_budget, 2) == byte_size(png)
+      assert ResourceContext.current() == parent
+    end)
+  end
+
   test "shared source and pixel ceilings diagnose before decoder allocation and retain current context",
        %{root: root, png: png} do
     ResourceContext.run([authorization_root: root], HtmlValidator.new_image_budget(), fn parent ->
       limits = Limits.effective()
-      Limits.install(Map.put(limits, :max_image_source_bytes, byte_size(png) - 1))
+      Limits.install(Map.put(limits, :max_input_bytes, byte_size(png) - 1))
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                EmbeddedViewport.prepare_iframe_document("image.png", parent)
 
       assert diagnostic.operation == :load_embedded_resource
       assert ResourceContext.current() == parent
-      Limits.install(Map.put(limits, :max_decoded_image_bytes, 1))
+      Limits.install(Map.put(limits, :max_decoded_bytes, 1))
       assert {:ok, prepared} = EmbeddedViewport.prepare_iframe_document("image.png", parent)
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =

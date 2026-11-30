@@ -1,17 +1,12 @@
 defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf, Limits}
-  alias NativeElixirPdfUtilities.Pdf.{Reader, IncrementalWriter}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf}
 
   alias NativeElixirPdfUtilities.Validators.{
-    AttachmentValidator,
-    MimeValidator,
-    ModificationValidator
+    MimeValidator
   }
 
   setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
     {:ok, pdf} = HtmlToPdf.render("<p>Attachment tests</p>")
     {:ok, attached} = Attachments.embed(pdf, [%{filename: "one.txt", bytes: "one"}])
     %{pdf: pdf, attached: attached}
@@ -50,6 +45,26 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
     assert {:ok, "application/pdf"} =
              MimeValidator.prepare("%PDF-1.7", "a.pdf", "application/octet-stream")
   end
+end
+
+defmodule NativeElixirPdfUtilities.AttachmentValidatorGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Attachments, HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.Pdf.{Reader, IncrementalWriter}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    AttachmentValidator,
+    MimeValidator,
+    ModificationValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    {:ok, pdf} = HtmlToPdf.render("<p>Attachment tests</p>")
+    {:ok, attached} = Attachments.embed(pdf, [%{filename: "one.txt", bytes: "one"}])
+    %{pdf: pdf, attached: attached}
+  end
 
   test "bounded ZIP metadata rejects ambiguous, forged and truncated directories" do
     {:ok, {_, zip}} =
@@ -61,9 +76,9 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
 
     assert {:error, _} = MimeValidator.prepare(zip, "a.zip", nil)
     {:ok, {_, zip}} = :zip.create(~c"a.zip", [{~c"a", ""}, {~c"b", ""}], [:memory])
-    Limits.install(Map.put(Limits.effective(), :max_mime_container_entries, 1))
+    Limits.install(Map.put(Limits.effective(), :max_entries, 1))
     assert {:error, {:resource_limit_exceeded, _}} = MimeValidator.prepare(zip, "a.zip", nil)
-    Limits.install(Map.put(Limits.defaults(), :max_mime_container_bytes, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, 1))
     assert {:error, {:resource_limit_exceeded, _}} = MimeValidator.prepare(zip, "a.zip", nil)
     Limits.install(Limits.defaults())
     {:ok, {_, duplicate}} = :zip.create(~c"a.zip", [{~c"a", ""}, {~c"a", ""}], [:memory])
@@ -105,6 +120,65 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
     assert {:ok, context} = Reader.read_validated(updated)
     assert context.catalog["Names"]["Unrelated"] == %{"Names" => []}
     assert {:ok, [_, _]} = Attachments.list(updated)
+  end
+
+  test "nested attachment traversal preserves sibling order and charges each visit", %{pdf: pdf} do
+    files = for name <- ["a", "b", "c"], do: %{filename: name, bytes: name}
+    assert {:ok, attached} = Attachments.embed(pdf, files)
+    assert {:ok, parsed} = Reader.read_validated(attached)
+    assert {:ok, names} = Reader.dictionary(parsed.document, parsed.catalog["Names"])
+    [a, ar, b, br, c, cr] = names["EmbeddedFiles"]["Names"]
+
+    tree = %{
+      "Kids" => [
+        %{"Names" => [c, cr]},
+        %{"Kids" => [nil, %{"Names" => [a, ar, b, br]}]}
+      ]
+    }
+
+    nested = patch_catalog(attached, %{"Names" => %{"EmbeddedFiles" => tree}})
+    assert {:ok, listed} = Attachments.list(nested)
+    assert Enum.map(listed, & &1.filename) == ["c", "a", "b"]
+    assert {:ok, updated} = Attachments.embed(nested, [%{filename: "d", bytes: "four"}])
+    assert {:ok, listed} = Attachments.list(updated)
+    assert Enum.map(listed, & &1.filename) == ["a", "b", "c", "d"]
+
+    assert {:ok, context} = Reader.read_validated(nested)
+    limits = Limits.effective()
+
+    alias NativeElixirPdfUtilities.TestSupport.ResourceBudget
+
+    # The same three files require four more visits than the flat tree's one root.
+    assert {{:ok, _}, flat_work} =
+             ResourceBudget.measure(:max_work, fn ->
+               AttachmentValidator.inspect_document(parsed)
+             end)
+
+    assert {{:ok, _}, nested_work} =
+             ResourceBudget.measure(:max_work, fn ->
+               AttachmentValidator.inspect_document(context)
+             end)
+
+    assert nested_work == flat_work + 4
+
+    assert {{:ok, _}, list_work} =
+             ResourceBudget.measure_operation(:max_work, fn -> Attachments.list(nested) end)
+
+    Limits.install(%{limits | max_work: list_work})
+    assert {:ok, files_at_limit} = Attachments.list(nested)
+    assert Enum.map(files_at_limit, & &1.filename) == ["c", "a", "b"]
+    Limits.install(%{limits | max_work: list_work - 1})
+
+    assert {:error, {:resource_limit_exceeded, %{operation: :list, message: message}}} =
+             Attachments.list(nested)
+
+    assert message =~ "max_work"
+
+    Limits.install(%{limits | max_entries: 2})
+
+    assert {:error,
+            {:resource_limit_exceeded, %{message: "attachment count exceeds max_entries"}}} =
+             AttachmentValidator.inspect_document(parsed)
   end
 
   test "rejects malformed trees, cyclic references and attachment metadata", %{attached: pdf} do
@@ -167,15 +241,15 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
 
   test "checks aggregate and incremental limits", %{pdf: pdf, attached: attached} do
     file = %{filename: "two.txt", bytes: "two"}
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_attachments, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_entries, 1))
     assert {:error, _} = Attachments.embed(pdf, [file, %{file | filename: "three.txt"}])
     assert {:error, {:resource_limit_exceeded, _}} = Attachments.embed(attached, [file])
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_info_value_bytes, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_decoded_bytes, 1))
     assert {:error, {:resource_limit_exceeded, _}} = Attachments.embed(pdf, [file])
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_attachment_total_bytes, 2))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, 2))
     assert {:error, {:resource_limit_exceeded, _}} = Attachments.embed(pdf, [file])
     assert {:error, {:resource_limit_exceeded, _}} = Attachments.list(attached)
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_name_tree_nodes, 1))
+    Limits.install(Limits.defaults())
     {:ok, context} = Reader.read_validated(attached)
     {:ok, names} = Reader.dictionary(context.document, context.catalog["Names"])
 
@@ -184,17 +258,18 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
         "Names" => %{"EmbeddedFiles" => %{"Kids" => [names["EmbeddedFiles"]]}}
       })
 
+    Limits.install(Map.put(Limits.defaults(), :max_entries, 1))
     assert {:error, {:resource_limit_exceeded, _}} = Attachments.list(nested)
     Limits.install(Limits.defaults())
     {:ok, context} = Reader.read_validated(pdf)
     {:ok, existing} = AttachmentValidator.inspect_document(context)
     {:ok, prepared} = AttachmentValidator.prepare([file], [])
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_objects, context.document.trailer["Size"]))
+    Limits.install(Map.put(Limits.defaults(), :max_entries, context.document.trailer["Size"]))
 
     assert {:error, {:resource_limit_exceeded, _}} =
              AttachmentValidator.prepare_write(context, existing, prepared)
 
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_input_bytes, byte_size(pdf)))
+    Limits.install(Map.put(Limits.defaults(), :max_input_bytes, byte_size(pdf)))
 
     assert {:error, {:resource_limit_exceeded, _}} =
              Attachments.embed(pdf, [file])
@@ -225,12 +300,12 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
       size = byte_size(result)
       assert size > byte_size(source) + byte_size(file.bytes)
 
-      Limits.install(Map.put(Limits.defaults(), :max_pdf_input_bytes, size))
+      Limits.install(Map.put(Limits.defaults(), :max_input_bytes, size))
       assert {:ok, ^result} = Attachments.embed(source, [file])
       assert {:ok, files} = Attachments.list(result)
       assert Enum.any?(files, &(&1.filename == file.filename))
 
-      Limits.install(Map.put(Limits.defaults(), :max_pdf_input_bytes, size - 1))
+      Limits.install(Map.put(Limits.defaults(), :max_input_bytes, size - 1))
 
       assert {:error,
               {:resource_limit_exceeded,
@@ -243,9 +318,9 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
                }}} = Attachments.embed(source, [file])
 
       assert message =~ "requires #{size} bytes"
-      assert message =~ "min(max_pdf_input_bytes, max_rendered_pdf_bytes) (#{size - 1})"
+      assert message =~ "min(max_input_bytes, max_output_bytes) (#{size - 1})"
 
-      Limits.install(Map.put(Limits.defaults(), :max_pdf_input_bytes, byte_size(source)))
+      Limits.install(Map.put(Limits.defaults(), :max_input_bytes, byte_size(source)))
       assert {:ok, ^source} = Attachments.embed(source, [])
     end
   end
@@ -261,13 +336,36 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
     assert :ok = ModificationValidator.validate(context)
   end
 
+  test "prepared attachment additions include the existing file count", %{attached: pdf} do
+    assert {:ok, context} = Reader.read_validated(pdf)
+    assert {:ok, existing} = AttachmentValidator.inspect_document(context)
+
+    assert {:ok, prepared} =
+             AttachmentValidator.prepare([%{filename: "new.txt", bytes: "new"}], [])
+
+    Limits.install(%{Limits.effective() | max_entries: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             AttachmentValidator.prepare_write(context, existing, prepared)
+
+    assert diagnostic.stage == :limits and
+             diagnostic.message == "attachment count exceeds max_entries"
+  end
+
   test "aggregate budget includes files embedded by earlier calls", %{attached: pdf} do
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_attachment_total_bytes, 5))
+    original = Limits.effective()
+    assert {:ok, context} = Reader.read_validated(pdf)
+    assert {:ok, existing} = AttachmentValidator.inspect_document(context)
+    assert {:ok, two} = AttachmentValidator.prepare([%{filename: "two.txt", bytes: "tw"}], [])
+    assert {:ok, three} = AttachmentValidator.prepare([%{filename: "two.txt", bytes: "two"}], [])
+    Limits.install(%{original | max_input_bytes: 5})
+    assert :ok = AttachmentValidator.prepare_write(context, existing, two)
 
-    assert {:error, {:resource_limit_exceeded, %{operation: :embed, message: message}}} =
-             Attachments.embed(pdf, [%{filename: "two.txt", bytes: "two"}])
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             AttachmentValidator.prepare_write(context, existing, three)
 
-    assert message =~ "max_pdf_attachment_total_bytes"
+    assert diagnostic.message =~ "max_input_bytes"
+    Limits.install(original)
     assert {:ok, _} = Attachments.embed(pdf, [%{filename: "two.txt", bytes: "tw"}])
   end
 
@@ -276,7 +374,7 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorTest do
     {:ok, names} = Reader.dictionary(context.document, context.catalog["Names"])
     tree = %{"Kids" => [%{"Kids" => [names["EmbeddedFiles"]]}]}
     context = put_in(context.catalog["Names"], %{"EmbeddedFiles" => tree})
-    Limits.install(Map.put(Limits.defaults(), :max_pdf_value_depth, 1))
+    Limits.install(Map.put(Limits.defaults(), :max_depth, 1))
 
     assert {:error, {:resource_limit_exceeded, %{message: message}}} =
              AttachmentValidator.inspect_document(context)

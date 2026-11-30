@@ -1,7 +1,7 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     Font,
@@ -13,10 +13,46 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakTest do
   }
 
   alias NativeElixirPdfUtilities.Validators.{HtmlLineBreakValidator, RubyValidator, FontValidator}
-  alias NativeElixirPdfUtilities.Limits
 
   @font Paths.fixture("html_to_pdf/browser_parity/assets/cjk-ruby-fixture.ttf")
   @fonts [%{family: "CJK Ruby Fixture", path: @font}]
+
+  test "CSS language and strictness tailor CJK boundaries while word breaking retains complete clusters" do
+    # CSS Text 3, 14 August 2026, section 5.1/5.2. These expectations describe
+    # the specified boundary distinctions independently of line fitting.
+    for {text, policy, expected} <- [
+          {"きゃき", %{line_break: :normal}, ["きゃ", "き"]},
+          {"きゃき", %{line_break: :loose}, ["き", "ゃ", "き"]},
+          {"漢〜漢", %{line_break: :strict, _text_language: "ja"}, ["漢〜", "漢"]},
+          {"漢〜漢", %{line_break: :normal, _text_language: "ja-JP"}, ["漢", "〜", "漢"]},
+          {"漢〜漢", %{line_break: :normal, _text_language: "en"}, ["漢〜", "漢"]},
+          {"漢‐漢", %{line_break: :loose}, ["漢", "‐", "漢"]},
+          {"漢‐漢", %{line_break: :strict}, ["漢‐", "漢"]},
+          {"漢・漢", %{line_break: :loose, _text_language: "zh-Hant"}, ["漢", "・", "漢"]},
+          {"漢€漢", %{line_break: :loose, _text_language: "ja"}, ["漢", "€", "漢"]},
+          {"漢％漢", %{line_break: :loose, _text_language: "ja"}, ["漢", "％", "漢"]},
+          {"……", %{line_break: :loose}, ["…", "…"]},
+          {"漢Alpha漢", %{word_break: :keep_all}, ["漢Alpha漢"]},
+          {"ÁBC", %{word_break: :break_all}, ["Á", "B", "C"]},
+          {"क्षि", %{word_break: :break_all}, ["क्षि"]},
+          {"👩‍💻", %{word_break: :break_all}, ["👩‍💻"]},
+          {"A/B", %{word_break: :break_all}, ["A/", "B"]},
+          {"A\u00A0B", %{line_break: :anywhere}, ["A", "\u00A0", "B"]}
+        ] do
+      assert {:ok, segments} = HtmlLineBreakValidator.segments(text, "", policy)
+      assert segments == expected, inspect({text, policy})
+    end
+
+    for policy <- [%{word_break: :invalid}, %{line_break: false}, %{overflow_wrap: :loose}] do
+      assert {:error, {:invalid_layout, diagnostic}} =
+               HtmlLineBreakValidator.prepare_policy(policy)
+
+      assert diagnostic.operation == :line_break and diagnostic.stage == :layout
+    end
+
+    assert {:error, {:invalid_document, _}} =
+             HtmlLineBreakValidator.prepare_policy(%{_text_language: false})
+  end
 
   test "Unicode opportunities preserve CJK punctuation, NBSP, Latin words and emoji clusters" do
     for {text, expected} <- [
@@ -37,36 +73,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakTest do
     assert {:ok, ["-", "repellent"]} = HtmlLineBreakValidator.segments("-repellent", "water")
     assert {:ok, false} = HtmlLineBreakValidator.boundary?("東京", "、大阪")
     assert {:ok, true} = HtmlLineBreakValidator.boundary?("東京", "京都")
-  end
-
-  test "line-break failures use diagnostics and the shared layout work limit" do
-    for input <- [nil, 42, <<255>>] do
-      assert {:error, {:invalid_layout, diagnostic}} = HtmlLineBreakValidator.opportunities(input)
-      assert diagnostic.stage == :layout
-      assert diagnostic.reason == :invalid_layout
-      assert diagnostic.operation == :line_break
-      assert diagnostic.module == HtmlLineBreakValidator
-      assert diagnostic.message =~ "UTF-8"
-    end
-
-    assert {:error, {:invalid_layout, diagnostic}} =
-             RubyValidator.em_metrics(%{
-               font_face: %{type: :embedded, id: "unreadable", data: <<>>},
-               font_size: 12.0
-             })
-
-    assert diagnostic.stage == :layout and diagnostic.operation == :measure_ruby
-    assert diagnostic.message =~ "typographic metrics"
-
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    Limits.install(Map.put(limits, :max_layout_text_work, 1))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlLineBreakValidator.opportunities("東京")
-
-    assert diagnostic.stage == :layout
-    assert diagnostic.message =~ "max_layout_text_work"
   end
 
   test "the configured CJK subset contains supported outlines and fullwidth advances" do
@@ -113,42 +119,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakTest do
              Enum.any?(page.boxes, &(Map.get(&1, :font_size) == 12.0)) and
                Enum.any?(page.boxes, &(Map.get(&1, :font_size) == 6.0))
            end)
-  end
-
-  test "public rendering propagates exhausted Ruby fragment work and releases its render scope" do
-    html =
-      "<p style='margin:0;width:48pt;line-height:30pt;font-family:CJK Ruby Fixture'><ruby>東京京都大阪漢字<rt>とうきょうきょうとおおさかかんじ</rt></ruby></p>"
-
-    options = [fonts: @fonts, system_font_discovery: false, page_size: {80, 50}, margin: 5]
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-
-    assert {:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
-    assert {:ok, %{pages: [first, second]}} = NativeElixirPdfUtilities.Text.extract_spans(pdf)
-    assert Enum.map_join(first.spans, & &1.text) =~ "東京京都"
-    assert Enum.map_join(second.spans, & &1.text) =~ "大阪漢字"
-
-    # Initial Ruby measurement fits this budget. Measuring the proportional
-    # fragment candidates exhausts the same cumulative layout work scope.
-    Limits.install(Map.put(limits, :max_layout_text_work, 1_500))
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
-
-    assert diagnostic.stage == :layout
-    assert diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.operation == :render
-    assert diagnostic.module == NativeElixirPdfUtilities.Validators.HtmlValidator
-
-    assert diagnostic.message ==
-             "rendering exceeds max_layout_text_work (configured limit 1500)"
-
-    Limits.install(limits)
-    assert {:ok, recovered} = NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
-    assert {:ok, %{pages: pages}} = NativeElixirPdfUtilities.Text.extract_spans(recovered)
-
-    assert Enum.map(pages, &Enum.map(&1.spans, fn span -> span.text end)) ==
-             Enum.map([first, second], &Enum.map(&1.spans, fn span -> span.text end))
   end
 
   test "ordinary CJK breaks cross styled boundaries without detaching closing punctuation" do
@@ -200,5 +170,81 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakTest do
 
     assert {:ok, [measured]} = RubyLayout.measure(ruby, nil)
     assert measured.source_group.break_counts == [1, 2, 4, 7, 8]
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.CjkLineBreakGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Validators.{HtmlLineBreakValidator, RubyValidator}
+  alias NativeElixirPdfUtilities.Limits
+
+  @font Paths.fixture("html_to_pdf/browser_parity/assets/cjk-ruby-fixture.ttf")
+  @fonts [%{family: "CJK Ruby Fixture", path: @font}]
+
+  test "line-break failures use diagnostics and the shared layout work limit" do
+    for input <- [nil, 42, <<255>>] do
+      assert {:error, {:invalid_layout, diagnostic}} = HtmlLineBreakValidator.opportunities(input)
+      assert diagnostic.stage == :layout
+      assert diagnostic.reason == :invalid_layout
+      assert diagnostic.operation == :line_break
+      assert diagnostic.module == HtmlLineBreakValidator
+      assert diagnostic.message =~ "UTF-8"
+    end
+
+    assert {:error, {:invalid_layout, diagnostic}} =
+             RubyValidator.em_metrics(%{
+               font_face: %{type: :embedded, id: "unreadable", data: <<>>},
+               font_size: 12.0
+             })
+
+    assert diagnostic.stage == :layout and diagnostic.operation == :measure_ruby
+    assert diagnostic.message =~ "typographic metrics"
+
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    Limits.install(Map.put(limits, :max_work, 1))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlLineBreakValidator.opportunities("東京")
+
+    assert diagnostic.stage == :layout
+    assert diagnostic.message =~ "max_work"
+  end
+
+  test "public rendering propagates exhausted Ruby fragment work and releases its render scope" do
+    html =
+      "<p style='margin:0;width:48pt;line-height:30pt;font-family:CJK Ruby Fixture'><ruby>東京京都大阪漢字<rt>とうきょうきょうとおおさかかんじ</rt></ruby></p>"
+
+    options = [fonts: @fonts, system_font_discovery: false, page_size: {80, 50}, margin: 5]
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+
+    assert {:ok, pdf} = NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
+    assert {:ok, %{pages: [first, second]}} = NativeElixirPdfUtilities.Text.extract_spans(pdf)
+    assert Enum.map_join(first.spans, & &1.text) =~ "東京京都"
+    assert Enum.map_join(second.spans, & &1.text) =~ "大阪漢字"
+
+    # Initial Ruby measurement fits this budget. Measuring the proportional
+    # fragment candidates exhausts the same cumulative layout work scope.
+    Limits.install(Map.put(limits, :max_work, 1_500))
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
+
+    assert diagnostic.stage == :html
+    assert diagnostic.reason == :resource_limit_exceeded
+    assert diagnostic.operation == :render
+    assert diagnostic.module == NativeElixirPdfUtilities.Validators.HtmlValidator
+
+    assert diagnostic.message ==
+             "operation exceeds max_work (configured limit 1500)"
+
+    Limits.install(limits)
+    assert {:ok, recovered} = NativeElixirPdfUtilities.HtmlToPdf.render(html, options)
+    assert {:ok, %{pages: pages}} = NativeElixirPdfUtilities.Text.extract_spans(recovered)
+
+    assert Enum.map(pages, &Enum.map(&1.spans, fn span -> span.text end)) ==
+             Enum.map([first, second], &Enum.map(&1.spans, fn span -> span.text end))
   end
 end

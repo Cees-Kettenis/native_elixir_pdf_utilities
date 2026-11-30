@@ -1,48 +1,13 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.MergeTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.Merge
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Text
-  alias NativeElixirPdfUtilities.Validators.MergeValidator
 
   @fixture_directory Paths.fixture("pdf_reader")
-
-  setup do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    :ok
-  end
-
-  defp merge_pdf(objects, root_id \\ 1) do
-    header = "%PDF-1.7\n"
-
-    {body, offsets} =
-      Enum.reduce(objects, {header, %{}}, fn {id, source}, {body, offsets} ->
-        rendered = "#{id} 0 obj\n#{source}\nendobj\n"
-        {body <> rendered, Map.put(offsets, id, byte_size(body))}
-      end)
-
-    maximum = Enum.max(Map.keys(offsets))
-    xref_offset = byte_size(body)
-
-    entries =
-      for object <- 0..maximum do
-        case Map.get(offsets, object) do
-          nil -> "0000000000 " <> if(object == 0, do: "65535 f \n", else: "00000 f \n")
-          offset -> String.pad_leading(Integer.to_string(offset), 10, "0") <> " 00000 n \n"
-        end
-      end
-
-    body <>
-      "xref\n0 #{maximum + 1}\n" <>
-      Enum.join(entries) <>
-      "trailer\n<< /Size #{maximum + 1} /Root #{root_id} 0 R >>\n" <>
-      "startxref\n#{xref_offset}\n%%EOF\n"
-  end
 
   test "rejects an empty input list" do
     assert {:error,
@@ -106,13 +71,56 @@ defmodule NativeElixirPdfUtilities.MergeTest do
              }}} = Merge.merge([encrypted])
   end
 
+  test "adds input context to reader failures without replacing their diagnostic fields" do
+    source = File.read!(Path.join(@fixture_directory, "classic-xref.pdf"))
+    assert {:error, {reason, original}} = Reader.read_validated("not a PDF")
+    assert {:error, {^reason, diagnostic}} = Merge.merge([source, "not a PDF"])
+
+    assert diagnostic ==
+             Map.merge(original, %{operation: :merge, module: Merge, source: "merge input 2"})
+  end
+
+  test "merges xref-stream and object-stream PDFs through the shared reader" do
+    xref_stream = File.read!(Path.join(@fixture_directory, "xref-stream.pdf"))
+    object_stream = File.read!(Path.join(@fixture_directory, "object-stream.pdf"))
+
+    assert {:ok, merged} = Merge.merge([xref_stream, object_stream])
+    assert {:ok, document} = Reader.read(merged)
+    assert length(document.pages) == 2
+
+    assert Text.extract(merged, layout: false) ==
+             {:ok, "Reader milestone fixture\nReader milestone fixture"}
+  end
+end
+
+defmodule NativeElixirPdfUtilities.MergeGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Merge
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.Text
+  alias NativeElixirPdfUtilities.Validators.MergeValidator
+
+  @fixture_directory Paths.fixture("pdf_reader")
+
+  setup do
+    original_limits = Limits.effective()
+    on_exit(fn -> Limits.install(original_limits) end)
+    :ok
+  end
+
   test "rejects excessive merge work before parsing any input" do
+    original = Limits.effective()
+    Limits.install(%{original | max_entries: 100})
+
     assert {:error, {:resource_limit_exceeded, count_diagnostic}} =
              Merge.merge(List.duplicate("not a PDF", 101))
 
     assert count_diagnostic.stage == :limits
     assert count_diagnostic.message == "merge input count exceeds the limit"
 
+    Limits.install(original)
     shared_input = :binary.copy("x", 1_000_001)
 
     assert {:error, {:resource_limit_exceeded, bytes_diagnostic}} =
@@ -120,16 +128,23 @@ defmodule NativeElixirPdfUtilities.MergeTest do
 
     assert bytes_diagnostic.stage == :limits
     assert bytes_diagnostic.message == "aggregate merge input bytes exceed the limit"
+
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator, as: Budget
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             NativeElixirPdfUtilities.Operation.run(__MODULE__, :nested_merge, fn ->
+               :ok = Budget.reserve(:max_input_bytes, original.max_input_bytes - 5, :limits)
+               Merge.merge(["bad", "bad"])
+             end)
   end
 
-  test "merged page counts honor the stricter general or merge-specific cap" do
+  test "merged page counts honor the shared page allowance" do
     source = File.read!(Path.join(@fixture_directory, "classic-xref.pdf"))
     original = Limits.effective()
 
-    for {pdf_limit, merge_limit} <- [{1, 3}, {3, 1}, {2, 3}, {3, 2}, {2, 2}] do
-      Limits.install(%{original | max_pdf_pages: pdf_limit, max_merged_pages: merge_limit})
+    for limit <- [1, 2, 3] do
+      Limits.install(%{original | max_pages: limit})
       assert {:ok, %{pages: [_]}} = Reader.read_validated(source)
-      limit = min(pdf_limit, merge_limit)
 
       for count <- Enum.uniq([max(limit - 1, 1), limit, limit + 1]) do
         inputs = List.duplicate(source, count)
@@ -142,7 +157,7 @@ defmodule NativeElixirPdfUtilities.MergeTest do
             assert diagnostic.operation == :merge
             assert diagnostic.module == Merge
             assert diagnostic.message =~ "#{count} pages"
-            assert diagnostic.message =~ "min(max_pdf_pages, max_merged_pages) (#{limit})"
+            assert diagnostic.message =~ "max_pages (#{limit})"
 
           false ->
             assert {:ok, output} = Merge.merge(inputs)
@@ -153,7 +168,73 @@ defmodule NativeElixirPdfUtilities.MergeTest do
     end
   end
 
-  test "rejects a merged xref that would exceed the readable object count" do
+  test "assembly retains lookup failures during link classification and rewriting" do
+    base = [
+      {1, "<< /Type /Catalog /Pages 2 0 R /Dests << /target [3 0 R /Fit] >> >>"},
+      {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+      {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R] >>"}
+    ]
+
+    for first <- ["<< /Subtype /Text >>", "<< /Subtype /Link /Dest /target >>"],
+        second <- ["<< /Subtype 6 0 R >>", "<< /Subtype /Link /A << /S 6 0 R /D /target >> >>"] do
+      pdf = merge_pdf(base ++ [{4, first}, {5, second}, {6, "6 0 R"}])
+      assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} = Merge.merge([pdf])
+    end
+
+    alias NativeElixirPdfUtilities.Validators.{AssemblyValidator, ResourceBudgetValidator}
+
+    for link <- ["<< /Subtype /Link /Dest 6 0 R >>", "<< /Subtype 7 0 R /Dest [3 0 R /Fit] >>"] do
+      pdf =
+        merge_pdf(
+          base ++ [{4, link}, {5, "<< /Subtype /Text >>"}, {6, "[3 0 R /Fit]"}, {7, "/Link"}]
+        )
+
+      assert {:ok, context} = Reader.read_validated(pdf)
+      assert {:ok, source} = AssemblyValidator.prepare_source(context)
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
+               ResourceBudgetValidator.with_budget(fn ->
+                 :ok = ResourceBudgetValidator.reserve(:max_work, Limits.get(:max_work), :limits)
+                 AssemblyValidator.prepare_selection(source, [1])
+               end)
+
+      assert {:ok, _} = AssemblyValidator.prepare_selection(source, [1])
+    end
+  end
+
+  test "named links survive merge at the exact work boundary" do
+    source =
+      merge_pdf([
+        {1, "<< /Type /Catalog /Pages 2 0 R /Dests << /target [3 0 R /Fit] >> >>"},
+        {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+        {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R] >>"},
+        {4, "<< /Subtype /Link /Rect [1 1 5 5] /Dest 5 0 R >>"},
+        {5, "/target"}
+      ])
+
+    limits = Limits.effective()
+
+    used =
+      NativeElixirPdfUtilities.Operation.run(__MODULE__, :measure, fn ->
+        assert {:ok, _} = Merge.merge([source])
+        NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.snapshot().max_work
+      end)
+
+    for allowance <- [used - 2, used - 1] do
+      Limits.install(%{limits | max_work: allowance})
+      assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} = Merge.merge([source])
+    end
+
+    Limits.install(%{limits | max_work: used})
+    assert {:ok, output} = Merge.merge([source])
+    Limits.install(limits)
+    assert {:ok, %{document: doc, pages: [page]}} = Reader.read_validated(output)
+    [annotation] = page.dictionary["Annots"]
+    assert {:ok, %{"Dest" => [destination, {:name, "Fit"}]}} = Reader.resolve(doc, annotation)
+    assert destination == {:ref, page.ref}
+  end
+
+  test "merging respects the shared parsing allowance and remapping retains its capacity guard" do
     source =
       merge_pdf([
         {1, "<< /Type /Catalog /Pages 2 0 R >>"},
@@ -161,44 +242,35 @@ defmodule NativeElixirPdfUtilities.MergeTest do
         {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"}
       ])
 
-    original_limits = Limits.effective()
+    original = Limits.effective()
 
-    Limits.install(%{
-      original_limits
-      | max_pdf_objects: 6,
-        max_merged_objects: 6
-    })
+    assert {{:ok, _}, used} =
+             NativeElixirPdfUtilities.Operation.run(__MODULE__, :entry_measurement, fn ->
+               result = Merge.merge([source])
 
+               used =
+                 original.max_entries -
+                   NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.remaining(
+                     :max_entries
+                   )
+
+               {result, used}
+             end)
+
+    Limits.install(%{original | max_entries: used})
     assert {:ok, merged} = Merge.merge([source])
-    assert {:ok, _document} = Reader.read(merged)
+    Limits.install(original)
+    assert {:ok, _} = Reader.read(merged)
 
-    Limits.install(%{
-      original_limits
-      | max_pdf_objects: 5,
-        max_merged_objects: 5
-    })
+    Limits.install(%{original | max_entries: used - 1})
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Merge.merge([source])
+    assert diagnostic.stage == :limits and diagnostic.operation == :merge
+    assert diagnostic.message =~ "max_entries"
 
-    assert {:ok, _document} = Reader.read(source)
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               operation: :merge,
-               message: "merged object count exceeds the limit"
-             }}} = Merge.merge([source])
-
-    Limits.install(%{
-      original_limits
-      | max_pdf_objects: 2,
-        max_merged_objects: 2
-    })
+    Limits.install(%{original | max_entries: 2})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
-             MergeValidator.prepare_remapping(
-               [%{objects: [], pages: [], inherited: %{}}],
-               3
-             )
+             MergeValidator.prepare_remapping([%{objects: [], pages: [], inherited: %{}}], 3)
   end
 
   test "preserves preparation-stage outline limits and identifies the failing input" do
@@ -216,16 +288,15 @@ defmodule NativeElixirPdfUtilities.MergeTest do
              ])
 
     original = Limits.effective()
+    assert {:ok, context} = Reader.read_validated(outlined)
 
     for {limit, value, message} <- [
-          {:max_pdf_outline_items, 1, "outline item count exceeds the limit"},
-          {:max_pdf_outline_depth, 1, "outline nesting depth exceeds the limit"},
-          {:max_pdf_outline_title_bytes, 5, "outline title exceeds the byte limit"},
-          {:max_pdf_outline_total_title_bytes, 6,
-           "aggregate outline title bytes exceed the limit"}
+          {:max_entries, 1, "outline item count exceeds the limit"},
+          {:max_depth, 1, "outline nesting depth exceeds the limit"},
+          {:max_decoded_bytes, 5, "outline title exceeds the byte limit"},
+          {:max_decoded_bytes, 6, "aggregate outline title bytes exceed the limit"}
         ] do
       Limits.install(Map.put(original, limit, value))
-      assert {:ok, context} = Reader.read_validated(outlined)
 
       assert {:error, {:resource_limit_exceeded, original_diagnostic}} =
                MergeValidator.prepare(context)
@@ -236,25 +307,19 @@ defmodule NativeElixirPdfUtilities.MergeTest do
       for inputs <- [[outlined], [source, outlined]] do
         assert {:error, {:resource_limit_exceeded, diagnostic}} = Merge.merge(inputs)
 
-        assert diagnostic ==
-                 Map.merge(original_diagnostic, %{
-                   operation: :merge,
-                   module: Merge,
-                   source: "merge input #{length(inputs)}"
-                 })
+        # The same shared ceiling can reject the reader before outline preparation.
+        # Both paths must retain the public operation and failing input context.
+        assert diagnostic.operation == :merge and diagnostic.module == Merge
 
-        assert diagnostic.reason == :resource_limit_exceeded
+        if limit == :max_entries and length(inputs) > value do
+          assert diagnostic.message == "merge input count exceeds the limit"
+        else
+          assert String.starts_with?(diagnostic.source, "merge input ")
+        end
+
+        assert diagnostic.stage == :limits and diagnostic.reason == :resource_limit_exceeded
       end
     end
-  end
-
-  test "adds input context to reader failures without replacing their diagnostic fields" do
-    source = File.read!(Path.join(@fixture_directory, "classic-xref.pdf"))
-    assert {:error, {reason, original}} = Reader.read_validated("not a PDF")
-    assert {:error, {^reason, diagnostic}} = Merge.merge([source, "not a PDF"])
-
-    assert diagnostic ==
-             Map.merge(original, %{operation: :merge, module: Merge, source: "merge input 2"})
   end
 
   test "renumbers pages and injects inherited page attributes" do
@@ -748,15 +813,30 @@ defmodule NativeElixirPdfUtilities.MergeTest do
     assert {:error, {:invalid_pdf_input, _diagnostic}} = Merge.merge([cyclic_pages])
   end
 
-  test "merges xref-stream and object-stream PDFs through the shared reader" do
-    xref_stream = File.read!(Path.join(@fixture_directory, "xref-stream.pdf"))
-    object_stream = File.read!(Path.join(@fixture_directory, "object-stream.pdf"))
+  defp merge_pdf(objects, root_id \\ 1) do
+    header = "%PDF-1.7\n"
 
-    assert {:ok, merged} = Merge.merge([xref_stream, object_stream])
-    assert {:ok, document} = Reader.read(merged)
-    assert length(document.pages) == 2
+    {body, offsets} =
+      Enum.reduce(objects, {header, %{}}, fn {id, source}, {body, offsets} ->
+        rendered = "#{id} 0 obj\n#{source}\nendobj\n"
+        {body <> rendered, Map.put(offsets, id, byte_size(body))}
+      end)
 
-    assert Text.extract(merged, layout: false) ==
-             {:ok, "Reader milestone fixture\nReader milestone fixture"}
+    maximum = Enum.max(Map.keys(offsets))
+    xref_offset = byte_size(body)
+
+    entries =
+      for object <- 0..maximum do
+        case Map.get(offsets, object) do
+          nil -> "0000000000 " <> if(object == 0, do: "65535 f \n", else: "00000 f \n")
+          offset -> String.pad_leading(Integer.to_string(offset), 10, "0") <> " 00000 n \n"
+        end
+      end
+
+    body <>
+      "xref\n0 #{maximum + 1}\n" <>
+      Enum.join(entries) <>
+      "trailer\n<< /Size #{maximum + 1} /Root #{root_id} 0 R >>\n" <>
+      "startxref\n#{xref_offset}\n%%EOF\n"
   end
 end

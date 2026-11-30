@@ -1,5 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ElixirPatternCompatibilityTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.Validators.HtmlPatternValidator
 
   test "Unicode-v sets retain character and finite-string set semantics" do
@@ -186,10 +186,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ElixirPatternCompatibilityTest do
     source = "(a)+"
     assert {:ok, _, work} = HtmlPatternSyntaxValidator.prepare(source, limits)
 
-    assert {:limit, :max_html_pattern_compile_work} =
+    assert {:limit, :max_work} =
              HtmlPatternSyntaxValidator.prepare_execution(source, %{
                limits
-               | max_html_pattern_compile_work: work
+               | max_work: work
+             })
+
+    # The scan and first syntax pass fit exactly. The required capture-reset
+    # pass must stop before it can consume another work unit.
+    assert {:limit, :max_work} =
+             HtmlPatternSyntaxValidator.prepare_execution(source, %{
+               limits
+               | max_work: byte_size(source) + work
              })
 
     assert Process.get(key) == :enclosing_context

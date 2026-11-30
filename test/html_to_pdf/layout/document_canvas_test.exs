@@ -1,6 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentCanvasTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.Limits
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     EmbeddedViewport,
@@ -11,12 +10,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentCanvasTest do
   }
 
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, ResourceValidator}
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "root background wins the canvas while the body paints its box" do
     ResourceContext.run([], HtmlValidator.new_image_budget(), fn parent ->
@@ -85,6 +78,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentCanvasTest do
       assert ResourceContext.current() == parent
     end)
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentCanvasGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.Limits
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.{
+    HtmlParser,
+    Layout,
+    ResourceContext,
+    Style
+  }
+
+  alias NativeElixirPdfUtilities.Validators.{HtmlValidator}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
 
   test "malformed public prepared canvas and canvas-box limits return diagnostics" do
     assert {:ok, dom} = HtmlParser.parse_document_detailed("<div></div>")
@@ -109,12 +122,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentCanvasTest do
                )
 
       assert {:ok, tree} = Style.compute_detailed(dom, [], parent.image_budget)
-      Limits.install(Map.put(Limits.effective(), :max_layout_boxes, 0))
+      Limits.install(Map.put(Limits.effective(), :max_entries, 0))
 
       assert {:error, {:resource_limit_exceeded, diagnostic}} =
                Layout.layout_viewport(tree, 90, 60)
 
-      assert diagnostic.message =~ "max_layout_boxes" and ResourceContext.current() == parent
+      assert diagnostic.message =~ "max_entries" and ResourceContext.current() == parent
       :callback_continued
     end)
     |> then(&assert(&1 == :callback_continued))

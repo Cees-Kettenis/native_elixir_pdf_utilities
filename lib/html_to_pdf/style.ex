@@ -5,10 +5,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   This module applies defaults, inheritance, font resolution, and the CSS
   cascade for the supported text, generated-content, named-counter, selector,
   box, list, link, table, page-break, flexbox, grid, image, static form-control,
-  and embedded-font styling subset. Unsupported properties or invalid values
-  fail the render instead of being ignored.
+  and embedded-font styling subset. Syntax recovery can discard malformed
+  declarations or selector rules. Supported declarations that reach value
+  validation can still return a diagnostic.
   """
 
+  alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
   alias NativeElixirPdfUtilities.HtmlToPdf.TextTransform
   alias NativeElixirPdfUtilities.HtmlToPdf.CounterState
   alias NativeElixirPdfUtilities.HtmlToPdf.CssParser
@@ -24,6 +26,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   alias NativeElixirPdfUtilities.HtmlToPdf.RenderCache
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.HtmlToPdf.CssColor
+  alias NativeElixirPdfUtilities.Validators.CssColorProfileValidator
+  alias NativeElixirPdfUtilities.Validators.CssLinkParameterValidator
+  alias NativeElixirPdfUtilities.Validators.CssCascadeValidator
   alias NativeElixirPdfUtilities.Validators.CssSourceContextValidator
   alias NativeElixirPdfUtilities.Validators.CssValueValidator
   alias NativeElixirPdfUtilities.Validators.FormValidator
@@ -81,6 +87,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     "#PilGi"
   ]
 
+  @inherited_css_fields NativeElixirPdfUtilities.Validators.CssCascadeValidator.inherited_fields()
+  @paint_inherited_fields Enum.filter(
+                            @inherited_css_fields,
+                            &(&1 in ~w(text_fill_color text_stroke_width text_stroke_color image_orientation image_resolution image_rendering color_scheme print_color_adjust forced_color_adjust)a)
+                          )
+  @inherited_css_fields @inherited_css_fields -- @paint_inherited_fields
   @medium_border_width 2.25
   # Fixed style values share literal edge maps across the styled document.
   @zero_edges CssValueValidator.edges(0.0)
@@ -91,10 +103,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   @cell_padding_edges CssValueValidator.edges(0.75)
   @control_padding_edges CssValueValidator.edges(1.5)
   @rem_opaque_style_keys [
+    :_css_attributes,
     :_font_registry,
+    :_hyphenation_dictionaries,
     :font_face,
     :_root_font_face,
     :_inherited_font,
+    :_position_viewport,
+    :_property_registrations,
+    :_font_definitions,
     :image,
     :svg_image,
     :_text_decorations,
@@ -120,6 +137,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           optional(atom()) => term()
         }
   @type render_option :: NativeElixirPdfUtilities.HtmlToPdf.render_option()
+  @type publishing_resource ::
+          {ResourceContext.t(), String.t() | {:document_url, String.t() | nil} | nil}
   @type stylesheet_entry :: %{
           css: String.t(),
           source_kind: :configured | :embedded,
@@ -141,6 +160,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   @doc """
   Computes styles and returns detailed CSS/document diagnostics when validation fails.
 
+  Treat calculated lengths in the styled tree as opaque. They can carry the
+  declaring element's font metrics until layout resolves a percentage against
+  the containing block. To measure a prepared width, pass the element's style
+  and the containing width in points to
+  `NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size/4`.
+
   Table styles preserve `:_table_model`, and cell styles preserve `:_table_cell`.
   Recoverable HTML table model errors remain in `:_table_model.errors`; success
   means renderable input, not that the source table has no conformance errors.
@@ -148,13 +173,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   """
   @spec compute_detailed(term(), [render_option()]) ::
           {:ok, styled_tree()}
-          | {:error,
-             {:invalid_css
-              | :invalid_document
-              | :invalid_options
-              | :unsupported_html
-              | :unsupported_glyph
-              | :resource_limit_exceeded, map()}}
+          | {:error, NativeElixirPdfUtilities.HtmlToPdf.detailed_error_reason()}
   def compute_detailed(dom, opts \\ []) do
     budget =
       case ResourceContext.current() do
@@ -168,13 +187,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   @doc false
   @spec compute_detailed(term(), [render_option()], HtmlValidator.image_budget()) ::
           {:ok, styled_tree()}
-          | {:error,
-             {:invalid_css
-              | :invalid_document
-              | :invalid_options
-              | :unsupported_html
-              | :unsupported_glyph
-              | :resource_limit_exceeded, map()}}
+          | {:error, NativeElixirPdfUtilities.HtmlToPdf.detailed_error_reason()}
   def compute_detailed(dom, opts, image_budget) do
     compute_styles(dom, opts, image_budget, :caller)
   end
@@ -340,7 +353,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                           :caller ->
                             PrintMediaValidator.renderer_context(opts)
                         end),
-                     {:ok, entries} <- stylesheet_entries(dom.children, opts, media_context),
+                     {:ok, entries} <-
+                       stylesheet_entries(dom.children, opts, media_context, :prepare),
                      shadow_entries <-
                        composition.roots
                        |> Enum.sort_by(fn {_scope, root} -> root.order end)
@@ -350,18 +364,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          |> Enum.map(fn style ->
                            %{
                              css: Enum.map_join(style.children, "", & &1.text),
+                             css_origin: stylesheet_origin(style),
                              base_url: Keyword.get(opts, :base_url),
                              trusted_local_resources: false,
                              shadow_scope_id: scope,
                              shadow_parent_scope_id: root.host_tree_scope_id,
                              shadow_host_id: root.host_id,
-                             shadow_depth: root.depth
+                             shadow_depth: root.depth,
+                             scope_owner_id: :maps.get(:parent_id, style, nil)
                            }
                          end)
                        end),
                      entries <- entries ++ shadow_entries,
                      {:ok, stylesheet_entries} <-
                        prepare_stylesheet_entries(entries, media_context),
+                     {:ok, profiles} <- stylesheet_color_profiles(stylesheet_entries, opts),
                      {:ok, css_fonts} <- stylesheet_fonts(stylesheet_entries, opts),
                      {:ok, font_registry} <-
                        font_registry(
@@ -407,6 +424,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
                   base_style = base_style(font_registry, font_families, font_face)
 
+                  counter_styles =
+                    Enum.reduce(stylesheet_entries, %{}, fn entry, acc ->
+                      Map.merge(acc, Map.get(entry.prepared, :counter_styles, %{}))
+                    end)
+
+                  base_style =
+                    if counter_styles == %{},
+                      do: base_style,
+                      else: Map.put(base_style, :_counter_styles, counter_styles)
+
+                  {:ok, dictionaries} =
+                    NativeElixirPdfUtilities.Validators.HyphenationValidator.prepare_dictionaries(
+                      Keyword.get(opts, :hyphenation_dictionaries, %{})
+                    )
+
+                  base_style =
+                    if dictionaries == %{},
+                      do: base_style,
+                      else: Map.put(base_style, :_hyphenation_dictionaries, dictionaries)
+
                   base_style =
                     if mode == :prepare_svg or svg_nodes?(children),
                       do:
@@ -418,52 +455,97 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                         ),
                       else: base_style
 
-                  compiled_rules = compile_selector_rules(rules)
+                  compiled_rules =
+                    compile_selector_rules(rules)
+                    |> Map.put(
+                      :font_definitions,
+                      NativeElixirPdfUtilities.Validators.CssFontRuleValidator.combine(
+                        stylesheet_entries
+                      )
+                    )
+                    |> Map.put(
+                      :registrations,
+                      NativeElixirPdfUtilities.Validators.CssCascadeValidator.registrations(
+                        stylesheet_entries
+                      )
+                    )
 
-                  compute_styles = fn cache ->
+                  functions = CssCascadeValidator.function_definitions(stylesheet_entries)
+
+                  compiled_rules =
+                    if functions == %{},
+                      do: compiled_rules,
+                      else: Map.put(compiled_rules, :functions, functions)
+
+                  position_tries =
+                    Enum.reduce(stylesheet_entries, %{}, fn entry, acc ->
+                      Map.merge(acc, get_in(entry.prepared, [:cascade, :position_tries]) || %{})
+                    end)
+
+                  compiled_rules =
+                    if position_tries == %{},
+                      do: compiled_rules,
+                      else: Map.put(compiled_rules, :position_tries, position_tries)
+
+                  declarative_document = make_ref()
+
+                  css_scope_parents =
+                    Map.new(composition.roots, fn {scope, root} ->
+                      parent = root.host_tree_scope_id
+                      {scope, if(is_map_key(composition.roots, parent), do: parent)}
+                    end)
+
+                  compute_styles = fn cache, query_scope, query_sizes ->
                     root_id =
                       case ResourceContext.current() do
                         nil -> cache
                         document -> document.tree_scope_id
                       end
 
+                    RenderCache.fetch(cache, {:css_element_image_nodes, root_id}, fn ->
+                      if map_size(composition.roots) == 0, do: children, else: []
+                    end)
+
                     context = %{
                       rules: compiled_rules,
+                      options: style_opts,
                       cache: cache,
                       root_selector_id: root_id,
+                      root_children: children,
+                      declarative_document: declarative_document,
+                      css_scope_parents: css_scope_parents,
                       root_canvas_key: make_ref(),
                       image_maps: image_maps,
+                      url_context: url_context,
+                      initial_target: link_context.initial_target,
                       position_viewport: media_context
                     }
 
                     context =
-                      if Map.get(compiled_rules.selectors, :positional_dependent, false) do
-                        context = Map.put(context, :root_children, children)
+                      if query_scope == nil,
+                        do: context,
+                        else:
+                          Map.merge(context, %{query_scope: query_scope, query_sizes: query_sizes})
 
-                        if map_size(composition.roots) > 0,
-                          do:
-                            Map.merge(context, %{
-                              logical_nodes:
-                                Map.merge(
-                                  NativeElixirPdfUtilities.Validators.HtmlSelectedContentValidator.logical_index(
-                                    dom
-                                  ),
-                                  Map.get(composition, :clone_logical_nodes, %{})
-                                ),
-                              consumed_shadow_roots: composition.roots
-                            }),
-                          else: context
-                      else
-                        context
-                      end
+                    context =
+                      if :maps.get(:positional_dependent, compiled_rules.selectors, false) or
+                           map_size(composition.roots) > 0,
+                         do:
+                           NativeElixirPdfUtilities.HtmlToPdf.CssSelector.prepare_context(
+                             context,
+                             dom,
+                             children,
+                             composition
+                           ),
+                         else: context
 
                     style_opts = Keyword.put(style_opts, :__render_cache__, cache)
 
                     case fragment_root_style(children, base_style, context, style_opts) do
-                      {:ok, nil} ->
-                        {:ok, Map.merge(%{type: :document, children: []}, link_metadata)}
-
                       {:ok, root_style} ->
+                        children = if root_style == nil, do: [], else: children
+                        root_style = root_style || base_style
+
                         with {:ok, styled_children, _counters} <-
                                style_children(
                                  children,
@@ -498,12 +580,82 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                            %{
                              type: :document,
                              children: styled_children,
+                             _named_regions:
+                               RenderCache.fetch(
+                                 cache,
+                                 {:named_regions, context.root_canvas_key},
+                                 fn -> false end
+                               ),
+                             _line_grid_enabled:
+                               RenderCache.fetch(
+                                 cache,
+                                 {:line_grid, context.root_canvas_key},
+                                 fn -> false end
+                               ),
+                             publishing_base_style: root_style,
+                             document_recto:
+                               NativeElixirPdfUtilities.HtmlToPdf.PageGeometry.recto(
+                                 body_style || root_canvas_style || root_style
+                               ),
+                             document_break_before:
+                               Map.get(root_canvas_style || %{}, :break_before, :auto),
+                             css_page_rules:
+                               Enum.flat_map(stylesheet_entries, fn entry ->
+                                 if Map.get(entry, :shadow_scope_id) != nil do
+                                   []
+                                 else
+                                   rules = Map.get(entry.prepared, :page_rules, [])
+
+                                   if rules == [] do
+                                     []
+                                   else
+                                     base =
+                                       cond do
+                                         entry.trusted_local_resources ->
+                                           entry.base_url
+
+                                         url_context.authored_base? ->
+                                           {:document_url, url_context.resolution_base}
+
+                                         entry.base_url == nil or
+                                             URI.parse(entry.base_url).scheme == nil ->
+                                           entry.base_url
+
+                                         true ->
+                                           {:document_url, entry.base_url}
+                                       end
+
+                                     source = {ResourceContext.current(), base}
+                                     Enum.map(rules, &Map.put(&1, :resource_context, source))
+                                   end
+                                 end
+                               end),
                              document_canvas: canvas,
+                             document_zoom: :maps.get(:zoom, root_canvas_style || %{}, 1.0),
+                             document_root_query:
+                               case root_canvas_style do
+                                 %{_query_container: _} ->
+                                   Map.take(root_canvas_style, [
+                                     :_query_container,
+                                     :contain,
+                                     :contain_intrinsic_height,
+                                     :container_type,
+                                     :writing_mode
+                                   ])
+
+                                 _ ->
+                                   nil
+                               end,
                              document_root_sizing:
                                NativeElixirPdfUtilities.Validators.CssSizingValidator.prepare_root(
                                  root_canvas_style
                                )
                            }
+                           |> then(fn styled ->
+                             if profiles == %{},
+                               do: styled,
+                               else: Map.put(styled, :css_color_profiles, profiles)
+                           end)
                            |> Map.merge(link_metadata)
                            |> Map.merge(
                              if MapSet.size(link_context.selected) == 0,
@@ -520,33 +672,51 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     end
                   end
 
-                  scoped_compute = fn cache ->
+                  scoped_compute = fn cache, query_scope, query_sizes ->
                     # Native temporal formats also depend on inherited language,
                     # even when the author stylesheet has no :lang selector.
                     LanguageValidator.with_composed_document(
                       dom,
                       composition.roots,
-                      Map.get(composition, :clone_logical_nodes, %{}),
+                      :maps.get(:clone_logical_nodes, composition, %{}),
                       cache,
                       fn ->
-                        TextTransform.with_document(fn -> compute_styles.(cache) end)
+                        TextTransform.with_document(fn ->
+                          CssColor.with_profiles(profiles, fn ->
+                            compute_styles.(cache, query_scope, query_sizes)
+                          end)
+                        end)
                       end
                     )
                   end
 
                   result =
-                    case ResourceContext.current() do
-                      nil -> RenderCache.run(scoped_compute)
-                      context -> scoped_compute.(context.scope)
+                    case {mode, document_url} do
+                      {:render, url} when url == :caller or elem(url, 0) == :document_viewport ->
+                        NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.settle(
+                          fn scope, sizes ->
+                            if map_size(sizes) == 0 and ResourceContext.current() != nil,
+                              do: scoped_compute.(ResourceContext.current().scope, scope, sizes),
+                              else: RenderCache.run(&scoped_compute.(&1, scope, sizes))
+                          end,
+                          fn tree -> measure_query_boxes(tree, opts, url) end
+                        )
+
+                      _ ->
+                        case ResourceContext.current() do
+                          nil -> RenderCache.run(&scoped_compute.(&1, nil, %{}))
+                          context -> scoped_compute.(context.scope, nil, %{})
+                        end
                     end
 
                   case result do
                     {:ok, styled_tree} ->
-                      {:ok,
-                       if(mode == :prepare_svg,
-                         do: Map.put(styled_tree, :type, :svg_prepared_document),
-                         else: styled_tree
-                       )}
+                      if mode == :prepare_svg,
+                        do: {:ok, Map.put(styled_tree, :type, :svg_prepared_document)},
+                        else:
+                          NativeElixirPdfUtilities.Validators.CssEffectsValidator.resolve_references(
+                            styled_tree
+                          )
 
                     {:error, :invalid_document} ->
                       {:error, style_error_detail(dom, opts)}
@@ -637,7 +807,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                  Map.put(
                    entry,
                    :applicable,
-                   MapSet.member?(selected, Map.get(entry.node, :_selector_id))
+                   MapSet.member?(selected, :maps.get(:_selector_id, entry.node, nil))
                  )
                end),
              {:ok, prepared} <-
@@ -648,7 +818,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                    provenance,
                    fn context_entries, inline, observe, select ->
                      {:ok, rules} = stylesheet_rules(context_entries)
-                     compiled = compile_selector_rules(rules)
+
+                     compiled =
+                       compile_selector_rules(rules)
+                       |> Map.put(
+                         :font_definitions,
+                         NativeElixirPdfUtilities.Validators.CssFontRuleValidator.combine(
+                           context_entries
+                         )
+                       )
+                       |> Map.put(
+                         :registrations,
+                         NativeElixirPdfUtilities.Validators.CssCascadeValidator.registrations(
+                           context_entries
+                         )
+                       )
+
+                     functions = CssCascadeValidator.function_definitions(context_entries)
+
+                     compiled =
+                       if functions == %{},
+                         do: compiled,
+                         else: Map.put(compiled, :functions, functions)
 
                      RenderCache.run(fn cache ->
                        context = %{
@@ -656,7 +847,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          cache: cache,
                          root_selector_id: cache,
                          root_children: children,
+                         position_viewport: media_context,
                          source_budget: budget,
+                         source_selectors:
+                           for(
+                             {pseudo, index} <- compiled.selectors,
+                             is_map(index) and map_size(index) > 0,
+                             do: pseudo
+                           ),
+                         source_pseudos:
+                           Enum.filter(
+                             [
+                               :before,
+                               :after,
+                               :first_letter,
+                               :marker,
+                               :footnote_call,
+                               :footnote_marker
+                             ],
+                             &(map_size(Map.fetch!(compiled.selectors, &1)) > 0)
+                           ),
                          inline_records: inline,
                          source_context_observer: observe,
                          source_selection_observer: select
@@ -719,9 +929,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          end
                        end
 
-                       if Map.get(compiled.selectors, :language_dependent, false),
-                         do: LanguageValidator.with_document(children, cache, traverse),
-                         else: traverse.()
+                       LanguageValidator.with_document(children, cache, traverse)
                      end)
                    end,
                    budget
@@ -747,6 +955,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       font_size: 12.0,
       font_style: :normal,
       font_weight: 400,
+      font_width: 100,
+      font_oblique: nil,
       letter_spacing: 0.0,
       line_height: 14.4,
       line_height_normal: true,
@@ -757,6 +967,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       quotes: :auto,
       white_space: :normal
     }
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssTextSpacingValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssWritingModeValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssInitialLetterValidator.defaults())
+    |> Map.put(:dominant_baseline, :auto)
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssTextDecorationValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssTextShadowValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.CssTextEmphasisValidator.defaults())
+    |> Map.merge(NativeElixirPdfUtilities.Validators.RubyValidator.defaults())
   end
 
   defp source_base_style(children) do
@@ -773,13 +992,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   defp source_selection_children(children, context, ancestors) do
     Enum.each(children, fn node ->
       if node.type == :element do
-        Enum.each(context.rules.selectors, fn {pseudo, index} ->
-          if is_map(index) do
-            Enum.each(matching_declarations(context, node, ancestors, pseudo), fn matched ->
-              record = Map.get(matched, :source_record, matched)
-              :ok = context.source_selection_observer.(record, node, pseudo)
-            end)
-          end
+        Enum.each(context.source_selectors, fn pseudo ->
+          Enum.each(matching_declarations(context, node, ancestors, pseudo), fn matched ->
+            record = Map.get(matched, :source_record, matched)
+            :ok = context.source_selection_observer.(record, node, pseudo)
+          end)
         end)
 
         source_selection_children(source_children(node), context, [node | ancestors])
@@ -794,7 +1011,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     # table preparation. Reuse canonical span/model preparation for that source.
     with {:ok, children} <- HtmlTableValidator.prepare_document(children) do
       Enum.reduce_while(children, :ok, fn node, :ok ->
-        HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+        HtmlValidator.reserve_render_resource(:max_work, 1, :html)
 
         result =
           case node do
@@ -822,7 +1039,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                        [node | ancestors],
                        consumer
                      ) do
-                case Map.get(node, :content) do
+                case :maps.get(:content, node, nil) do
                   %{type: :document_fragment} = fragment ->
                     unresolved_source_context(fragment, consumer, :template_insertion_context)
 
@@ -844,7 +1061,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp source_children(node) do
-    if node.tag == "details" and Map.get(node, :namespace, :html) == :html do
+    if node.tag == "details" and :maps.get(:namespace, node, :html) == :html do
       HtmlValidator.source_disclosure_children(node)
     else
       node.children
@@ -852,40 +1069,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp source_pseudo_contexts(node, style, rules, ancestors, consumer) do
-    Enum.reduce_while([:before, :after], :ok, fn pseudo, :ok ->
-      declarations = matching_declarations(rules, node, ancestors, pseudo)
+    Enum.reduce_while(
+      rules.source_pseudos,
+      :ok,
+      fn pseudo, :ok ->
+        declarations = matching_declarations(rules, node, ancestors, pseudo)
 
-      result =
-        case declarations do
-          [] ->
-            :ok
+        result =
+          case declarations do
+            [] ->
+              :ok
 
-          _ ->
-            with {:ok, context} <-
-                   apply_author_styles(
-                     text_style(style) |> Map.put(:display, :inline),
-                     node,
-                     ancestors,
-                     rules,
-                     pseudo,
-                     declarations
-                   ),
-                 do:
-                   HtmlValidator.consume_source_style_context(consumer, node, pseudo, %{
-                     status: :resolved,
-                     style: context
-                   })
+            _ ->
+              with {:ok, context} <-
+                     apply_author_styles(
+                       text_style(style) |> Map.put(:display, :inline),
+                       node,
+                       ancestors,
+                       rules,
+                       pseudo,
+                       declarations
+                     ),
+                   do:
+                     HtmlValidator.consume_source_style_context(consumer, node, pseudo, %{
+                       status: :resolved,
+                       style: context
+                     })
+          end
+
+        case result do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
         end
-
-      case result do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
       end
-    end)
+    )
   end
 
   defp unresolved_source_context(node, consumer, reason) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :html)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :html)
 
     with :ok <-
            HtmlValidator.consume_source_style_context(consumer, node, nil, %{
@@ -893,13 +1114,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
              reason: reason
            }),
          :ok <-
-           Enum.reduce_while(Map.get(node, :children, []), :ok, fn child, :ok ->
+           Enum.reduce_while(:maps.get(:children, node, []), :ok, fn child, :ok ->
              case unresolved_source_context(child, consumer, reason) do
                :ok -> {:cont, :ok}
                error -> {:halt, error}
              end
            end) do
-      case Map.get(node, :content) do
+      case :maps.get(:content, node, nil) do
         %{type: :document_fragment} = fragment ->
           unresolved_source_context(fragment, consumer, :template_insertion_context)
 
@@ -914,6 +1135,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           {:ok, [stylesheet_entry()]}
           | {:error, :invalid_document | :invalid_stylesheet_options | {atom(), map()}}
   def load_stylesheets(dom, opts) do
+    HtmlValidator.with_render_budget(fn -> document_stylesheets(dom, opts, :load) end)
+  end
+
+  defp document_stylesheets(dom, opts, mode) do
     NativeElixirPdfUtilities.Validators.HtmlRecoveryValidator.with_render_options(opts, fn ->
       font_options = Font.normalize_options(opts)
 
@@ -924,7 +1149,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
           with {:ok, media_context} <-
                  PrintMediaValidator.renderer_context(opts),
-               do: stylesheet_entries(children, opts, media_context)
+               do: stylesheet_entries(children, opts, media_context, mode)
 
         {:error, {:invalid_options, _diagnostic}} ->
           {:error, :invalid_stylesheet_options}
@@ -939,10 +1164,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   @spec prepare_stylesheets(term(), [render_option()]) ::
           {:ok, [map()]} | {:error, atom() | {atom(), map()}}
   def prepare_stylesheets(dom, opts) do
-    with {:ok, entries} <- load_stylesheets(dom, opts),
-         {:ok, media_context} <-
-           PrintMediaValidator.renderer_context(opts),
-         do: prepare_stylesheet_entries(entries, media_context)
+    HtmlValidator.with_render_budget(fn ->
+      with {:ok, entries} <- document_stylesheets(dom, opts, :prepare),
+           {:ok, media_context} <- PrintMediaValidator.renderer_context(opts),
+           do: prepare_stylesheet_entries(entries, media_context)
+    end)
   end
 
   defp prepare_stylesheet_entries(entries, media_context, source? \\ false) do
@@ -957,20 +1183,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       fn ->
         Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, prepared_entries} ->
           prepared =
-            if source?,
-              do:
+            case entry do
+              %{prepared: parsed} ->
+                {:ok, parsed}
+
+              _ when source? ->
                 CssParser.prepare_source_stylesheet(
                   entry.css,
-                  Map.get(entry, :descriptor),
+                  :maps.get(:descriptor, entry, nil),
                   media_context
-                ),
-              else: CssParser.prepare_stylesheet(entry.css, media_context)
+                )
+
+              _ ->
+                CssParser.prepare_stylesheet(entry.css, media_context)
+            end
 
           with {:ok, prepared} <- prepared,
                prepared =
                  if(source?,
                    do:
-                     if(Map.get(entry, :applicable, true),
+                     if(:maps.get(:applicable, entry, true),
                        do: Map.put(prepared, :stylesheet_applicable, true),
                        else:
                          Map.merge(prepared, %{
@@ -1003,6 +1235,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         end
       end
     )
+  end
+
+  defp measure_query_boxes(tree, opts, document_url) do
+    with {:ok, tree} <-
+           NativeElixirPdfUtilities.HtmlToPdf.FontFallback.resolve(
+             tree,
+             Keyword.get(opts, :unsupported_glyphs, :replace)
+           ) do
+      case document_url do
+        {:document_viewport, _url, {width, height}, _media} ->
+          NativeElixirPdfUtilities.HtmlToPdf.Layout.layout_viewport(tree, width, height)
+
+        :caller ->
+          NativeElixirPdfUtilities.HtmlToPdf.Layout.layout(
+            Map.put(tree, :_css_pixel_viewport, true),
+            opts
+          )
+      end
+    end
   end
 
   defp style_children(
@@ -1067,14 +1318,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
   # Keep the authored or cloned identity on the box-owning styled node. Pseudo
   # nodes remain generated nodes and never impersonate an authored element.
-  defp style_node(node, inherited_style, rules, ancestors, opts, counters, parent_counters) do
+  defp style_node(node, inherited_style, rules, ancestors, opts, counters_before, parent_counters) do
     case style_prepared_node(
            node,
            inherited_style,
            rules,
            ancestors,
            opts,
-           counters,
+           counters_before,
            parent_counters
          ) do
       {:ok, rendered, sibling_counters, counters} ->
@@ -1088,32 +1339,145 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           Enum.map(rendered, fn styled ->
             styled = Map.update!(styled, :style, &HtmlValidator.list_paint_style/1)
 
-            if Map.get(node, :type) == :element and Map.get(styled, :tag) == Map.get(node, :tag),
-              do:
-                Map.merge(
-                  :maps.with(
-                    [
-                      :attributes,
-                      :namespace,
-                      :attribute_namespaces,
-                      :attribute_order,
-                      :node_id,
-                      :document_id,
-                      :tree_scope_id,
-                      :parent_id,
-                      :composed_parent_id,
-                      :source,
-                      :cloned_from_node_id,
-                      :_html_translate,
-                      :_html_inert,
-                      :_html_editable
-                    ],
-                    node
-                  ),
+            styled =
+              case styled.style do
+                %{display: :list_item} = style when not is_map_key(style, :_list_marker) ->
+                  %{
+                    styled
+                    | style:
+                        generated_marker_style(node, style, rules, ancestors, counters_before)
+                  }
+
+                _ ->
                   styled
-                ),
-              else: styled
+              end
+
+            styled =
+              if Map.get(styled.style, :publishing_float) == :footnote do
+                Enum.reduce([:footnote_call, :footnote_marker], styled, fn pseudo, styled ->
+                  pseudo_style =
+                    generated_value(
+                      generated_content_style(node, pseudo, styled.style, rules, ancestors)
+                    )
+
+                  if pseudo_style == nil,
+                    do: styled,
+                    else: Map.update!(styled, :style, &Map.put(&1, pseudo, pseudo_style))
+                end)
+              else
+                styled
+              end
+
+            styled =
+              if is_list(Map.get(styled.style, :content)) and
+                   not String.starts_with?(styled.tag, "::") do
+                # Reuse the same content owner for replacement and pseudo content.
+                replacements =
+                  generated_value(
+                    generated_content_node(
+                      node,
+                      :replacement,
+                      styled.style,
+                      Map.put(rules, :replacement_style, styled.style),
+                      ancestors,
+                      sibling_counters || CounterState.new()
+                    )
+                  )
+
+                %{styled | children: Enum.flat_map(replacements, & &1.children)}
+              else
+                styled
+              end
+
+            styled =
+              case styled do
+                %{style: %{display: :list_item, _display_outer: outer} = style}
+                when outer in [:inline, :run_in] ->
+                  if Map.get(style, :_flow_root, false) and
+                       Map.get(style, :list_style_position, :outside) == :outside do
+                    # An atomic inline list item's outside marker hangs beyond its
+                    # own principal box and does not increase the inline advance.
+                    item_style =
+                      anonymous_box_style(style, :list_item)
+                      |> Map.merge(
+                        Map.take(style, [
+                          :_list_marker,
+                          :_marker_content,
+                          :list_marker_type,
+                          :list_style_image
+                        ])
+                      )
+
+                    body = %{
+                      type: :element,
+                      tag: "span",
+                      style: item_style,
+                      children: styled.children
+                    }
+
+                    %{styled | style: Map.put(style, :display, :inline_block), children: [body]}
+                  else
+                    {markers, gap} =
+                      NativeElixirPdfUtilities.HtmlToPdf.ListMarker.nodes(
+                        style,
+                        text_style(style),
+                        :disc,
+                        1
+                      )
+
+                    display =
+                      if Map.get(style, :_flow_root, false), do: :inline_block, else: :inline
+
+                    %{
+                      styled
+                      | style: Map.put(style, :display, display),
+                        children: markers ++ gap ++ styled.children
+                    }
+                  end
+
+                _ ->
+                  styled
+              end
+
+            if :maps.get(:type, node, nil) == :element and
+                 :maps.get(:tag, styled, nil) == :maps.get(:tag, node, nil),
+               do:
+                 Map.merge(
+                   :maps.with(
+                     [
+                       :attributes,
+                       :namespace,
+                       :attribute_namespaces,
+                       :attribute_order,
+                       :node_id,
+                       :document_id,
+                       :tree_scope_id,
+                       :parent_id,
+                       :composed_parent_id,
+                       :source,
+                       :list_whitespace_before,
+                       :cloned_from_node_id,
+                       :_html_translate,
+                       :_html_inert,
+                       :_html_editable
+                     ],
+                     node
+                   ),
+                   styled
+                 ),
+               else: styled
           end)
+
+        rendered =
+          if sibling_counters != nil and sibling_counters.values != %{} and
+               (Map.has_key?(:maps.get(:attributes, node, %{}), "id") or
+                  Enum.any?(
+                    rendered,
+                    &(Map.has_key?(&1.style, :string_set) or Map.has_key?(&1.style, :running_name) or
+                        Map.get(&1.style, :publishing_float) == :footnote)
+                  )),
+             do: Enum.map(rendered, &Map.put(&1, :publishing_counters, sibling_counters)),
+             else: rendered
 
         {:ok, rendered, sibling_counters, counters}
 
@@ -1137,7 +1501,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
       %{type: :element, namespace: :svg} ->
         svg_ancestors =
-          for ancestor <- ancestors, Map.get(ancestor, :namespace) == :svg, do: ancestor.tag
+          for ancestor <- ancestors,
+              :maps.get(:namespace, ancestor, nil) == :svg,
+              do: ancestor.tag
 
         applicable? =
           NativeElixirPdfUtilities.Validators.SvgForeignObjectValidator.layout_applicable?(
@@ -1164,7 +1530,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
           outer? = not Enum.any?(ancestors, &(Map.get(&1, :namespace) == :svg))
 
-          if outer? and not Map.get(style, :_svg_measurement_only, false) do
+          if outer? and not :maps.get(:_svg_measurement_only, style, false) do
             with {:ok, scene} <-
                    NativeElixirPdfUtilities.HtmlToPdf.SvgScene.prepare(
                      prepared,
@@ -1197,10 +1563,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       %{type: :element, tag: tag, attributes: attributes, children: children}
       when is_binary(tag) and is_map(attributes) and is_list(children) ->
         case tag do
-          tag when tag in ["base", "style", "meta", "title"] ->
-            {:ok, [], counters, counters}
-
-          "head" ->
+          tag when tag in ["base", "style", "meta"] ->
             {:ok, [], counters, counters}
 
           "noframes" ->
@@ -1222,7 +1585,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                    {:ok, plan} <-
                      NativeElixirPdfUtilities.Validators.FramesetValidator.prepare(
                        attributes,
-                       Map.get(inherited_style, :_frameset_parent),
+                       :maps.get(:_frameset_parent, inherited_style, nil),
                        style
                      ),
                    style <- Map.put(style, :_frameset, plan),
@@ -1257,9 +1620,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             with {:ok, element_style} <-
                    element_style(node, inherited_style, rules, ancestors, opts) do
               children =
-                if Map.get(element_style, :_html_content_skipped, false), do: [], else: children
+                if :maps.get(:_html_content_skipped, element_style, false), do: [], else: children
 
-              case Map.get(element_style, :display) do
+              case :maps.get(:display, element_style, nil) do
                 :none ->
                   {:ok, [], counters, counters}
 
@@ -1279,9 +1642,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     )
 
                   element_style =
-                    HtmlValidator.prepare_list_marker(
+                    prepare_element_marker(
+                      node,
                       element_style,
-                      CounterState.value(element_counters, "list-item")
+                      rules,
+                      ancestors,
+                      element_counters
                     )
 
                   with {:ok, before, before_counters} <-
@@ -1326,7 +1692,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                         "body" ->
                           [
                             Map.merge(
-                              if(Map.get(element_style, :_svg_prepare, false),
+                              if(:maps.get(:_svg_prepare, element_style, false),
                                 do: node,
                                 else: %{}
                               ),
@@ -1346,11 +1712,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                                 %{
                                   child
                                   | style:
-                                      Map.put(
-                                        style,
+                                      style
+                                      |> Map.put(
                                         :document_overflow,
-                                        Map.get(element_style, :overflow, :visible)
+                                        :maps.get(:overflow, element_style, :visible)
                                       )
+                                      |> then(fn style ->
+                                        case Map.take(element_style, [
+                                               :scrollbar_width,
+                                               :scrollbar_color,
+                                               :scrollbar_gutter
+                                             ]) do
+                                          settings when map_size(settings) == 0 ->
+                                            style
+
+                                          settings ->
+                                            Map.put(style, :document_scrollbar, settings)
+                                        end
+                                      end)
                                 }
 
                               _ ->
@@ -1391,7 +1770,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          do:
                            NativeElixirPdfUtilities.Validators.FramesetValidator.prepare_frame(
                              attributes,
-                             Map.get(inherited_style, :_frameset_parent)
+                             :maps.get(:_frameset_parent, inherited_style, nil)
                            ),
                          else:
                            with {:ok, initial} <-
@@ -1480,6 +1859,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           _ ->
             with {:ok, element_style} <-
                    element_style(node, inherited_style, rules, ancestors, opts),
+                 {:ok, element_style} <-
+                   prepare_control_parts(node, element_style, rules, ancestors),
                  element_style <-
                    NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_control_box(
                      node,
@@ -1556,7 +1937,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                      [node | ancestors],
                      opts
                    ) do
-              case Map.get(element_style, :display) do
+              case :maps.get(:display, element_style, nil) do
                 _ when is_map_key(element_style, :_html_content_skipped) ->
                   skipped =
                     Map.merge(
@@ -1565,6 +1946,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     )
 
                   {:ok, [skipped], counters, counters}
+
+                :none when tag in ["head", "title"] ->
+                  {:ok, [], counters, counters}
 
                 :none ->
                   {:ok, [%{type: :element, tag: tag, style: element_style, children: []}],
@@ -1584,9 +1968,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     )
 
                   element_style =
-                    HtmlValidator.prepare_list_marker(
+                    prepare_element_marker(
+                      node,
                       element_style,
-                      CounterState.value(element_counters, "list-item")
+                      rules,
+                      ancestors,
+                      element_counters
                     )
 
                   element_style =
@@ -1595,7 +1982,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                             Map.has_key?(element_style, :_range_state) or
                             Map.has_key?(element_style, :_color_state) or
                             Map.has_key?(element_style, :_temporal_display)) and
-                         Map.get(element_style, :form_kind) != :input_button and
+                         :maps.get(:form_kind, element_style, nil) != :input_button and
                          not Map.has_key?(element_style, :_image_input_state) and
                          not Map.has_key?(element_style, :_file_display) do
                       control = %{
@@ -1666,6 +2053,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                   element_style =
                     Map.merge(element_style, Map.take(node, [:_table_model, :_table_cell]))
 
+                  preserve_list_space? =
+                    tag in ~w(ul ol menu dir) and
+                      NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.collapse_mode(
+                        element_style
+                      ) not in [:collapse, :discard]
+
                   with rendered_children when is_list(rendered_children) <-
                          if(
                            NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator.source_completion?(
@@ -1678,7 +2071,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                                else:
                                  if(
                                    tag == "select" and
-                                     Map.get(element_style, :form_kind) == :base_select,
+                                     :maps.get(:form_kind, element_style, nil) == :base_select,
                                    do:
                                      case Enum.find(children, &(Map.get(&1, :tag) == "button")) do
                                        nil -> node._initial_form_state.selection.children
@@ -1687,7 +2080,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                                    else:
                                      if(
                                        tag == "option" and
-                                         Map.get(element_style, :_base_select, false),
+                                         :maps.get(:_base_select, element_style, false),
                                        do: children,
                                        else: static_form_children(node, children)
                                      )
@@ -1705,16 +2098,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          ),
                        {:ok, styled_children, counters} <-
                          style_children(
-                           rendered_children,
-                           if(get_in(node, [:_initial_form_state, :placeholder_shown]),
-                             do:
-                               Map.put(
-                                 text_style(element_style),
-                                 :color,
-                                 {117 / 255, 117 / 255, 117 / 255}
-                               ),
-                             else: text_style(element_style)
+                           if(preserve_list_space?,
+                             do: list_source_children(rendered_children, node),
+                             else: rendered_children
                            ),
+                           control_text_style(node, element_style),
                            rules,
                            [node | ancestors],
                            opts,
@@ -1738,7 +2126,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                          ),
                        {:ok, picker, counters} <-
                          if(
-                           tag == "select" and Map.get(element_style, :form_kind) == :base_select,
+                           tag == "select" and
+                             :maps.get(:form_kind, element_style, nil) == :base_select,
                            do:
                              generated_content_node(
                                node,
@@ -1750,6 +2139,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                              ),
                            else: {:ok, [], counters}
                          ) do
+                    styled_children =
+                      case get_in(element_style, [:_control_parts, :placeholder]) do
+                        %{display: :none} -> []
+                        _ -> styled_children
+                      end
+
+                    styled_children =
+                      if tag in ~w(ul ol menu dir) and not preserve_list_space?,
+                        do: inline_list_spacing(styled_children, element_style),
+                        else: styled_children
+
                     rendered_children = before ++ styled_children ++ picker ++ after_content
 
                     rendered_children =
@@ -1782,19 +2182,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                       end
 
                     rendered_children =
-                      if tag == "select" and Map.get(element_style, :appearance) != :base_select,
-                        do: TextTransform.resolve_children(rendered_children),
-                        else: rendered_children
+                      if tag == "select" and
+                           :maps.get(:appearance, element_style, nil) != :base_select,
+                         do: TextTransform.resolve_children(rendered_children),
+                         else: rendered_children
 
                     element_style =
-                      if tag == "select" and Map.get(element_style, :appearance) != :base_select do
+                      if tag == "select" and
+                           :maps.get(:appearance, element_style, nil) != :base_select do
                         state = element_style._select_state
 
                         rows =
                           Enum.flat_map(rendered_children, fn row ->
                             cond do
                               get_in(row, [:style, :display]) == :none -> []
-                              Map.get(row, :tag) == "optgroup" -> row.children
+                              :maps.get(:tag, row, nil) == "optgroup" -> row.children
                               true -> [row]
                             end
                           end)
@@ -1808,7 +2210,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                             Enum.reduce(rows, 0.0, fn row, width ->
                               text =
                                 Enum.map_join(
-                                  Map.get(row, :children, []),
+                                  :maps.get(:children, row, []),
                                   &Map.get(&1, :text, "")
                                 )
 
@@ -1857,13 +2259,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                             max(
                               height,
                               max(
-                                case Map.get(row_style, :height) do
+                                case :maps.get(:height, row_style, nil) do
                                   height when is_number(height) -> height
                                   _ -> 0.0
                                 end,
                                 max(
                                   row_style.line_height,
-                                  case Map.get(row_style, :min_height) do
+                                  case :maps.get(:min_height, row_style, nil) do
                                     height when is_number(height) -> height
                                     _ -> 0.0
                                   end
@@ -1931,14 +2333,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     element =
                       Map.merge(
                         if(
-                          Map.get(element_style, :_svg_prepare, false) or
-                            Map.get(node, :namespace) == :mathml,
+                          :maps.get(:_svg_prepare, element_style, false) or
+                            :maps.get(:namespace, node, nil) == :mathml,
                           do: node,
                           else: %{}
                         ),
                         %{
                           type: :element,
-                          tag: tag,
+                          tag:
+                            case :maps.get(:_display_role, element_style, nil) do
+                              :ruby -> "ruby"
+                              :ruby_base -> "rb"
+                              :ruby_text -> "rt"
+                              :ruby_base_container -> "rbc"
+                              :ruby_text_container -> "rtc"
+                              _ -> tag
+                            end,
                           style: element_style,
                           children: rendered_children
                         }
@@ -1946,9 +2356,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
                     result =
                       if element_style.display == :contents do
-                        {:ok, rendered_children}
+                        {:ok, StyledText.contents_children(element)}
                       else
-                        if Map.get(node, :namespace) == :mathml and
+                        if :maps.get(:namespace, node, nil) == :mathml and
                              MathLayoutValidator.independent_math_context?(ancestors) do
                           with {:ok, length_context} <-
                                  MathLayoutValidator.prepare_css_context(opts),
@@ -1969,10 +2379,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                             atom = %{
                               element
                               | style: atom_style,
-                                children: Map.get(measured, :positioned_nodes, [])
+                                children: :maps.get(:positioned_nodes, measured, [])
                             }
 
-                            if Map.get(element_style, :_math_display) == :block do
+                            if :maps.get(:_math_display, element_style, nil) == :block do
                               block_style =
                                 if tag == "math", do: element_style, else: owner_style
 
@@ -2079,7 +2489,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                        )
                        |> Map.put(:display, :image)
                        |> Map.put(:image, Map.fetch!(image_style, :image))
-                       |> Map.merge(Map.get(image_style, :svg_document_fitting, %{})), []}
+                       |> Map.merge(:maps.get(:svg_document_fitting, image_style, %{})), []}
                   end
                 end
             end
@@ -2092,7 +2502,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp generated_content_node(node, pseudo_element, inherited_style, rules, ancestors, counters) do
-    if Map.get(inherited_style, :_html_content_skipped, false) do
+    if :maps.get(:_html_content_skipped, inherited_style, false) do
       {:ok, [], counters}
     else
       case generated_content_style(node, pseudo_element, inherited_style, rules, ancestors) do
@@ -2100,56 +2510,78 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           {:ok, [], counters}
 
         {:ok, style} ->
+          style =
+            Map.update(style, :counter_reset, [], fn resets ->
+              Enum.map(resets, fn
+                {name, {:reversed, :auto}} ->
+                  increments =
+                    style
+                    |> Map.get(:counter_increment, [])
+                    |> Enum.with_index()
+                    |> Enum.filter(fn {{counter, _}, _} -> counter == name end)
+
+                  increment =
+                    case increments do
+                      [] ->
+                        if name == "list-item" and style.display == :list_item, do: -1, else: 0
+
+                      increments ->
+                        implicit = Map.get(style, :counter_increment_implicit, MapSet.new())
+
+                        Enum.sum_by(increments, fn {{_, n}, index} ->
+                          if MapSet.member?(implicit, index), do: -1, else: n
+                        end)
+                    end
+
+                  {name, {:reversed, -2 * increment}}
+
+                reset ->
+                  reset
+              end)
+            end)
+
           counters =
-            CounterState.apply(
-              style,
-              counters,
-              counters,
-              {node._selector_id, pseudo_element},
-              :pseudo
-            )
-
-          {text, counters} =
-            if style.display == :none do
-              {"", counters}
-            else
-              generated_content_text(
-                Map.get(style, :content, :none),
-                node.attributes,
-                counters,
-                NativeElixirPdfUtilities.Validators.HtmlQuoteValidator.pairs(
+            if pseudo_element == :replacement,
+              do: counters,
+              else:
+                CounterState.apply(
                   style,
-                  node,
-                  ancestors
+                  counters,
+                  counters,
+                  NativeElixirPdfUtilities.HtmlToPdf.CssSelector.owner_identity(
+                    node,
+                    pseudo_element
+                  ),
+                  :pseudo
                 )
-              )
-            end
 
-          case {Map.get(style, :display), Map.get(style, :content, :none), text} do
-            {:none, _content, _text} ->
+          case {style.display, Map.get(style, :content, :none)} do
+            {:none, _} ->
               {:ok, [], counters}
 
-            {_display, :none, _text} ->
+            {_, :none} ->
               {:ok, [], counters}
 
-            {_display, _content, text} ->
+            {_, content} ->
               style =
                 style
                 |> HtmlValidator.prepare_list_marker(CounterState.value(counters, "list-item"))
                 |> HtmlValidator.list_paint_style()
 
-              child =
-                transform_text_node(%{type: :text}, text, text_style(style), node, ancestors)
-
-              {:ok,
-               [
-                 %{
-                   type: :element,
-                   tag: "::#{pseudo_element}",
-                   style: style,
-                   children: [child]
-                 }
-               ], counters}
+              with {:ok, children, counters} <-
+                     generated_sequence(
+                       content,
+                       node,
+                       style,
+                       rules,
+                       ancestors,
+                       counters
+                     ) do
+                {:ok,
+                 [
+                   %{type: :element, tag: "::#{pseudo_element}", style: style, children: children}
+                 ], counters}
+              end
           end
 
         {:error, reason} ->
@@ -2158,84 +2590,409 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     end
   end
 
-  defp generated_content_style(node, pseudo_element, inherited_style, rules, ancestors) do
-    declarations =
-      if Map.get(node, :_default_disclosure_summary, false),
-        do: [],
-        else: matching_declarations(rules, node, ancestors, pseudo_element)
-
-    case {declarations, node.tag} do
-      {[], tag} when tag != "q" and pseudo_element != :picker_icon ->
-        {:ok, nil}
-
-      {matched_declarations, _tag} ->
-        RenderCache.fetch_partition(
-          rules.cache,
-          :list_preparation,
-          {:list_pseudo_style, node._selector_id, pseudo_element},
-          fn ->
-            generated_style =
-              inherited_style
-              |> text_style()
-              |> Map.put(:display, if(pseudo_element == :picker_icon, do: :block, else: :inline))
-              |> Map.put(:_inherited_quotes, Map.get(inherited_style, :quotes, :auto))
-              |> Map.put(
-                :content,
-                if(node.tag == "q",
-                  do: [
-                    {:quote, if(pseudo_element == :before, do: :open_quote, else: :close_quote)}
-                  ],
-                  else: :none
-                )
-              )
-              |> then(fn style ->
-                if pseudo_element == :picker_icon,
-                  do:
-                    style
-                    |> Map.put(:content, [
-                      {:string,
-                       NativeElixirPdfUtilities.HtmlToPdf.CounterStyle.marker(:disclosure_open, 0)}
-                    ])
-                    |> Map.put(:margin, CssValueValidator.edges(0.0, 0.0, 0.0, :auto)),
-                  else: style
-              end)
-
-            with {:ok, style} <-
-                   apply_author_styles(
-                     generated_style,
-                     node,
-                     ancestors,
-                     rules,
-                     pseudo_element,
-                     matched_declarations
-                   ) do
-              {:ok,
-               HtmlValidator.prepare_list_owner(
-                 %{tag: "::#{pseudo_element}", _selector_id: {node._selector_id, pseudo_element}},
-                 style,
-                 inherited_style
-               )}
-            end
-          end
-        )
+  # The marker is the first generated child. It sees the owner's counter
+  # operations and the preceding siblings, before ::before or any descendants.
+  defp prepare_element_marker(node, style, rules, ancestors, counters) do
+    if style.display == :list_item do
+      style = HtmlValidator.prepare_list_marker(style, CounterState.value(counters, "list-item"))
+      generated_marker_style(node, style, rules, ancestors, counters)
+    else
+      style
     end
   end
 
-  defp generated_content_text(content, attributes, counters, quote_pairs) do
+  defp generated_marker_style(node, style, rules, ancestors, counters) do
+    paint_style = HtmlValidator.list_paint_style(style)
+
+    case generated_value(
+           generated_content_node(node, :marker, paint_style, rules, ancestors, counters)
+         ) do
+      [] ->
+        case generated_content_style(node, :marker, paint_style, rules, ancestors) do
+          {:ok, %{content: :none, _marker_content: true}} ->
+            Map.merge(style, %{_list_marker: [], _marker_content: true})
+
+          _ ->
+            style
+        end
+
+      [marker | _] = markers ->
+        style
+        |> Map.merge(Map.take(marker.style, [:_marker_content]))
+        |> Map.put(:_list_marker, Enum.flat_map(markers, & &1.children))
+    end
+  end
+
+  defp generated_value(result) do
+    case result do
+      {:ok, value, _counters} -> value
+      {:ok, value} -> value
+      error -> throw({:render_resource_limit, error})
+    end
+  end
+
+  @doc "Prepares page and margin backgrounds without changing their source permissions."
+  @spec prepare_publishing_paint(map(), keyword(), publishing_resource() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_publishing_paint(style, opts, resource) do
+    context = ResourceContext.current()
+
+    loader = fn source, opts, kind, budget ->
+      with_publishing_asset(resource, opts, fn opts ->
+        load_paint_image(source, opts, kind, budget)
+      end)
+    end
+
+    opts =
+      opts
+      |> Keyword.put(:__render_cache__, context.scope)
+      |> Keyword.put(:__image_budget__, context.image_budget)
+
+    finalize_background_image_style(style, opts, context.image_budget, loader)
+  end
+
+  @doc "Loads page-generated image artwork within its stylesheet's issued resource context."
+  @spec prepare_generated_image(String.t(), map(), keyword(), publishing_resource() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_generated_image(source, style, opts, resource) do
+    with_publishing_asset(resource, opts, fn opts ->
+      budget = Keyword.fetch!(opts, :__image_budget__)
+
+      with {:ok, loaded} <- load_image_style(source, opts, :image),
+           {:ok, image_style} <-
+             finalize_image_style(
+               Map.merge(image_box_style(style.font_size), loaded)
+               |> Map.merge(%{display: :image, image_display: :inline}),
+               budget,
+               opts
+             ) do
+        {:ok,
+         %{
+           type: :element,
+           tag: "img",
+           children: [],
+           style: Map.merge(text_style(style), image_style)
+         }}
+      end
+    end)
+  end
+
+  defp with_publishing_asset(resource, opts, load) do
+    {context, base} = resource || {ResourceContext.current(), nil}
+
+    with {:ok, context} <-
+           if(base == nil, do: {:ok, context}, else: ResourceContext.rebase(context, base)),
+         {:ok, urls} <-
+           (case base do
+              {:document_url, url} ->
+                HtmlUrlValidator.document_context_from_url(%{children: []}, url)
+
+              _ ->
+                HtmlUrlValidator.document_context(%{children: []},
+                  base_url: context.resolution_base
+                )
+            end) do
+      opts =
+        opts
+        |> Keyword.put(:__render_cache__, context.scope)
+        |> Keyword.put(:__image_budget__, context.image_budget)
+        |> Keyword.put(:__document_url_context__, %{urls | authored_base?: base != nil})
+
+      ResourceContext.with_document(context, fn -> load.(opts) end)
+    end
+  end
+
+  defp generated_sequence(parts, node, style, rules, ancestors, counters) do
+    quotes = NativeElixirPdfUtilities.Validators.HtmlQuoteValidator.pairs(style, node, ancestors)
+    definitions = Map.get(style, :_counter_styles, %{})
+
+    alternative =
+      Enum.find_value(parts, fn
+        {:alternative, parts} -> parts
+        _ -> nil
+      end)
+
+    parts = Enum.reject(parts, &match?({:alternative, _}, &1))
+    chunks = Enum.chunk_by(parts, &match?({:image, _}, &1))
+
+    result =
+      Enum.reduce_while(chunks, {:ok, [], counters}, fn chunk, {:ok, children, counters} ->
+        if match?([{:image, _} | _], chunk) do
+          images =
+            Enum.reduce_while(chunk, {:ok, []}, fn {:image, source}, {:ok, images} ->
+              opts = Keyword.put(rules.options, :__render_cache__, rules.cache)
+
+              with {:ok, loaded} <- load_image_style(source, opts, :image),
+                   {:ok, image_style} <-
+                     finalize_image_style(
+                       Map.merge(image_box_style(style.font_size), loaded)
+                       |> Map.merge(%{display: :image, image_display: :inline}),
+                       Keyword.fetch!(opts, :__image_budget__),
+                       opts
+                     ) do
+                image = %{
+                  type: :element,
+                  tag: "img",
+                  attributes: %{"alt" => ""},
+                  style: Map.merge(text_style(style), image_style),
+                  children: []
+                }
+
+                {:cont, {:ok, images ++ [image]}}
+              else
+                error -> {:halt, error}
+              end
+            end)
+
+          case images do
+            {:ok, images} -> {:cont, {:ok, children ++ images, counters}}
+            error -> {:halt, error}
+          end
+        else
+          {text, next} =
+            generated_content_text(chunk, counters, quotes, definitions)
+
+          child = transform_text_node(%{type: :text}, text, text_style(style), node, ancestors)
+
+          late =
+            Enum.any?(chunk, fn part ->
+              match?({:string, _, _}, part) or
+                elem(part, 0) in [:target_counter, :target_text, :leader] or
+                (elem(part, 0) == :counter and elem(part, 1) in ["page", "pages"])
+            end)
+
+          child =
+            if late,
+              do:
+                Map.put(child, :publishing_content, %{
+                  parts: chunk,
+                  attributes: node.attributes,
+                  counters: counters,
+                  quote_pairs: quotes,
+                  language: LanguageValidator.resolved_language(node, ancestors)
+                }),
+              else: child
+
+          {:cont, {:ok, children ++ [child], next}}
+        end
+      end)
+
+    with {:ok, children, counters} <- result do
+      children =
+        if alternative == nil,
+          do: children,
+          else:
+            (
+              {text, _} =
+                generated_content_text(
+                  alternative,
+                  counters,
+                  quotes,
+                  definitions
+                )
+
+              mark_generated_alternative(children, text)
+            )
+
+      {:ok, children, counters}
+    end
+  end
+
+  @doc false
+  @spec mark_generated_alternative([map()], String.t()) :: [map()]
+  def mark_generated_alternative(children, text) do
+    children
+    |> Enum.with_index()
+    |> Enum.map(fn {child, i} ->
+      Map.update!(
+        child,
+        :style,
+        &Map.put(&1, :_generated_alternative, if(i == 0, do: text, else: ""))
+      )
+    end)
+  end
+
+  @compile {:inline, prepare_control_parts: 4}
+  defp prepare_control_parts(node, style, rules, ancestors) do
+    case rules.rules do
+      %{control_parts: [_ | _] = parts} ->
+        Enum.reduce_while(parts, {:ok, style}, fn pseudo, {:ok, style} ->
+          if NativeElixirPdfUtilities.Validators.CssPseudoValidator.owner?(pseudo, node, style) do
+            case generated_content_style(node, pseudo, style, rules, ancestors) do
+              {:ok, nil} ->
+                {:cont, {:ok, style}}
+
+              {:ok, part} ->
+                {:cont,
+                 {:ok,
+                  Map.update(
+                    style,
+                    :_control_parts,
+                    %{pseudo => part},
+                    &Map.put(&1, pseudo, part)
+                  )}}
+
+              {:error, _} = error ->
+                {:halt, error}
+            end
+          else
+            {:cont, {:ok, style}}
+          end
+        end)
+
+      _ ->
+        {:ok, style}
+    end
+  end
+
+  defp control_text_style(node, style) do
+    if get_in(node, [:_initial_form_state, :placeholder_shown]) do
+      case get_in(style, [:_control_parts, :placeholder]) do
+        nil -> Map.put(text_style(style), :color, {117 / 255, 117 / 255, 117 / 255})
+        placeholder -> text_style(placeholder)
+      end
+    else
+      case get_in(style, [:_control_parts, :checkmark]) do
+        nil -> text_style(style)
+        checkmark -> text_style(checkmark)
+      end
+    end
+  end
+
+  defp generated_content_style(node, pseudo_element, inherited_style, rules, ancestors) do
+    if pseudo_element == :replacement do
+      {:ok, rules.replacement_style}
+    else
+      declarations =
+        if :maps.get(:_default_disclosure_summary, node, false),
+          do: [],
+          else: matching_declarations(rules, node, ancestors, pseudo_element)
+
+      case {declarations, node.tag} do
+        {[], tag} when tag != "q" and pseudo_element != :picker_icon ->
+          {:ok, nil}
+
+        {matched_declarations, _tag} ->
+          RenderCache.fetch_partition(
+            rules.cache,
+            :list_preparation,
+            {:list_pseudo_style, node._selector_id, pseudo_element},
+            fn ->
+              generated_style =
+                inherited_style
+                |> text_style()
+                |> Map.put(
+                  :display,
+                  if(pseudo_element == :picker_icon, do: :block, else: :inline)
+                )
+                |> then(fn style ->
+                  if pseudo_element == :placeholder,
+                    do: Map.put(style, :color, {117 / 255, 117 / 255, 117 / 255}),
+                    else: style
+                end)
+                |> Map.put(:_inherited_quotes, :maps.get(:quotes, inherited_style, :auto))
+                |> Map.put(
+                  :content,
+                  if(node.tag == "q",
+                    do: [
+                      {:quote, if(pseudo_element == :before, do: :open_quote, else: :close_quote)}
+                    ],
+                    else:
+                      if(pseudo_element == :marker,
+                        do: [
+                          {:string,
+                           Enum.map_join(Map.get(inherited_style, :_list_marker, []), & &1.text)}
+                        ],
+                        else: :none
+                      )
+                  )
+                )
+                |> then(fn style ->
+                  if pseudo_element == :picker_icon,
+                    do:
+                      style
+                      |> Map.put(:content, [
+                        {:string,
+                         NativeElixirPdfUtilities.HtmlToPdf.CounterStyle.marker(
+                           :disclosure_open,
+                           0
+                         )}
+                      ])
+                      |> Map.put(:margin, CssValueValidator.edges(0.0, 0.0, 0.0, :auto)),
+                    else: style
+                end)
+
+              with {:ok, style} <-
+                     apply_author_styles(
+                       generated_style,
+                       node,
+                       ancestors,
+                       rules,
+                       pseudo_element,
+                       matched_declarations
+                     ) do
+                style =
+                  if pseudo_element == :marker and
+                       Enum.any?(matched_declarations, fn d ->
+                         elem(CssValueValidator.declaration_pair(d.declaration), 0) == "content"
+                       end), do: Map.put(style, :_marker_content, true), else: style
+
+                {:ok,
+                 HtmlValidator.prepare_list_owner(
+                   %{
+                     tag: "::#{pseudo_element}",
+                     _selector_id:
+                       NativeElixirPdfUtilities.HtmlToPdf.CssSelector.owner_identity(
+                         node,
+                         pseudo_element
+                       )
+                   },
+                   style,
+                   inherited_style
+                 )}
+              end
+            end
+          )
+      end
+    end
+  end
+
+  defp generated_content_text(content, counters, quote_pairs, definitions) do
     {parts, counters} =
-      Enum.reduce(content_parts(content), {[], counters}, fn part, {parts, counters} ->
+      Enum.reduce(content, {[], counters}, fn part, {parts, counters} ->
         {text, counters} =
           case part do
             {:string, text} ->
               {text, counters}
 
-            {:attr, name} ->
-              {Map.get(attributes, name, ""), counters}
-
             {:counter, name} ->
               text = counters |> CounterState.value(name) |> Integer.to_string()
 
               {text, counters}
+
+            {:counter, name, counter_style} ->
+              {NativeElixirPdfUtilities.HtmlToPdf.CounterStyle.format(
+                 counter_style,
+                 CounterState.value(counters, name),
+                 definitions
+               ), counters}
+
+            {:counters, name, separator, counter_style} ->
+              {Enum.map_join(
+                 CounterState.values(counters, name),
+                 separator,
+                 &NativeElixirPdfUtilities.HtmlToPdf.CounterStyle.format(
+                   counter_style,
+                   &1,
+                   definitions
+                 )
+               ), counters}
+
+            {:leader, pattern} ->
+              {pattern, counters}
+
+            part when elem(part, 0) in [:target_counter, :target_text, :string] ->
+              {"", counters}
 
             {:quote, kind} ->
               depth = CounterState.value(counters, :_quote_depth)
@@ -2252,18 +3009,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
               {text, counters}
           end
 
-        HtmlValidator.reserve_render_resource(:max_rendered_text_bytes, byte_size(text), :style)
+        HtmlValidator.reserve_render_resource(:max_output_bytes, byte_size(text), :style)
         {[text | parts], counters}
       end)
 
     {parts |> Enum.reverse() |> IO.iodata_to_binary(), counters}
-  end
-
-  defp content_parts(content) do
-    case content do
-      parts when is_list(parts) -> parts
-      _ -> []
-    end
   end
 
   defp fragment_root_style(children, base_style, rules, opts) do
@@ -2282,7 +3032,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         }
 
         with {:ok, body_style} <- element_style(body_node, base_style, rules, [], opts) do
-          case Map.get(body_style, :display) do
+          case :maps.get(:display, body_style, nil) do
             :none ->
               if Map.has_key?(rules, :source_budget),
                 do: {:ok, text_style(body_style)},
@@ -2303,13 +3053,89 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp element_style(node, inherited_style, rules, ancestors, opts) do
-    case RenderCache.lookup(
-           rules.cache,
-           :list_preparation,
-           {:list_prepared_style, node._selector_id}
-         ) do
-      {:ok, prepared} -> prepared
-      :error -> compute_element_style(node, inherited_style, rules, ancestors, opts)
+    result =
+      case RenderCache.lookup(
+             rules.cache,
+             :list_preparation,
+             {:list_prepared_style, node._selector_id}
+           ) do
+        {:ok, prepared} -> prepared
+        :error -> compute_element_style(node, inherited_style, rules, ancestors, opts)
+      end
+
+    with {:ok, style} <- result do
+      style = Map.drop(style, [:_cascade_ua, :_cascade_inherited])
+
+      style =
+        NativeElixirPdfUtilities.Validators.TextBidiValidator.prepare_context(
+          style,
+          inherited_style,
+          node,
+          ancestors
+        )
+
+      style =
+        case style do
+          %{container_type: type} when type in [:size, :inline_size] ->
+            NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.register(
+              style,
+              rules,
+              node._selector_id
+            )
+
+          _ ->
+            style
+        end
+
+      if is_map_key(style, :zoom) and style.zoom != 1 and is_map_key(rules, :query_scope) do
+        Process.put({rules.query_scope, :zoom}, true)
+      end
+
+      style =
+        case style do
+          %{reading_flow: flow} when flow != :normal ->
+            Map.merge(style, %{_reading_scope: node._selector_id, _reading_source: true})
+
+          _ ->
+            style
+        end
+
+      style =
+        if NativeElixirPdfUtilities.HtmlToPdf.AnchorLayout.track?(style) do
+          Map.put(style, :_anchor_tree_scope, :maps.get(:tree_scope_id, node, nil))
+        else
+          style
+        end
+
+      RenderCache.fetch_partition(rules.cache, :cascade_styles, node._selector_id, fn ->
+        {:ok, style}
+      end)
+
+      paint_validation =
+        case rules.rules do
+          %{gated_selectors: []} ->
+            :ok
+
+          %{gated_selectors: selectors} ->
+            selectors
+            |> NativeElixirPdfUtilities.HtmlToPdf.CssSelector.pseudo_owners(
+              node,
+              ancestors,
+              rules,
+              style
+            )
+            |> NativeElixirPdfUtilities.Validators.CssPseudoValidator.validate_paint()
+        end
+
+      with :ok <- paint_validation,
+           {:ok, first_letter} <-
+             generated_content_style(node, :first_letter, style, rules, ancestors) do
+        {:ok,
+         if(first_letter == nil,
+           do: style,
+           else: Map.put(style, :_first_letter_style, first_letter)
+         )}
+      end
     end
   end
 
@@ -2317,15 +3143,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   # scope, including pseudo-elements. Probe the shared counter state without
   # painting, then reuse prepared styles and resources during normal traversal.
   defp prepare_list_counter_scope(style, children, rules, ancestors, opts) do
+    case style do
+      %{counter_reset: [_ | _] = resets} ->
+        Enum.reduce_while(resets, {:ok, style}, fn
+          {name, {:reversed, :auto}}, {:ok, style} ->
+            case prepare_reversed_counter_scope(style, children, rules, ancestors, opts, name) do
+              {:ok, style} -> {:cont, {:ok, style}}
+              error -> {:halt, error}
+            end
+
+          _, result ->
+            {:cont, result}
+        end)
+
+      _ ->
+        {:ok, style}
+    end
+  end
+
+  defp prepare_reversed_counter_scope(style, children, rules, ancestors, opts, name) do
     if HtmlValidator.counter_box?(style, :element) and
          not Map.has_key?(style, :_html_content_skipped) and
-         List.keyfind(Map.get(style, :counter_reset, []), "list-item", 0) ==
-           {"list-item", {:reversed, :auto}} do
+         List.keyfind(:maps.get(:counter_reset, style, []), name, 0) ==
+           {name, {:reversed, :auto}} do
       [node | parents] = ancestors
-      probe_style = Map.put(style, :counter_reset, [{"list-item", {:reversed, 0}}])
+      probe_style = Map.put(style, :counter_reset, [{name, {:reversed, 0}}])
       empty = CounterState.new()
       counters = CounterState.apply(probe_style, empty, empty, node._selector_id)
-      calculation = %{owner: {:reversed, node._selector_id}, num: 0, last: 0, done: false}
+
+      calculation = %{
+        name: name,
+        owner: {:reversed, node._selector_id},
+        num: 0,
+        last: 0,
+        done: false
+      }
+
       calculation = CounterState.reversed_initial_value(style, counters, calculation, :element)
 
       with {:ok, counters, calculation} <-
@@ -2362,9 +3215,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         resets =
           List.keyreplace(
             style.counter_reset,
-            "list-item",
+            name,
             0,
-            {"list-item", {:reversed, calculation.num + calculation.last}}
+            {name, {:reversed, calculation.num + calculation.last}}
           )
 
         {:ok, Map.put(style, :counter_reset, resets)}
@@ -2387,7 +3240,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     Enum.reduce_while(children, {:ok, nil, latest, calculation}, fn node,
                                                                     {:ok, previous, latest,
                                                                      calculation} ->
-      HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :style)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :style)
 
       cond do
         calculation.done ->
@@ -2444,9 +3297,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
            ),
          {:ok, style, children} <- prepare_embedded_element(node, style, node.children, opts) do
       if style.display in [:none, :soft_break] or
-           Map.get(style, :_html_content_skipped, false) or
+           :maps.get(:_html_content_skipped, style, false) or
            node.tag in ~w(base head style meta title noframes iframe frame frameset) or
-           Map.get(node, :namespace) == :svg do
+           :maps.get(:namespace, node, nil) == :svg do
         {:ok, counters, counters, calculation}
       else
         # A nested automatic reset has its own calculation during normal
@@ -2465,7 +3318,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         calculation =
           CounterState.reversed_initial_value(style, element_counters, calculation, :element)
 
-        if Map.get(element_counters.scope, "list-item") != calculation.owner do
+        if Map.get(element_counters.scope, calculation.name) != calculation.owner do
           {:ok, element_counters, element_counters, calculation}
         else
           children =
@@ -2517,7 +3370,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp prepare_list_counter_pseudo(node, pseudo, style, rules, ancestors, counters, calculation) do
-    HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :style)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :style)
 
     if calculation.done do
       {:ok, counters, calculation}
@@ -2532,7 +3385,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
               pseudo_style,
               counters,
               counters,
-              {node._selector_id, pseudo},
+              NativeElixirPdfUtilities.HtmlToPdf.CssSelector.owner_identity(node, pseudo),
               :pseudo
             )
 
@@ -2562,19 +3415,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           )
 
     attributes =
-      if Map.get(node, :namespace, :html) == :html,
+      if :maps.get(:namespace, node, :html) == :html,
         do: HtmlMetadataValidator.unqualified_attributes(node),
         else: attributes
 
     inherited_font_size = Map.fetch!(inherited_style, :font_size)
 
     popover_state =
-      if Map.get(node, :namespace, :html) == :html,
+      if :maps.get(:namespace, node, :html) == :html,
         do: HtmlValidator.html_popover_state(attributes),
         else: :none
 
     defaults =
-      case if(Map.get(node, :namespace) == :svg, do: nil, else: tag) do
+      case if(:maps.get(:namespace, node, nil) == :svg, do: nil, else: tag) do
         "slot" ->
           %{display: :contents}
 
@@ -2586,6 +3439,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
         tag
         when tag in [
+               "head",
+               "title",
                "script",
                "template",
                "noembed",
@@ -2615,7 +3470,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           with {:ok, hints} <-
                  NativeElixirPdfUtilities.Validators.FramesetValidator.prepare_color_hints(
                    attributes,
-                   Map.get(inherited_style, :_frameset_parent)
+                   :maps.get(:_frameset_parent, inherited_style, nil)
                  ) do
             block_defaults(inherited_font_size, 400, 0.0) |> Map.merge(hints)
           end
@@ -2714,7 +3569,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             %{display: :inline}
           end
 
-        tag when tag in ~w(ruby rb rtc) ->
+        "ruby" ->
+          %{display: :inline, _ruby_container: true}
+
+        "rb" ->
+          if match?([%{tag: "ruby"} | _], ancestors),
+            do: %{display: :inline, _ruby_base: true},
+            else: %{display: :inline}
+
+        "rtc" ->
           %{display: :inline}
 
         "dd" ->
@@ -2887,7 +3750,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             attributes,
             opts,
             Map.has_key?(rules, :source_budget),
-            Map.get(inherited_style, :_body_link_color)
+            :maps.get(:_body_link_color, inherited_style, nil)
           )
 
         "nobr" ->
@@ -3033,7 +3896,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     |> Map.put(:_range_disabled, node._initial_form_state.disabled)
                     |> Map.put(
                       :height,
-                      if(Map.get(node._initial_form_state, :datalist), do: 16.5, else: 12.0)
+                      if(:maps.get(:datalist, node._initial_form_state, nil),
+                        do: 16.5,
+                        else: 12.0
+                      )
                     )
                     |> Map.put(
                       :color,
@@ -3044,7 +3910,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     ),
                   else: defaults
 
-              case Map.get(node._initial_form_state, :number) do
+              case :maps.get(:number, node._initial_form_state, nil) do
                 nil ->
                   defaults
 
@@ -3070,7 +3936,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                     defaults
                   end
 
-                case Map.get(node._initial_form_state, :size) do
+                case :maps.get(:size, node._initial_form_state, nil) do
                   nil ->
                     defaults
 
@@ -3165,7 +4031,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           })
 
         "button" ->
-          if Map.get(inherited_style, :_base_select, false),
+          if :maps.get(:_base_select, inherited_style, false),
             do: %{display: :contents},
             else: form_control_defaults(:button, inherited_font_size)
 
@@ -3185,14 +4051,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
     defaults =
       cond do
-        Map.get(node, :namespace) == :mathml ->
+        :maps.get(:namespace, node, nil) == :mathml ->
           block_defaults(inherited_font_size, 400, 0.0)
           |> Map.merge(MathLayoutValidator.defaults(node, inherited_style))
           |> Map.merge(
             MathLayoutValidator.schema_child_defaults(node, inherited_style, ancestors)
           )
 
-        Map.get(node, :namespace) == :svg ->
+        :maps.get(:namespace, node, nil) == :svg ->
           Map.merge(SvgStyleValidator.defaults(inherited_style), %{
             display: :inline,
             overflow: if(tag in ~w(svg symbol marker), do: :hidden, else: :visible)
@@ -3251,15 +4117,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           )
         )
         |> Map.merge(NativeElixirPdfUtilities.Validators.HtmlVisibilityValidator.defaults(node))
+        |> Map.merge(
+          NativeElixirPdfUtilities.Validators.HtmlSelectorStateValidator.direction_defaults(
+            node,
+            ancestors
+          )
+        )
       end
 
     case defaults do
       defaults when is_map(defaults) ->
         defaults =
-          Map.merge(defaults, MathLayoutValidator.child_selection_defaults(node, ancestors))
+          defaults
+          |> Map.merge(MathLayoutValidator.child_selection_defaults(node, ancestors))
+          |> Map.merge(
+            NativeElixirPdfUtilities.Validators.CssInitialLetterValidator.language_defaults(node)
+          )
+          |> NativeElixirPdfUtilities.Validators.CssWhiteSpaceValidator.expand_legacy()
 
         defaults =
-          if Map.get(defaults, :font_weight) == 400 and
+          if :maps.get(:font_weight, defaults, nil) == 400 and
                tag not in ["input", "select", "textarea", "button", "option", "b", "strong"] do
             Map.delete(defaults, :font_weight)
           else
@@ -3271,6 +4148,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           |> reuse_inherited_text_style(rules)
           |> Map.merge(defaults)
           |> Map.merge(%{
+            _cascade_inherited: inherited_style,
             _inherited_font:
               Map.take(inherited_style, [
                 :font_families,
@@ -3278,16 +4156,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                 :font_style,
                 :font_weight,
                 :font_face,
+                :line_height,
                 :_font_family_scope
               ]),
-            orphans: Map.get(inherited_style, :orphans, 2),
-            widows: Map.get(inherited_style, :widows, 2),
-            _inherited_orphans: Map.get(inherited_style, :orphans, 2),
-            _inherited_widows: Map.get(inherited_style, :widows, 2),
-            _inherited_quotes: Map.get(inherited_style, :quotes, :auto),
+            orphans: :maps.get(:orphans, inherited_style, 2),
+            widows: :maps.get(:widows, inherited_style, 2),
+            _inherited_orphans: :maps.get(:orphans, inherited_style, 2),
+            _inherited_widows: :maps.get(:widows, inherited_style, 2),
+            _inherited_quotes: :maps.get(:quotes, inherited_style, :auto),
             _inherited_color: Map.fetch!(inherited_style, :color),
-            _inherited_caption_side: Map.get(inherited_style, :caption_side, :top),
-            _inherited_css_transform: Map.get(inherited_style, :css_transform, :none),
+            _inherited_caption_side: :maps.get(:caption_side, inherited_style, :top),
+            _inherited_css_transform: :maps.get(:css_transform, inherited_style, :none),
             _inherited_css_transform_metrics:
               NativeElixirPdfUtilities.Validators.CssTransformValidator.inherited_metric_style(
                 inherited_style,
@@ -3317,8 +4196,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           )
 
         style =
-          if Map.get(style, :_svg_prepare, false),
-            do: Map.put(style, :_svg_element, Map.get(node, :namespace) == :svg),
+          if :maps.get(:_svg_prepare, style, false),
+            do: Map.put(style, :_svg_element, :maps.get(:namespace, node, nil) == :svg),
             else: style
 
         style =
@@ -3356,16 +4235,28 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             do: Map.put(style, :_select_inherited_style, inherited_style),
             else: style
 
+        style =
+          case node do
+            %{_initial_form_state: %{disabled: true}} -> Map.put(style, :_control_disabled, true)
+            _ -> style
+          end
+
         style = HtmlValidator.prepare_html_list_counter(tag, attributes, style)
 
         authored =
-          if(Map.get(node, :_default_disclosure_summary, false),
+          if(:maps.get(:_default_disclosure_summary, node, false),
             do: apply_author_styles(style, node, ancestors, rules, nil, []),
             else: apply_author_styles(style, node, ancestors, rules)
           )
 
         authored =
           with {:ok, style} <- authored,
+               style =
+                 NativeElixirPdfUtilities.Validators.CssDisplayValidator.element_display(
+                   style,
+                   node,
+                   ancestors
+                 ),
                {:ok, style} <- HtmlTableValidator.prepare_presentation_style(node, style),
                do:
                  {:ok,
@@ -3445,7 +4336,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           case result do
             {:ok, style} ->
               if not Map.has_key?(rules, :source_budget) and
-                   (tag == "fieldset" or Map.get(style, :_fieldset_precision, false)) do
+                   (tag == "fieldset" or :maps.get(:_fieldset_precision, style, false)) do
                 # LayoutNG's used line heights retain fixed 1/64 CSS-pixel precision.
                 height = Float.floor(style.line_height / 0.75 * 64) / 64 * 0.75
 
@@ -3465,7 +4356,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
               {:ok,
                style
                |> Map.put(:_root_font_size, Map.fetch!(style, :font_size))
-               |> Map.put(:_root_font_face, Map.get(style, :font_face))
+               |> Map.put(:_root_font_face, :maps.get(:font_face, style, nil))
                |> Map.put(:_root_line_height, Map.fetch!(style, :line_height))}
 
             _ ->
@@ -3568,7 +4459,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
               {:cont, {:ok, style}}
             else
               extent =
-                if Map.get(style, :box_sizing, :content_box) == :border_box,
+                if :maps.get(:box_sizing, style, :content_box) == :border_box,
                   do:
                     extent +
                       if(property == :width,
@@ -3667,7 +4558,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         padding = style.padding
 
         style =
-          if style.form_kind == :select and Map.get(style, :appearance, :auto) != :none,
+          if style.form_kind == :select and :maps.get(:appearance, style, :auto) != :none,
             do: %{
               style
               | padding: %{padding | left: padding.left + 3.0, right: padding.right + 12.0}
@@ -3685,34 +4576,51 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp finalize_image_style(style, image_budget, opts) do
-    case {Map.get(style, :display), Map.get(style, :image), Map.get(style, :svg_image)} do
-      {:image, nil, svg} when is_binary(svg) ->
-        with {:ok, image} <-
-               rasterize_svg_image(
-                 svg,
-                 svg_raster_options(style),
-                 image_budget,
-                 opts,
-                 Limits.get(:svg_raster_scale)
-               ),
-             {:ok, image} <-
-               NativeElixirPdfUtilities.Validators.ResponsiveImageValidator.correct_natural_dimensions(
-                 image,
-                 Map.fetch!(style, :_image_selection)
-               ) do
-          {:ok, style |> Map.put(:image, image) |> Map.delete(:svg_image)}
-        else
-          {:error, {reason, diagnostic}} ->
-            {:error,
-             {reason, Diagnostics.with_context(diagnostic, source: style._image_selection.url)}}
-        end
+    result =
+      case {:maps.get(:display, style, nil), :maps.get(:image, style, nil),
+            :maps.get(:svg_image, style, nil)} do
+        {:image, nil, svg} when is_binary(svg) ->
+          with {:ok, image} <-
+                 rasterize_svg_image(
+                   svg,
+                   svg_raster_options(style),
+                   image_budget,
+                   Keyword.put(
+                     opts,
+                     :__image_parameters__,
+                     Map.merge(
+                       Map.get(style, :link_parameters, %{}),
+                       Map.get(style, :_svg_link_parameters, %{})
+                     )
+                   ),
+                   Limits.get(:svg_raster_scale)
+                 ),
+               {:ok, image} <-
+                 NativeElixirPdfUtilities.Validators.ResponsiveImageValidator.correct_natural_dimensions(
+                   image,
+                   Map.fetch!(style, :_image_selection)
+                 ) do
+            {:ok, style |> Map.put(:image, image) |> Map.delete(:svg_image)}
+          else
+            {:error, {reason, diagnostic}} ->
+              {:error,
+               {reason, Diagnostics.with_context(diagnostic, source: style._image_selection.url)}}
+          end
 
-      _ ->
-        {:ok, Map.delete(style, :svg_image)}
-    end
+        _ ->
+          {:ok, Map.delete(style, :svg_image)}
+      end
+
+    with {:ok, style} <- result,
+         do: NativeElixirPdfUtilities.Validators.CssImageValueValidator.apply_style(style, opts)
   end
 
-  defp finalize_background_image_style(style, opts, image_budget) do
+  defp finalize_background_image_style(style, opts, image_budget, loader \\ &load_paint_image/4) do
+    opts =
+      if is_map_key(style, :link_parameters),
+        do: Keyword.put(opts, :__image_parameters__, style.link_parameters),
+        else: opts
+
     style =
       style
       |> Map.put_new(:background_position, {{:percent, 0.0}, {:percent, 0.0}})
@@ -3720,57 +4628,242 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       |> Map.put_new(:background_size, {:auto, :auto})
 
     style =
-      if Map.get(style, :display) == :none,
-        do: Map.drop(style, [:background_image_source, :list_style_image_source]),
+      if :maps.get(:display, style, nil) == :none,
+        do:
+          Map.drop(style, [
+            :background_image_source,
+            :list_style_image_source,
+            :shape_image_source
+          ]),
         else: style
 
-    Enum.reduce_while(
-      [
-        {:background_image, :background_image_source},
-        {:list_style_image, :list_style_image_source}
-      ],
-      {:ok, style},
-      fn {property, source_property}, {:ok, style} ->
-        case Map.get(style, source_property) do
-          nil ->
-            {:cont, {:ok, style}}
+    case style do
+      style
+      when not is_map_key(style, :background_image_source) and
+             not is_map_key(style, :list_style_image_source) and
+             not is_map_key(style, :shape_image_source) and
+             not is_map_key(style, :background_images) and
+             not is_map_key(style, :border_image_source) and
+             not is_map_key(style, :image_orientation) and
+             not is_map_key(style, :image_resolution) and
+             not is_map_key(style, :image_rendering) ->
+        {:ok, style}
 
-          source ->
-            kind = if property == :list_style_image, do: :image, else: property
+      _ ->
+        result =
+          case style do
+            style
+            when (not is_map_key(style, :background_image_source) or
+                    :erlang.map_get(:background_image_source, style) == nil) and
+                   (not is_map_key(style, :list_style_image_source) or
+                      :erlang.map_get(:list_style_image_source, style) == nil) and
+                   (not is_map_key(style, :shape_image_source) or
+                      :erlang.map_get(:shape_image_source, style) == nil) ->
+              {:ok, style}
 
-            result =
-              case load_image_style(source, opts, kind) do
-                {:ok, %{image: image}} ->
-                  {:ok, image}
+            _ ->
+              Enum.reduce_while(
+                [
+                  {:background_image, :background_image_source},
+                  {:list_style_image, :list_style_image_source},
+                  {:shape_image, :shape_image_source}
+                ],
+                {:ok, style},
+                fn {property, source_property}, {:ok, style} ->
+                  case Map.get(style, source_property) do
+                    nil ->
+                      {:cont, {:ok, style}}
 
-                {:ok, %{svg_image: svg}} ->
-                  rasterize_svg_image(svg, [], image_budget, opts, Limits.get(:svg_raster_scale))
+                    source ->
+                      kind =
+                        if property in [:list_style_image, :shape_image],
+                          do: :image,
+                          else: property
 
-                {:error, _} = error ->
-                  error
-              end
+                      result = loader.(source, opts, kind, image_budget)
 
-            case result do
-              {:ok, image} ->
-                {:cont, {:ok, style |> Map.put(property, image) |> Map.delete(source_property)}}
+                      case result do
+                        {:ok, image} ->
+                          {:cont,
+                           {:ok, style |> Map.put(property, image) |> Map.delete(source_property)}}
 
-              {:error, _} = error ->
-                {:halt, error}
+                        {:error, _} = error ->
+                          {:halt, error}
+                      end
+                  end
+                end
+              )
+          end
+
+        result =
+          with {:ok, style} <- result do
+            case style do
+              %{background_images: images} ->
+                if Map.get(style, :display) == :none do
+                  {:ok, Map.put(style, :background_images, List.duplicate(nil, length(images)))}
+                else
+                  Enum.reduce_while(images, {:ok, []}, fn value, {:ok, loaded} ->
+                    case NativeElixirPdfUtilities.HtmlToPdf.CssImageValue.load(
+                           value,
+                           opts,
+                           fn source ->
+                             loader.(source, opts, :background_image, image_budget)
+                           end
+                         ) do
+                      {:ok, value} -> {:cont, {:ok, [value | loaded]}}
+                      error -> {:halt, error}
+                    end
+                  end)
+                  |> case do
+                    {:ok, images} ->
+                      {:ok, Map.put(style, :background_images, Enum.reverse(images))}
+
+                    error ->
+                      error
+                  end
+                end
+
+              _ ->
+                {:ok, style}
             end
-        end
-      end
-    )
+          end
+
+        result =
+          with {:ok, style} <- result do
+            case Map.get(style, :border_image_source) do
+              nil ->
+                {:ok, style}
+
+              source ->
+                with {:ok, image} <-
+                       if(Map.get(style, :display) == :none,
+                         do: {:ok, nil},
+                         else:
+                           NativeElixirPdfUtilities.HtmlToPdf.CssImageValue.load(
+                             source,
+                             opts,
+                             fn reference ->
+                               loader.(reference, opts, :background_image, image_budget)
+                             end
+                           )
+                       ),
+                     do: {:ok, Map.put(style, :border_image_source, image)}
+            end
+          end
+
+        with {:ok, style} <- result,
+             do:
+               NativeElixirPdfUtilities.Validators.CssImageValueValidator.apply_style(style, opts)
+    end
+    |> case do
+      {:ok, style} ->
+        NativeElixirPdfUtilities.Validators.CssMaskValidator.load(style, opts, fn source ->
+          load_paint_image(source, opts, :background_image, image_budget)
+        end)
+
+      error ->
+        error
+    end
+  end
+
+  defp load_paint_image(source, opts, kind, image_budget) do
+    case source do
+      {:element, id} -> load_element_image(id, opts, kind, image_budget)
+      _ -> load_paint_image_source(source, opts, kind, image_budget)
+    end
+  end
+
+  defp load_element_image(id, opts, kind, image_budget) do
+    cache = Keyword.fetch!(opts, :__render_cache__)
+    context = ResourceContext.current()
+    owner = if context == nil, do: cache, else: context.tree_scope_id
+
+    sources =
+      RenderCache.fetch(cache, {:css_element_image_sources, owner}, fn ->
+        nodes = RenderCache.fetch(cache, {:css_element_image_nodes, owner}, fn -> [] end)
+        css_element_sources(nodes, %{})
+      end)
+
+    case Map.get(sources, id) do
+      source when is_binary(source) ->
+        load_paint_image(source, opts, kind, image_budget)
+
+      _ ->
+        Diagnostics.error(
+          :style,
+          :invalid_document,
+          "CSS element() requires a same-document img with a static src",
+          source: "#" <> id
+        )
+    end
+  end
+
+  defp load_paint_image_source(source, opts, kind, image_budget) do
+    case load_image_style(source, opts, kind) do
+      {:ok, %{image: image}} ->
+        {:ok, image}
+
+      {:ok, %{svg_image: svg} = selected} ->
+        parameters =
+          Map.merge(
+            Keyword.get(opts, :__image_parameters__, %{}),
+            Map.get(selected, :_svg_link_parameters, %{})
+          )
+
+        rasterize_svg_image(
+          svg,
+          [],
+          image_budget,
+          Keyword.put(opts, :__image_parameters__, parameters),
+          Limits.get(:svg_raster_scale)
+        )
+
+      :error ->
+        Diagnostics.error(
+          :style,
+          :invalid_document,
+          "CSS paint image could not be decoded; supply a supported PNG, JPEG or static SVG",
+          module: __MODULE__,
+          operation: :load_paint_image,
+          source: source
+        )
+
+      error ->
+        error
+    end
+  end
+
+  defp css_element_sources(nodes, result) do
+    Enum.reduce(nodes, result, fn
+      %{type: :element, tag: tag, attributes: attrs, children: children}, result ->
+        result =
+          case attrs do
+            %{"id" => id} ->
+              source =
+                if tag == "img" and not Map.has_key?(attrs, "srcset"), do: Map.get(attrs, "src")
+
+              Map.put_new(result, id, source)
+
+            _ ->
+              result
+          end
+
+        if tag in ~w(template picture), do: result, else: css_element_sources(children, result)
+
+      _, result ->
+        result
+    end)
   end
 
   defp put_line_height(style) do
-    case Map.get(style, :line_height_multiplier) do
+    case :maps.get(:line_height_multiplier, style, nil) do
       multiplier when is_number(multiplier) ->
         style
         |> Map.put(:line_height, Map.fetch!(style, :font_size) * multiplier)
         |> Map.delete(:line_height_explicit)
 
       _ ->
-        case Map.get(style, :line_height_normal, false) do
+        case :maps.get(:line_height_normal, style, false) do
           true ->
             style
             |> Map.put(:line_height, normal_line_height(style))
@@ -3789,7 +4882,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   @doc "Builds an anonymous formatting box with inherited text and initial box properties."
   @spec anonymous_box_style(map(), atom()) :: map()
   def anonymous_box_style(parent, display) do
-    block_defaults(Map.get(parent, :font_size, 12.0), 400, 0.0)
+    block_defaults(:maps.get(:font_size, parent, 12.0), 400, 0.0)
     |> Map.merge(text_style(parent))
     |> Map.merge(%{
       display: display,
@@ -3805,7 +4898,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   # Source inspection passes full parent styles, and SVG adds its own state, so
   # those paths still need the complete projection.
   defp reuse_inherited_text_style(style, rules) do
-    if Map.has_key?(rules, :source_budget) or Map.get(style, :_svg_prepare, false),
+    if Map.has_key?(rules, :source_budget) or :maps.get(:_svg_prepare, style, false),
       do: text_style(style),
       else: Map.drop(style, [:_table_vertical_align, :_table_border_colors])
   end
@@ -3817,9 +4910,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           :_math_text,
           :_body_link_color,
           :_quote_shaping,
-          :math_style,
-          :math_shift,
-          :math_depth,
+          :_reading_source,
+          :_bidi_contexts,
+          :_text_language,
+          :_hyphenation_dictionaries,
           :_fieldset_precision,
           :_table_atomic_context,
           :_form_owner,
@@ -3827,7 +4921,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           :_text_decorations,
           :_custom_properties,
           :_font_registry,
-          :_font_family_scope,
+          :_font_definitions,
+          :_counter_styles,
           :_base_select,
           :_root_font_size,
           :_root_font_face,
@@ -3836,45 +4931,40 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           :_frameset_parent,
           :_html_list_owner,
           :_list_box_owner,
-          :color,
-          :accent_color,
-          :font_face,
-          :font_families,
-          :font_family,
-          :font_size,
-          :font_style,
-          :font_weight,
-          :letter_spacing,
-          :line_break,
-          :overflow_wrap,
-          :word_break,
-          :line_height,
-          :line_height_multiplier,
-          :line_height_normal,
-          :orphans,
-          :widows,
-          :list_marker_type,
-          :list_style_position,
-          :list_style_image,
           :link_url,
-          :link_destination,
-          :text_align,
-          :_text_align_initial,
-          :caption_side,
-          :text_transform,
-          :quotes,
-          :white_space
-        ],
+          :link_destination
+        ] ++ @inherited_css_fields,
         style
       )
 
+    # Avoid scanning absent optional paint fields for each ordinary text node.
+    # The cascade registry still supplies the inherited field policy above.
     inherited =
-      if Map.get(style, :display) in [:table_row_group, :table_row],
-        do: Map.put(inherited, :_table_vertical_align, Map.get(style, :vertical_align, :middle)),
+      case style do
+        style
+        when not is_map_key(style, :text_fill_color) and
+               not is_map_key(style, :text_stroke_width) and
+               not is_map_key(style, :text_stroke_color) and
+               not is_map_key(style, :image_orientation) and
+               not is_map_key(style, :image_resolution) and
+               not is_map_key(style, :image_rendering) and
+               not is_map_key(style, :color_scheme) and
+               not is_map_key(style, :print_color_adjust) and
+               not is_map_key(style, :forced_color_adjust) ->
+          inherited
+
+        _ ->
+          Map.merge(inherited, Map.take(style, @paint_inherited_fields))
+      end
+
+    inherited =
+      if :maps.get(:display, style, nil) in [:table_row_group, :table_row],
+        do:
+          Map.put(inherited, :_table_vertical_align, :maps.get(:vertical_align, style, :middle)),
         else: inherited
 
     inherited =
-      if Map.get(style, :display) in [:table, :table_row_group, :table_row],
+      if :maps.get(:display, style, nil) in [:table, :table_row_group, :table_row],
         do:
           Map.put(
             inherited,
@@ -3892,13 +4982,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         do: Map.put(inherited, :_frameset_parent, style._frameset),
         else: inherited
 
-    if Map.get(style, :_svg_prepare, false) do
+    inherited =
+      if NativeElixirPdfUtilities.Validators.CssProjectionValidator.needs_group?(style),
+        do: Map.put(inherited, :_css_3d_context, true),
+        else: inherited
+
+    if :maps.get(:_svg_prepare, style, false) do
       inherited
       |> Map.merge(SvgStyleValidator.inherit(style))
       |> Map.put(:_svg_inherited, SvgStyleValidator.parent_properties(style))
       |> Map.put(:_svg_prepare, true)
-      |> Map.put(:_svg_measurement_only, Map.get(style, :_svg_measurement_only, false))
-      |> Map.put(:_svg_element, Map.get(style, :_svg_element, false))
+      |> Map.put(:_svg_measurement_only, :maps.get(:_svg_measurement_only, style, false))
+      |> Map.put(:_svg_element, :maps.get(:_svg_element, style, false))
     else
       inherited
     end
@@ -3944,6 +5039,41 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       margin: CssValueValidator.edges(font_size, 0.0, font_size, 0.0),
       padding: CssValueValidator.edges(0.0, 0.0, 0.0, 30.0)
     })
+  end
+
+  defp list_source_children(children, node) do
+    tail = for space <- List.wrap(node[:list_whitespace_end]), do: %{type: :text, text: space}
+
+    Enum.flat_map(children, fn child ->
+      case child[:list_whitespace_before] do
+        nil -> [child]
+        space -> [%{type: :text, text: space}, child]
+      end
+    end) ++ tail
+  end
+
+  defp inline_list_spacing(children, style) do
+    if Enum.any?(children, fn child ->
+         get_in(child, [:style, :display]) in [
+           :inline,
+           :inline_block,
+           :inline_grid,
+           :inline_flex,
+           :inline_table,
+           :contents
+         ]
+       end) do
+      inherited = text_style(style)
+
+      Enum.flat_map(children, fn child ->
+        case Map.get(child, :list_whitespace_before) do
+          nil -> [child]
+          space -> [%{type: :text, text: space, style: inherited}, child]
+        end
+      end)
+    else
+      children
+    end
   end
 
   defp list_item_defaults(font_size) do
@@ -4162,6 +5292,52 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     })
   end
 
+  defp content_sized_textarea(style, state) do
+    text = if state.placeholder_shown, do: state.placeholder, else: state.value
+    caret_line = text == "" or String.ends_with?(text, "\n")
+
+    # When font ink extends below the final line, Chromium reserves
+    # the classic vertical scrollbar in the editor's client width.
+    overflow = Map.get(style, :overflow_y, style.overflow)
+
+    ink_overflow =
+      if caret_line,
+        do: 0.0,
+        else:
+          max(
+            Float.floor((normal_line_height(style) - style.line_height) / 1.5) * 0.75,
+            0.0
+          )
+
+    thickness = NativeElixirPdfUtilities.Validators.ScrollbarValidator.thickness(style)
+
+    gutter =
+      if overflow == :scroll or (overflow == :auto and ink_overflow > 0),
+        do: thickness,
+        else: 0.0
+
+    horizontal =
+      if Map.get(style, :overflow_x, style.overflow) == :scroll,
+        do: thickness,
+        else: 0.0
+
+    # Only fixed field sizing uses the HTML row count as its preferred height.
+    style
+    |> Map.delete(:_control_row_count)
+    |> Map.merge(%{
+      _textarea_caret_line: caret_line,
+      _textarea_gutter: gutter,
+      _textarea_horizontal_gutter: horizontal
+    })
+    |> then(fn style ->
+      if overflow == :auto and
+           (style.height != :auto or Map.get(style, :min_height, :auto) != :auto or
+              Map.get(style, :max_height, :none) != :none),
+         do: Map.put(style, :_textarea_scroll_extent, ink_overflow),
+         else: style
+    end)
+  end
+
   # Fixed native appearance sizing combines font metrics with HTML character
   # counts. This calculation is shared by text inputs and textarea columns.
   defp initial_control_width(style, count) do
@@ -4200,7 +5376,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     # Pinned Linux print theme reserves a 15px gutter for textarea
     # overflow:auto. Scrollbar widgets are absent from print artwork.
     cond do
-      style.form_kind == :textarea and Map.get(style, :overflow) == :auto -> extent + 11.25
+      style.form_kind == :textarea and :maps.get(:overflow, style, nil) == :auto -> extent + 11.25
       get_in(style, [:_number_state, :decoration]) -> extent + 11.25
       true -> extent
     end
@@ -4402,7 +5578,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             kind == "radio" ->
               {:ok, if(node._initial_form_state.checked, do: "●", else: "○")}
 
-            Map.get(node._initial_form_state, :placeholder_shown, false) ->
+            :maps.get(:placeholder_shown, node._initial_form_state, false) ->
               {:ok, node._initial_form_state.placeholder}
 
             kind == "password" ->
@@ -4455,19 +5631,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp stylesheet_rules(entries) do
-    {rules, _next_order} =
-      Enum.reduce(entries, {[], 0}, fn entry, state ->
-        Enum.reduce(entry.prepared.rules, state, fn rule, {rules, order} ->
-          rule = %{rule | order: order}
-
-          rule =
-            Map.merge(rule, Map.take(entry, [:shadow_scope_id, :shadow_host_id, :shadow_depth]))
-
-          {[rule | rules], order + 1}
-        end)
-      end)
-
-    {:ok, Enum.reverse(rules)}
+    {:ok, NativeElixirPdfUtilities.Validators.CssCascadeValidator.layer_rules(entries)}
   end
 
   defp read_stylesheet(path, opts \\ []) do
@@ -4477,7 +5641,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
       _ ->
         RenderCache.fetch_stylesheet({:file, path}, fn ->
-          NativeElixirPdfUtilities.FileReader.read(path, Limits.get(:max_css_source_bytes))
+          NativeElixirPdfUtilities.FileReader.read(path, :remaining_input)
         end)
     end
   end
@@ -4489,17 +5653,30 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
       {:file, path} when is_binary(path) ->
         case read_stylesheet(path) do
-          {:ok, css} -> {:ok, css}
-          {:error, _reason} -> {:error, :invalid_document}
+          {:error, reason} when is_atom(reason) ->
+            Diagnostics.error(
+              :style,
+              :invalid_document,
+              "configured stylesheet file could not be read"
+            )
+
+          result ->
+            with {:ok, css} <- result, do: admit_stylesheet_bytes(css)
         end
     end
   end
 
-  defp stylesheet_entries(children, opts, media_context) do
+  defp admit_stylesheet_bytes(css) do
+    HtmlValidator.reserve_render_resource(:max_input_bytes, byte_size(css), :css)
+    {:ok, css}
+  end
+
+  defp stylesheet_entries(children, opts, media_context, mode) do
     stylesheets = Keyword.get(opts, :stylesheets, [])
     base_url = Keyword.get(opts, :base_url)
 
-    with {:ok, configured_entries} <- configured_stylesheet_entries(stylesheets, base_url, opts) do
+    with {:ok, configured_entries} <-
+           configured_stylesheet_entries(stylesheets, base_url, opts, media_context, mode) do
       embedded_entries =
         children
         |> HtmlMetadataValidator.selected_document_style_nodes(media_context)
@@ -4508,7 +5685,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             node,
             %{
               css: Enum.map_join(node.children, "", & &1.text),
+              css_origin: stylesheet_origin(node),
               source_kind: :embedded,
+              scope_owner_id: :maps.get(:parent_id, node, nil),
               base_url: base_url,
               trusted_local_resources: false
             }
@@ -4519,7 +5698,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     end
   end
 
-  defp configured_stylesheet_entries(stylesheets, base_url, opts) do
+  defp stylesheet_origin(node) do
+    case node do
+      %{namespace: :svg, children: children} -> {:svg_text, children}
+      %{children: [%{source: %{line: line, column: column}} | _]} -> {line, column}
+      _ -> nil
+    end
+  end
+
+  defp configured_stylesheet_entries(stylesheets, base_url, opts, media_context, mode) do
     Enum.reduce_while(stylesheets, {:ok, []}, fn stylesheet, {:ok, acc} ->
       case stylesheet do
         {:css, css} when is_binary(css) ->
@@ -4550,7 +5737,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                 trusted_local_resources: true
               }
 
-              {:cont, {:ok, acc ++ [entry]}}
+              # Admit each bounded file snapshot before reading the next one.
+              # A prepared entry carries its parse result through cascade binding.
+              result =
+                case mode do
+                  :prepare ->
+                    with {:ok, parsed} <- CssParser.prepare_stylesheet(css, media_context),
+                         do: {:ok, Map.put(entry, :prepared, parsed)}
+
+                  :load ->
+                    {:ok, _css} = admit_stylesheet_bytes(css)
+                    {:ok, entry}
+                end
+
+              case result do
+                {:ok, entry} -> {:cont, {:ok, acc ++ [entry]}}
+                error -> {:halt, error}
+              end
 
             {:error, {_reason, _diagnostic}} = error ->
               {:halt, error}
@@ -4572,6 +5775,61 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
          do: font_registry(opts, css_fonts)
   end
 
+  defp stylesheet_color_profiles(entries, opts) do
+    declared =
+      Enum.reduce(entries, %{}, fn entry, definitions ->
+        if is_nil(Map.get(entry, :shadow_scope_id)) do
+          Enum.reduce(Map.get(entry.prepared, :color_profiles, %{}), definitions, fn {name,
+                                                                                      source},
+                                                                                     acc ->
+            Map.put(acc, name, {source, entry})
+          end)
+        else
+          definitions
+        end
+      end)
+
+    Enum.reduce_while(declared, {:ok, %{}}, fn {name, {source, entry}}, {:ok, prepared} ->
+      bytes =
+        case ResourceContext.current() do
+          %{depth: depth} = context when depth > 0 ->
+            base =
+              if entry.trusted_local_resources,
+                do: entry.base_url,
+                else: {:document_url, entry.base_url}
+
+            with {:ok, context} <- ResourceContext.rebase(context, base),
+                 do: AssetLoader.resolve_local(source, :color_profile, context, opts)
+
+          _ ->
+            opts =
+              if entry.trusted_local_resources,
+                do:
+                  opts
+                  |> Keyword.delete(:__document_url_context__)
+                  |> Keyword.put(:base_url, entry.base_url),
+                else: opts
+
+            AssetLoader.resolve(source, :color_profile, opts)
+        end
+
+      case bytes do
+        {:ok, bytes} ->
+          case CssColorProfileValidator.prepare(bytes) do
+            {:ok, profile} -> {:cont, {:ok, Map.put(prepared, name, profile)}}
+            :error -> {:cont, {:ok, prepared}}
+          end
+
+        {:error, {reason, _}} = error
+        when reason in [:resource_denied, :resource_limit_exceeded] ->
+          {:halt, error}
+
+        {:error, _} ->
+          {:cont, {:ok, prepared}}
+      end
+    end)
+  end
+
   defp stylesheet_fonts(entries, opts) do
     Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, acc} ->
       font_faces = entry.prepared.font_faces
@@ -4580,7 +5838,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         font_faces
         |> Enum.with_index()
         |> Enum.reduce_while({:ok, []}, fn {font_face, face_index}, {:ok, fonts} ->
-          provider = Enum.at(Map.get(entry.prepared, :font_source_tickets, []), face_index)
+          provider = Enum.at(:maps.get(:font_source_tickets, entry.prepared, []), face_index)
 
           {sources, source_error} =
             Enum.reduce_while(
@@ -4613,6 +5871,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                 font_face
                 |> Map.delete(:sources)
                 |> Map.put(:path, paths)
+                |> Map.put(:css_face, true)
                 |> Map.merge(Map.take(entry, [:shadow_scope_id, :shadow_parent_scope_id]))
 
               NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator.record_font_recipe(
@@ -4630,6 +5889,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                 font_face
                 |> Map.delete(:sources)
                 |> Map.put(:data, candidates)
+                |> Map.put(:css_face, true)
                 |> Map.merge(Map.take(entry, [:shadow_scope_id, :shadow_parent_scope_id]))
 
               NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator.record_font_recipe(
@@ -4716,7 +5976,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                   nil
 
                 current ->
-                  HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :font)
+                  HtmlValidator.reserve_render_resource(:max_work, 1, :font)
                   {current, Map.get(parents, current)}
               end)
               |> Enum.map(fn current ->
@@ -4732,7 +5992,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
             {scope,
              %{
-               embedded: Enum.uniq_by(faces, &{String.downcase(&1.family), &1.weight, &1.style}),
+               embedded: Font.distinct_faces(faces),
                fallback: faces
              }}
           end)
@@ -4740,7 +6000,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         {:ok,
          %{
            registry
-           | embedded: Enum.uniq_by(global, &{String.downcase(&1.family), &1.weight, &1.style}),
+           | embedded: Font.distinct_faces(global),
              fallback: global
          }
          |> Map.put(:scoped, scopes)}
@@ -4803,10 +6063,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp stylesheet_diagnostic_sources(dom, opts) do
-    with {:ok, configured} <- configured_stylesheet_sources(Keyword.get(opts, :stylesheets, [])),
-         {:ok, embedded} <- embedded_stylesheet_sources(dom, opts) do
-      {:ok, configured ++ embedded}
-    end
+    HtmlValidator.with_render_budget(fn ->
+      with {:ok, configured} <- configured_stylesheet_sources(Keyword.get(opts, :stylesheets, [])),
+           {:ok, embedded} <- embedded_stylesheet_sources(dom, opts) do
+        {:ok, configured ++ embedded}
+      end
+    end)
   end
 
   defp configured_stylesheet_sources(stylesheets) do
@@ -4817,15 +6079,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             {:ok, source} ->
               {:cont, {:ok, acc ++ [{:configured, source}]}}
 
-            {:error, :invalid_document} ->
-              {:halt,
-               {:error,
-                {:invalid_document,
-                 Diagnostics.diagnostic(
-                   :style,
-                   :invalid_document,
-                   "configured stylesheet file could not be read"
-                 )}}}
+            {:error, _} = error ->
+              {:halt, error}
           end
         end)
     end
@@ -4843,6 +6098,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp inline_style_error(style_source, _opts) do
+    # HtmlCssSourceValidator admitted these sources before style execution.
     case CssParser.parse_declarations_detailed(style_source) do
       {:ok, _declarations} ->
         CssValueValidator.declaration_error(
@@ -4850,8 +6106,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           CssParser.declaration_sources(style_source)
         )
 
-      {:error, error} ->
-        error
+      {:error, detail} ->
+        detail
     end
   end
 
@@ -4881,9 +6137,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
           Font.resolve(family_value, weight, style, registry)
 
         cache ->
-          RenderCache.fetch(cache, {:font, registry, family_value, weight, style}, fn ->
-            Font.resolve(family_value, weight, style, registry)
-          end)
+          RenderCache.fetch_partition(
+            cache,
+            :fonts,
+            {registry, family_value, weight, style},
+            fn ->
+              Font.resolve(family_value, weight, style, registry)
+            end
+          )
       end
 
     {:ok, _families, _font_face} = result
@@ -4894,7 +6155,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     Enum.reduce(
       rules,
       %{
-        selectors: %{nil => %{}, :before => %{}, :after => %{}, :picker_icon => %{}},
+        selectors: %{
+          nil => %{},
+          :before => %{},
+          :after => %{},
+          :picker_icon => %{},
+          :first_letter => %{},
+          :marker => %{},
+          :footnote_call => %{},
+          :footnote_marker => %{}
+        },
         declarations: %{}
       },
       fn rule, compiled ->
@@ -4908,11 +6178,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
               inline: false,
               order: rule.order,
               declaration_index: declaration_index,
-              definition_scope: Map.get(rule, :shadow_scope_id),
-              encapsulation: -Map.get(rule, :shadow_depth, 0)
+              definition_scope: :maps.get(:shadow_scope_id, rule, nil),
+              encapsulation: -:maps.get(:shadow_depth, rule, 0),
+              layer: :maps.get(:layer, rule, []),
+              layer_order: :maps.get(:layer_order, rule, [])
             }
             |> then(fn matched ->
-              case Map.get(rule, :source_declarations) do
+              if is_map_key(rule, :css_locals) or is_map_key(rule, :css_media_aliases),
+                do:
+                  Map.merge(
+                    matched,
+                    Map.take(rule, [:css_locals, :css_media_aliases, :css_namespaces])
+                  ),
+                else: matched
+            end)
+            |> then(fn matched ->
+              case :maps.get(:source_declarations, rule, nil) do
                 nil ->
                   matched
 
@@ -4935,50 +6216,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                 _ -> indexes
               end
 
-            # Retain source roots only when a validated selector uses positions.
             indexes =
-              if not Map.get(indexes, :positional_dependent, false) and
-                   Enum.any?(selector.parts, fn part ->
-                     compounds =
-                       case Map.get(part, :shadow_selector) do
-                         {_kind, compound} when is_map(compound) ->
-                           [compound | compound.negations]
-
-                         _ ->
-                           []
-                       end
-
-                     Enum.any?([part | part.negations] ++ compounds, fn compound ->
-                       Enum.any?(compound.pseudo_classes, fn pseudo_class ->
-                         case pseudo_class do
-                           kind
-                           when kind in [
-                                  :first_child,
-                                  :last_child,
-                                  :first_of_type,
-                                  :last_of_type,
-                                  :only_child,
-                                  :only_of_type
-                                ] ->
-                             true
-
-                           {kind, _index}
-                           when kind in [
-                                  :nth_child,
-                                  :nth_last_child,
-                                  :nth_of_type,
-                                  :nth_last_of_type
-                                ] ->
-                             true
-
-                           _ ->
-                             false
-                         end
-                       end)
-                     end)
-                   end),
-                 do: Map.put(indexes, :positional_dependent, true),
-                 else: indexes
+              if :maps.get(:tree_dependent, selector, false) or :maps.get(:scopes, rule, []) != [],
+                do: Map.put(indexes, :positional_dependent, true),
+                else: indexes
 
             [rightmost | _] = parts = Enum.reverse(selector.parts)
 
@@ -4986,11 +6227,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             # Attribute-only and negation-only selectors must remain general candidates.
             key =
               cond do
-                match?({:slotted, _}, Map.get(rightmost, :shadow_selector)) -> :universal
-                rightmost.id != nil -> {:id, rightmost.id}
-                rightmost.classes != [] -> {:class, hd(rightmost.classes)}
-                rightmost.tag != nil -> {:tag, rightmost.tag}
-                true -> :universal
+                match?({:slotted, _}, :maps.get(:shadow_selector, rightmost, nil)) or
+                    match?({:part, _}, :maps.get(:shadow_selector, rightmost, nil)) ->
+                  :universal
+
+                rightmost.id != nil ->
+                  {:id, rightmost.id}
+
+                rightmost.classes != [] ->
+                  {:class, hd(rightmost.classes)}
+
+                rightmost.tag != nil ->
+                  {:tag, rightmost.tag}
+
+                true ->
+                  :universal
               end
 
             selector = %{selector | parts: parts}
@@ -4998,12 +6249,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
             selector =
               Map.merge(
                 selector,
-                Map.take(rule, [:shadow_scope_id, :shadow_host_id, :shadow_depth])
+                Map.take(rule, [
+                  :shadow_scope_id,
+                  :shadow_host_id,
+                  :shadow_depth,
+                  :scopes,
+                  :container_queries,
+                  :implicit_scope_root_id,
+                  :css_origin
+                ])
               )
 
             entry = {rule.order, selector}
 
-            Map.update!(indexes, rightmost.pseudo_element, fn index ->
+            Map.update(indexes, rightmost.pseudo_element, %{key => [entry]}, fn index ->
               Map.update(index, key, [entry], &[entry | &1])
             end)
           end)
@@ -5014,6 +6273,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         }
       end
     )
+    |> then(fn compiled ->
+      gated =
+        for {pseudo, index} <- compiled.selectors,
+            is_map(index),
+            not NativeElixirPdfUtilities.Validators.CssPseudoValidator.paint_ready?(pseudo),
+            pseudo != nil,
+            {_key, entries} <- index,
+            {_order, selector} <- entries,
+            do: %{selector | parts: Enum.reverse(selector.parts)}
+
+      parts =
+        NativeElixirPdfUtilities.Validators.CssPseudoValidator.control_parts()
+        |> Enum.filter(&Map.has_key?(compiled.selectors, &1))
+
+      compiled
+      |> Map.put(:gated_selectors, gated)
+      |> Map.put(:control_parts, parts)
+    end)
   end
 
   defp apply_author_styles(
@@ -5024,6 +6301,46 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
          pseudo_element \\ nil,
          matched_declarations \\ nil
        ) do
+    inherited =
+      case ancestors do
+        [parent | _] ->
+          case RenderCache.lookup(rules.cache, :cascade_styles, parent._selector_id) do
+            {:ok, {:ok, parent_style}} -> parent_style
+            :error -> Map.get(style, :_cascade_inherited, style)
+          end
+
+        [] ->
+          Map.get(style, :_cascade_inherited, style)
+      end
+
+    style =
+      style
+      |> Map.put(:_cascade_ua, style)
+      |> Map.put(:_cascade_inherited, inherited)
+      |> Map.put(:_property_registrations, :maps.get(:registrations, rules.rules, %{}))
+      |> then(fn style ->
+        case :maps.get(:font_definitions, rules.rules, %{}) do
+          definitions when map_size(definitions) == 0 -> style
+          definitions -> Map.put(style, :_font_definitions, definitions)
+        end
+      end)
+      |> Map.put(:_position_viewport, :maps.get(:position_viewport, rules, nil))
+
+    style =
+      case rules do
+        %{query_sizes: sizes} when map_size(sizes) > 0 ->
+          query_ancestors = if pseudo_element == nil, do: ancestors, else: [node | ancestors]
+
+          NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.unit_context(
+            style,
+            rules,
+            query_ancestors
+          )
+
+        _ ->
+          style
+      end
+
     inline_style =
       case pseudo_element do
         nil -> Map.get(node.attributes, "style", "")
@@ -5047,280 +6364,386 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         end)
       end
 
-    case parsed do
-      {:ok, inline_declarations} ->
-        presentation =
-          if Map.get(node, :namespace) == :svg and is_nil(pseudo_element),
-            do: SvgStyleValidator.presentation_declarations(node),
-            else: {:ok, []}
+    # Inline sources are admitted before this consumer runs; observed sources
+    # already carry declarations, and legacy parsing only recovers their syntax.
+    {:ok, inline_declarations} = parsed
 
-        with {:ok, presentation} <- presentation do
-          matched =
-            (matched_declarations || matching_declarations(rules, node, ancestors, pseudo_element))
-            |> Kernel.++(
-              inline_declarations
-              |> Enum.with_index()
-              |> Enum.map(fn {declaration, declaration_index} ->
-                matched = %{
-                  declaration:
-                    case declaration do
-                      %{declaration: normalized} -> normalized
-                      normalized -> normalized
-                    end,
-                  important: CssValueValidator.important_declaration?(declaration),
-                  inline: true,
-                  specificity: {0, 0, 0},
-                  order: 0,
-                  declaration_index: declaration_index,
-                  definition_scope: Map.get(node, :tree_scope_id),
-                  encapsulation: 0
-                }
+    presentation =
+      if :maps.get(:namespace, node, nil) == :svg and is_nil(pseudo_element),
+        do: SvgStyleValidator.presentation_declarations(node),
+        else: {:ok, []}
 
+    with {:ok, presentation} <- presentation do
+      matched =
+        (matched_declarations || matching_declarations(rules, node, ancestors, pseudo_element))
+        |> Kernel.++(
+          inline_declarations
+          |> Enum.with_index()
+          |> Enum.map(fn {declaration, declaration_index} ->
+            matched = %{
+              declaration:
                 case declaration do
-                  %{source: source} ->
-                    matched
-                    |> Map.put(:source, source)
-                    |> Map.merge(Map.take(declaration, [:context_id]))
+                  %{declaration: normalized} -> normalized
+                  normalized -> normalized
+                end,
+              important: CssValueValidator.important_declaration?(declaration),
+              inline: true,
+              specificity: {0, 0, 0},
+              order: 0,
+              declaration_index: declaration_index,
+              definition_scope: :maps.get(:shadow_scope_id, node, nil),
+              encapsulation: 0
+            }
 
-                  _ ->
-                    matched
-                end
-              end)
-            )
-            |> Enum.sort_by(fn matched ->
-              encapsulation = Map.get(matched, :encapsulation, 0)
+            case declaration do
+              %{source: source} ->
+                matched
+                |> Map.put(:source, source)
+                |> Map.merge(Map.take(declaration, [:context_id]))
 
-              {matched.important, if(matched.important, do: -encapsulation, else: encapsulation),
-               matched.inline, matched.specificity, matched.order, matched.declaration_index}
-            end)
+              _ ->
+                matched
+            end
+          end)
+        )
+        |> NativeElixirPdfUtilities.Validators.CssCascadeValidator.order()
+
+      style =
+        Enum.reduce(matched, style, fn matched, style ->
+          case matched.declaration do
+            {"font-family", _value} ->
+              Map.put(style, :_font_family_scope, matched.definition_scope)
+
+            {"font-family", _value, :important} ->
+              Map.put(style, :_font_family_scope, matched.definition_scope)
+
+            _ ->
+              style
+          end
+        end)
+
+      declarations =
+        matched
+        |> Enum.map(fn matched ->
+          Map.take(matched, [
+            :declaration,
+            :source,
+            :context_id,
+            :important,
+            :inline,
+            :layer,
+            :layer_order,
+            :definition_scope,
+            :css_locals,
+            :css_media_aliases,
+            :css_namespaces,
+            :encapsulation
+          ])
+        end)
+        |> then(&(presentation ++ &1))
+
+      style =
+        if pseudo_element == nil,
+          do:
+            NativeElixirPdfUtilities.Validators.HtmlSelectedContentValidator.prepare_select_defaults(
+              style,
+              declarations
+            ),
+          else: style
+
+      hints = if pseudo_element == nil, do: MathLayoutValidator.style_hints(node), else: []
+
+      style =
+        if Enum.any?(declarations, fn declaration ->
+             {_property, value} = CssValueValidator.declaration_pair(declaration)
+             NativeElixirPdfUtilities.Validators.CssSubstitutionValidator.contains?(value)
+           end),
+           do:
+             style
+             |> Map.put(:_css_attributes, node.attributes)
+             |> Map.put(:_css_functions, :maps.get(:functions, rules.rules, %{}))
+             |> Map.put(:_css_element, node._selector_id)
+             |> Map.put(:_css_node_scope, :maps.get(:shadow_scope_id, node, nil))
+             |> Map.put(:_css_scope_parents, :maps.get(:css_scope_parents, rules, %{}))
+             |> Map.put(
+               :_css_random_document,
+               :maps.get(:declarative_document, rules, rules.cache)
+             )
+             |> Map.put(
+               :_css_siblings,
+               NativeElixirPdfUtilities.HtmlToPdf.CssSelector.sibling_index_count(
+                 node,
+                 ancestors,
+                 rules
+               )
+             )
+             |> Map.put(
+               :_css_control_value,
+               NativeElixirPdfUtilities.Validators.HtmlFormValidator.css_control_value(node)
+             )
+             |> Map.put(
+               :_css_attribute_case,
+               if(:maps.get(:namespace, node, :html) == :html, do: :html, else: :xml)
+             ),
+           else: style
+
+      if Map.has_key?(rules, :source_budget) do
+        with {:ok, validated} <-
+               CssValueValidator.validate_source_cascade(
+                 style,
+                 hints ++ declarations,
+                 rules.source_budget,
+                 node
+               ) do
+          Enum.each(hints ++ declarations, fn declaration ->
+            :ok = rules.source_context_observer.(declaration, node, pseudo_element)
+          end)
+
+          {:ok,
+           validated
+           |> NativeElixirPdfUtilities.Validators.CssDisplayValidator.compute_style()
+           |> Map.drop([
+             :_cascade_ua,
+             :_cascade_inherited,
+             :_css_functions,
+             :_css_element,
+             :_css_node_scope,
+             :_css_scope_parents,
+             :_css_random_document,
+             :_css_siblings
+           ])
+           |> resolve_rem_values()
+           |> resolve_font_relative_defaults()
+           |> Map.delete(:_inherited_color)
+           |> Map.delete(:_inherited_caption_side)
+           |> Map.delete(:_inherited_orphans)
+           |> Map.delete(:_inherited_widows)
+           |> Map.delete(:_root_element)
+           |> resolve_current_color_values()}
+        end
+      else
+        with {:ok, style} <- apply_declarations(style, hints ++ declarations, rules.cache),
+             style =
+               style
+               |> NativeElixirPdfUtilities.Validators.CssDisplayValidator.compute_style()
+               |> Map.drop([:_cascade_ua, :_cascade_inherited]),
+             # Defaults contain no rem values; inherited lengths are already resolved.
+             style =
+               if(
+                 (declarations != [] or hints != []) and
+                   NativeElixirPdfUtilities.Validators.CssLengthValidator.requires_root_units?(
+                     hints ++ declarations
+                   ),
+                 do: resolve_rem_values(style),
+                 else: style
+               ),
+             style =
+               style
+               |> resolve_font_relative_defaults()
+               # Cascade inputs are no longer needed once declarations resolve.
+               # Keep the computed properties and captured transform metrics.
+               |> Map.drop([
+                 :_inherited_color,
+                 :_inherited_caption_side,
+                 :_inherited_orphans,
+                 :_inherited_widows,
+                 :_inherited_font,
+                 :_inherited_quotes,
+                 :_inherited_css_transform,
+                 :_inherited_css_transform_metrics,
+                 :_inherited_transform_origin_metrics,
+                 :_inherited_transform_origin,
+                 :_ua_font
+               ])
+               |> resolve_current_color_values(),
+             {:ok, style} <- put_font_face(style, rules.cache),
+             {:ok, style} <-
+               NativeElixirPdfUtilities.Validators.CssTransformValidator.compute_style(style),
+             {:ok, style} <- MathLayoutValidator.compute_style(style),
+             {:ok, style} <-
+               if(declarations != [] or hints != [],
+                 do: CssValueValidator.compute_units(style),
+                 else: {:ok, style}
+               ),
+             style = style |> apply_border_styles() |> resolve_auto_margin_values() do
+          if is_map_key(style, :flow_into) or is_map_key(style, :flow_from) do
+            RenderCache.fetch(rules.cache, {:named_regions, rules.root_canvas_key}, fn -> true end)
+          end
+
+          if is_map_key(style, :line_snap) or is_map_key(style, :box_snap) do
+            RenderCache.fetch(rules.cache, {:line_grid, rules.root_canvas_key}, fn -> true end)
+          end
 
           style =
-            Enum.reduce(matched, style, fn matched, style ->
-              case matched.declaration do
-                {"font-family", _value} ->
-                  Map.put(style, :_font_family_scope, matched.definition_scope)
+            case style do
+              %{position_try_fallbacks: [_ | _]} ->
+                Map.put(style, :_position_tries, Map.get(rules.rules, :position_tries, %{}))
 
-                {"font-family", _value, :important} ->
-                  Map.put(style, :_font_family_scope, matched.definition_scope)
+              _ ->
+                style
+            end
 
-                _ ->
+          # Native dropdown appearance uses the font's normal line height.
+          # HTML's select rendering rules reset authored line-height here.
+          # Native dropdown text includes one CSS pixel of internal leading
+          # above and below the font line, independent of authored padding.
+          style =
+            if node.tag == "select" and :maps.get(:appearance, style, nil) == :base_select and
+                 not style._select_state.listbox,
+               do:
+                 style
+                 |> Map.put(:form_kind, :base_select)
+                 |> then(fn style ->
+                   if node._initial_form_state.disabled and
+                        not Enum.any?(declarations, fn declaration ->
+                          {property, _} = CssValueValidator.declaration_pair(declaration)
+                          property == "color"
+                        end), do: Map.put(style, :color, {0, 0, 0}), else: style
+                 end),
+               else: style
+
+          style =
+            case style do
+              %{form_kind: :listbox} ->
+                style
+                |> Map.put(:line_height_normal, true)
+                |> Map.delete(:line_height_multiplier)
+                |> put_line_height()
+
+              %{_initial_option_id: _, _native_select_option: true} ->
+                style =
+                  if style.min_height == {:css_layout_em, 1.2},
+                    do:
+                      Map.put(
+                        style,
+                        :min_height,
+                        Float.floor(style.font_size * 1.2 / 0.75 * 64) / 64 * 0.75
+                      ),
+                    else: style
+
+                style
+                |> Map.put(:line_height_normal, true)
+                |> Map.delete(:line_height_multiplier)
+                |> put_line_height()
+
+              %{_number_state: _} ->
+                style =
                   style
-              end
-            end)
+                  |> put_line_height()
+                  |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_number_style(
+                    declarations
+                  )
 
-          declarations =
-            matched
-            |> Enum.map(fn matched ->
-              if Map.has_key?(rules, :source_budget) and Map.has_key?(matched, :source),
-                do: Map.take(matched, [:declaration, :source, :context_id]),
-                else: matched.declaration
-            end)
-            |> then(&(presentation ++ &1))
+                if NativeElixirPdfUtilities.Validators.HtmlFormValidator.number_uses_normal_line_height?(
+                     style
+                   ) do
+                  style
+                  |> Map.put(:line_height_normal, true)
+                  |> Map.delete(:line_height_multiplier)
+                  |> put_line_height()
+                else
+                  style
+                end
+
+              %{_color_state: _} ->
+                style
+                |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_textfield_style(
+                  declarations
+                )
+                |> put_line_height()
+
+              %{_temporal_state: _} ->
+                style
+                |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_temporal_style(
+                  declarations
+                )
+                |> put_line_height()
+
+              %{form_kind: :text} ->
+                style
+                |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_textfield_style(
+                  declarations
+                )
+                |> put_line_height()
+
+              %{form_kind: :select} ->
+                style
+                |> Map.put(
+                  :_native_menu,
+                  :maps.get(:appearance, style, :auto) != :none and
+                    not Enum.any?(declarations, fn declaration ->
+                      {property, _value} = CssValueValidator.declaration_pair(declaration)
+
+                      property in ["background", "background-color", "background-image"] or
+                        (String.starts_with?(property, "border") and
+                           property != "border-radius")
+                    end)
+                )
+                |> Map.put(:line_height_normal, false)
+                |> Map.delete(:line_height_multiplier)
+                |> Map.delete(:line_height_explicit)
+                |> Map.put(
+                  :line_height,
+                  normal_line_height(style) +
+                    if(:maps.get(:appearance, style, :auto) == :none, do: 0.0, else: 1.5)
+                )
+
+              _ ->
+                put_line_height(style)
+            end
 
           style =
-            if pseudo_element == nil,
-              do:
-                NativeElixirPdfUtilities.Validators.HtmlSelectedContentValidator.prepare_select_defaults(
-                  style,
-                  declarations
-                ),
+            if node.tag == "textarea" and Map.get(style, :field_sizing) == :content,
+              do: content_sized_textarea(style, node._initial_form_state),
               else: style
 
-          hints = if pseudo_element == nil, do: MathLayoutValidator.style_hints(node), else: []
+          with {:ok, style} <-
+                 (case style do
+                    %{text_decoration_line: [_ | _]} ->
+                      HtmlValidator.resolve_text_decorations(style)
 
-          if Map.has_key?(rules, :source_budget) do
-            with {:ok, validated} <-
-                   CssValueValidator.validate_source_cascade(
-                     style,
-                     hints ++ declarations,
-                     rules.source_budget,
-                     node
-                   ) do
-              Enum.each(hints ++ declarations, fn declaration ->
-                :ok = rules.source_context_observer.(declaration, node, pseudo_element)
-              end)
+                    %{_text_decorations: _} ->
+                      HtmlValidator.resolve_text_decorations(style)
 
-              {:ok,
-               validated
-               |> resolve_rem_values()
-               |> resolve_font_relative_defaults()
-               |> Map.delete(:_inherited_color)
-               |> Map.delete(:_inherited_caption_side)
-               |> Map.delete(:_inherited_orphans)
-               |> Map.delete(:_inherited_widows)
-               |> Map.delete(:_root_element)
-               |> resolve_current_color_values()}
-            end
-          else
-            with {:ok, style} <- apply_declarations(style, hints ++ declarations, rules.cache),
-                 # Defaults contain no rem values; inherited lengths are already resolved.
-                 style = if(declarations == [], do: style, else: resolve_rem_values(style)),
-                 style =
-                   style
-                   |> resolve_font_relative_defaults()
-                   # Cascade inputs are no longer needed once declarations resolve.
-                   # Keep the computed properties and captured transform metrics.
-                   |> Map.drop([
-                     :_inherited_color,
-                     :_inherited_caption_side,
-                     :_inherited_orphans,
-                     :_inherited_widows,
-                     :_root_element,
-                     :_inherited_font,
-                     :_inherited_quotes,
-                     :_inherited_css_transform,
-                     :_inherited_css_transform_metrics,
-                     :_inherited_transform_origin_metrics,
-                     :_inherited_transform_origin,
-                     :_ua_font
-                   ])
-                   |> resolve_current_color_values(),
-                 style = style |> apply_border_styles() |> resolve_auto_margin_values(),
-                 {:ok, style} <- put_font_face(style, rules.cache),
-                 {:ok, style} <- MathLayoutValidator.compute_style(style) do
-              # Native dropdown appearance uses the font's normal line height.
-              # HTML's select rendering rules reset authored line-height here.
-              # Native dropdown text includes one CSS pixel of internal leading
-              # above and below the font line, independent of authored padding.
-              style =
-                if node.tag == "select" and Map.get(style, :appearance) == :base_select and
-                     not style._select_state.listbox,
-                   do:
-                     style
-                     |> Map.put(:form_kind, :base_select)
-                     |> then(fn style ->
-                       if node._initial_form_state.disabled and
-                            not Enum.any?(declarations, fn declaration ->
-                              {property, _} = CssValueValidator.declaration_pair(declaration)
-                              property == "color"
-                            end), do: Map.put(style, :color, {0, 0, 0}), else: style
-                     end),
-                   else: style
-
-              style =
-                case style do
-                  %{form_kind: :listbox} ->
-                    style
-                    |> Map.put(:line_height_normal, true)
-                    |> Map.delete(:line_height_multiplier)
-                    |> put_line_height()
-
-                  %{_initial_option_id: _, _native_select_option: true} ->
-                    style =
-                      if style.min_height == {:css_layout_em, 1.2},
-                        do:
-                          Map.put(
-                            style,
-                            :min_height,
-                            Float.floor(style.font_size * 1.2 / 0.75 * 64) / 64 * 0.75
-                          ),
-                        else: style
-
-                    style
-                    |> Map.put(:line_height_normal, true)
-                    |> Map.delete(:line_height_multiplier)
-                    |> put_line_height()
-
-                  %{_number_state: _} ->
-                    style =
-                      style
-                      |> put_line_height()
-                      |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_number_style(
-                        declarations
-                      )
-
-                    if NativeElixirPdfUtilities.Validators.HtmlFormValidator.number_uses_normal_line_height?(
-                         style
-                       ) do
-                      style
-                      |> Map.put(:line_height_normal, true)
-                      |> Map.delete(:line_height_multiplier)
-                      |> put_line_height()
-                    else
-                      style
-                    end
-
-                  %{_color_state: _} ->
-                    style
-                    |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_textfield_style(
+                    _ ->
+                      {:ok, style}
+                  end),
+               :ok <-
+                 NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator.observe_cascade(
+                   node,
+                   pseudo_element,
+                   matched
+                 ),
+               do:
+                 {:ok,
+                  style
+                  |> then(fn style ->
+                    if is_map_key(style, :_css_attributes),
+                      do:
+                        Map.drop(style, [
+                          :_css_attributes,
+                          :_css_control_value,
+                          :_css_attribute_case,
+                          :_css_functions,
+                          :_css_element,
+                          :_css_node_scope,
+                          :_css_scope_parents,
+                          :_css_random_document,
+                          :_css_siblings,
+                          :_root_element
+                        ]),
+                      else: Map.delete(style, :_root_element)
+                  end)
+                  |> Map.put(:_position_viewport, :maps.get(:position_viewport, rules, nil))
+                  |> then(
+                    &NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_skipped_input_style(
+                      node,
+                      &1,
                       declarations
                     )
-                    |> put_line_height()
-
-                  %{_temporal_state: _} ->
-                    style
-                    |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_temporal_style(
-                      declarations
-                    )
-                    |> put_line_height()
-
-                  %{form_kind: :text} ->
-                    style
-                    |> NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_initial_textfield_style(
-                      declarations
-                    )
-                    |> put_line_height()
-
-                  %{form_kind: :select} ->
-                    style
-                    |> Map.put(
-                      :_native_menu,
-                      Map.get(style, :appearance, :auto) != :none and
-                        not Enum.any?(declarations, fn declaration ->
-                          {property, _value} = CssValueValidator.declaration_pair(declaration)
-
-                          property in ["background", "background-color", "background-image"] or
-                            (String.starts_with?(property, "border") and
-                               property != "border-radius")
-                        end)
-                    )
-                    |> Map.put(:line_height_normal, false)
-                    |> Map.delete(:line_height_multiplier)
-                    |> Map.delete(:line_height_explicit)
-                    |> Map.put(
-                      :line_height,
-                      normal_line_height(style) +
-                        if(Map.get(style, :appearance, :auto) == :none, do: 0.0, else: 1.5)
-                    )
-
-                  _ ->
-                    put_line_height(style)
-                end
-
-              with {:ok, style} <-
-                     (case style do
-                        %{text_decoration_line: [_ | _]} ->
-                          HtmlValidator.resolve_text_decorations(style)
-
-                        %{_text_decorations: _} ->
-                          HtmlValidator.resolve_text_decorations(style)
-
-                        _ ->
-                          {:ok, style}
-                      end),
-                   :ok <-
-                     NativeElixirPdfUtilities.Validators.TemplateRendererContextValidator.observe_cascade(
-                       node,
-                       pseudo_element,
-                       matched
-                     ),
-                   do:
-                     {:ok,
-                      style
-                      |> Map.put(:_position_viewport, Map.get(rules, :position_viewport))
-                      |> then(
-                        &NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_skipped_input_style(
-                          node,
-                          &1,
-                          declarations
-                        )
-                      )}
-            end
-          end
+                  )}
         end
-
-      {:error, _reason} ->
-        {:error, :invalid_document}
+      end
     end
   end
 
@@ -5344,291 +6767,54 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         keys
         |> Enum.flat_map(&Map.get(index, &1, []))
         |> Enum.reduce(%{}, fn {order, selector}, matched ->
-          scope = Map.get(selector, :shadow_scope_id)
-          host = Map.get(selector, :shadow_host_id)
-          rightmost = hd(selector.parts)
-          boundary = Map.get(rightmost, :shadow_selector)
+          case NativeElixirPdfUtilities.HtmlToPdf.CssSelector.match_rule(
+                 selector,
+                 node,
+                 ancestors,
+                 context
+               ) do
+            {:ok, proximity} ->
+              key =
+                {selector.specificity, if(is_nil(proximity), do: {0, 0}, else: {1, -proximity})}
 
-          applicable? =
-            case {scope, boundary} do
-              {nil, nil} -> not Map.has_key?(node, :shadow_scope_id)
-              {nil, _} -> false
-              {_scope, {:host, _}} -> Map.get(node, :node_id) == host
-              {scope, {:slotted, _}} -> Map.get(node, :assigned_shadow_scope_id) == scope
-              {scope, nil} -> Map.get(node, :tree_scope_id) == scope
-            end
+              applies? =
+                case selector do
+                  %{container_queries: conditions} when conditions != [] ->
+                    query_ancestors =
+                      if pseudo_element == nil, do: ancestors, else: [node | ancestors]
 
-          local_ancestors =
-            if is_nil(scope),
-              do: Enum.filter(ancestors, &(not Map.has_key?(&1, :shadow_scope_id))),
-              else:
-                Enum.filter(ancestors, fn ancestor ->
-                  Map.get(ancestor, :tree_scope_id) == scope or
-                    Map.get(ancestor, :node_id) == host
+                    NativeElixirPdfUtilities.HtmlToPdf.ContainerQuery.matches?(
+                      conditions,
+                      context,
+                      query_ancestors
+                    )
+
+                  _ ->
+                    true
+                end
+
+              if applies? do
+                Map.update(matched, order, {key, proximity}, fn {previous, previous_proximity} ->
+                  if key > previous, do: {key, proximity}, else: {previous, previous_proximity}
                 end)
-
-          local_ancestors =
-            if match?({:slotted, _}, boundary),
-              do:
-                Enum.reject(
-                  local_ancestors,
-                  &(Map.get(&1, :node_id) == Map.get(node, :assigned_slot_id))
-                ),
-              else: local_ancestors
-
-          selector_context = Map.merge(context, %{shadow_scope_id: scope, shadow_host_id: host})
-
-          case applicable? and
-                 match_selector_parts(selector.parts, node, local_ancestors, selector_context) do
-            true ->
-              Map.update(matched, order, selector.specificity, &max(&1, selector.specificity))
+              else
+                matched
+              end
 
             false ->
               matched
           end
         end)
-        |> Enum.flat_map(fn {order, specificity} ->
+        |> Enum.flat_map(fn {order, {{specificity, _}, proximity}} ->
           context.rules.declarations
           |> Map.fetch!(order)
-          |> Enum.map(&Map.put(&1, :specificity, specificity))
+          |> Enum.map(
+            &(&1
+              |> Map.put(:specificity, specificity)
+              |> Map.put(:scope_proximity, proximity))
+          )
         end)
     end
-  end
-
-  defp match_selector_parts(parts, node, ancestors, context) do
-    case parts do
-      [part] ->
-        matches_simple_selector?(part, node, ancestors, context)
-
-      [part, left_part | remaining] ->
-        case matches_simple_selector?(part, node, ancestors, context) do
-          true ->
-            matches_ancestor_selector?(part.combinator, left_part, remaining, ancestors, context)
-
-          false ->
-            false
-        end
-    end
-  end
-
-  defp matches_ancestor_selector?(combinator, left_part, remaining, ancestors, context) do
-    case {combinator, ancestors} do
-      {:child, [parent | rest]} ->
-        match_selector_parts([left_part | remaining], parent, rest, context)
-
-      {:descendant, ancestors} ->
-        ancestors
-        |> Enum.with_index()
-        |> Enum.any?(fn {ancestor, index} ->
-          rest = Enum.drop(ancestors, index + 1)
-          match_selector_parts([left_part | remaining], ancestor, rest, context)
-        end)
-
-      _ ->
-        false
-    end
-  end
-
-  defp matches_simple_selector?(part, node, ancestors, context) do
-    HtmlValidator.reserve_render_resource(:max_css_work, 1, :css)
-
-    target =
-      case Map.get(part, :shadow_selector) do
-        {:slotted, _} -> Map.get(node, :assigned_slot, node)
-        _ -> node
-      end
-
-    attributes = Map.get(target, :attributes, %{})
-
-    classes =
-      Map.get_lazy(target, :_selector_classes, fn ->
-        target
-        |> Map.get(:attributes, %{})
-        |> Map.get("class", "")
-        |> HtmlValidator.html_class_tokens()
-        |> MapSet.new()
-      end)
-
-    expected_tag =
-      if Map.get(node, :namespace, :html) == :html,
-        do: part.tag,
-        else: Map.get(part, :source_tag, part.tag)
-
-    tag_matches? = is_nil(part.tag) or Map.get(target, :tag) == expected_tag
-    id_matches? = is_nil(part.id) or Map.get(attributes, "id") == part.id
-    classes_match? = Enum.all?(part.classes, &MapSet.member?(classes, &1))
-
-    # Resolve context only for compounds whose positive requirements match.
-    # An impossible compound needs neither sibling positions nor negation work.
-    shadow_matches? =
-      case Map.get(part, :shadow_selector) do
-        {:host, compound} ->
-          Map.get(node, :node_id) == Map.get(context, :shadow_host_id) and
-            (is_nil(compound) or
-               matches_simple_selector?(
-                 compound,
-                 node,
-                 ancestors,
-                 Map.put(context, :shadow_argument, true)
-               ))
-
-        {:slotted, compound} ->
-          Map.get(node, :assigned_shadow_scope_id) == Map.get(context, :shadow_scope_id) and
-            matches_simple_selector?(
-              compound,
-              node,
-              ancestors,
-              Map.put(context, :shadow_argument, true)
-            )
-
-        nil ->
-          Map.get(context, :shadow_argument, false) or is_nil(Map.get(context, :shadow_scope_id)) or
-            Map.get(node, :node_id) != Map.get(context, :shadow_host_id)
-      end
-
-    shadow_matches? and tag_matches? and id_matches? and classes_match? and
-      Enum.all?(part.attributes, &HtmlValidator.attribute_selector_matches?(&1, target)) and
-      Enum.all?(part.pseudo_classes, &pseudo_class_matches?(&1, target, ancestors, context)) and
-      Enum.all?(part.negations, &(not matches_simple_selector?(&1, target, ancestors, context)))
-  end
-
-  defp pseudo_class_matches?(pseudo_class, node, ancestors, context) do
-    case pseudo_class do
-      {:lang, ranges} ->
-        language = LanguageValidator.resolved_language(node, ancestors)
-        Enum.any?(ranges, &LanguageValidator.matches?(&1, language))
-
-      state
-      when state in [
-             :enabled,
-             :disabled,
-             :checked,
-             :required,
-             :optional,
-             :valid,
-             :invalid,
-             :popover_open,
-             :indeterminate
-           ] ->
-        HtmlValidator.control_state_matches?(state, node)
-
-      state when state in [:read_only, :read_write] ->
-        HtmlValidator.editing_state_matches?(state, node, ancestors, context.cache)
-
-      :root ->
-        Map.get(node, :tag) == "html" and ancestors == []
-
-      kind
-      when kind in [
-             :first_child,
-             :last_child,
-             :first_of_type,
-             :last_of_type,
-             :only_child,
-             :only_of_type
-           ] ->
-        case Map.fetch(
-               selector_positions(ancestors, context, node),
-               Map.get(node, :node_id, node._selector_id)
-             ) do
-          {:ok, {position, count, type_position, type_count}} ->
-            case kind do
-              :first_child -> position == 1
-              :last_child -> position == count
-              :first_of_type -> type_position == 1
-              :last_of_type -> type_position == type_count
-              :only_child -> count == 1
-              :only_of_type -> type_count == 1
-            end
-
-          :error ->
-            # The virtual body supplying fragment defaults is not a source node.
-            false
-        end
-
-      {kind, index} when kind in [:nth_child, :nth_last_child, :nth_of_type, :nth_last_of_type] ->
-        case Map.fetch(
-               selector_positions(ancestors, context, node),
-               Map.get(node, :node_id, node._selector_id)
-             ) do
-          {:ok, {position, count, type_position, type_count}} ->
-            position =
-              case kind do
-                :nth_child -> position
-                :nth_last_child -> count - position + 1
-                :nth_of_type -> type_position
-                :nth_last_of_type -> type_count - type_position + 1
-              end
-
-            case index do
-              :odd ->
-                rem(position, 2) == 1
-
-              :even ->
-                rem(position, 2) == 0
-
-              {0, offset} ->
-                position == offset
-
-              {step, offset} ->
-                rem(position - offset, step) == 0 and div(position - offset, step) >= 0
-
-              index ->
-                position == index
-            end
-
-          :error ->
-            false
-        end
-    end
-  end
-
-  # The stylesheet cache lives only within this render. Fresh selector identities
-  # prevent reuse across style computations, documents or changed child lists.
-  defp selector_positions(ancestors, context, node) do
-    parent =
-      case Map.get(context, :logical_nodes, %{})[Map.get(node, :parent_id)] do
-        parent when is_map(parent) ->
-          parent
-
-        _ ->
-          case ancestors do
-            [parent | _rest] -> parent
-            [] -> %{_selector_id: context.root_selector_id, children: context.root_children}
-          end
-      end
-
-    key = Map.get(parent, :node_id, Map.get(parent, :_selector_id))
-
-    RenderCache.fetch_stylesheet({:selector_positions, context.cache, key}, fn ->
-      elements =
-        Enum.filter(parent.children, fn child ->
-          match?(%{type: :element}, child) and
-            not (Map.get(child, :tag) == "template" and
-                   Map.has_key?(
-                     Map.get(context, :consumed_shadow_roots, %{}),
-                     get_in(child, [:content, :node_id])
-                   ))
-        end)
-
-      HtmlValidator.reserve_render_resource(:max_css_work, length(elements), :css)
-      type_counts = Enum.frequencies_by(elements, &{Map.get(&1, :namespace, :html), &1.tag})
-      count = length(elements)
-
-      {positions, _seen} =
-        elements
-        |> Enum.with_index(1)
-        |> Enum.reduce({%{}, %{}}, fn {child, index}, {positions, seen} ->
-          type = {Map.get(child, :namespace, :html), child.tag}
-          type_position = Map.get(seen, type, 0) + 1
-          value = {index, count, type_position, Map.fetch!(type_counts, type)}
-
-          {Map.put(positions, Map.get(child, :node_id, Map.get(child, :_selector_id)), value),
-           Map.put(seen, type, type_position)}
-        end)
-
-      positions
-    end)
   end
 
   defp apply_declarations(style, declarations, cache) do
@@ -5637,9 +6823,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
       declarations,
       css_budget(cache),
       fn declaration, validated ->
-        if elem(declaration, 0) == "font-family",
-          do: put_font_face(validated, cache),
-          else: {:ok, validated}
+        property = elem(CssValueValidator.declaration_pair(declaration), 0)
+
+        if property in ["font-family", "font"] or
+             (property in ["all", "font-weight", "font-style", "font-width", "font-stretch"] and
+                :maps.get(:_property_registrations, validated, %{}) != %{}),
+           do: put_font_face(validated, cache),
+           else: {:ok, validated}
       end
     )
   end
@@ -5670,12 +6860,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     color = Map.fetch!(style, :color)
 
     style =
-      case Map.get(style, :border_color) do
+      case :maps.get(:border_color, style, nil) do
         :current_color -> Map.put(style, :border_color, color)
         _ -> style
       end
 
-    case Map.get(style, :border_colors) do
+    case :maps.get(:border_colors, style, nil) do
       border_colors when is_map(border_colors) ->
         resolved =
           case {border_colors, color} do
@@ -5791,11 +6981,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp transform_text_node(node, text, style, owner, ancestors) do
-    HtmlValidator.reserve_render_resource(:max_rendered_text_bytes, byte_size(text), :style)
+    HtmlValidator.reserve_render_resource(:max_output_bytes, byte_size(text), :style)
 
-    transform = Map.get(style, :text_transform, :none)
-    math_text = Map.get(style, :_math_text, false)
-    svg_text = Map.get(style, :_svg_element, false)
+    # HTML source newlines have already become LF. A CR retained in character
+    # data (for example &#13;) renders as a space under CSS Text.
+    text = String.replace(text, "\r", " ")
+
+    transform = :maps.get(:text_transform, style, :none)
+    math_text = :maps.get(:_math_text, style, false)
+    svg_text = :maps.get(:_svg_element, style, false)
 
     language =
       if transform in [:uppercase, :lowercase, :capitalize] and not svg_text,
@@ -5818,7 +7012,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
         end
 
       HtmlValidator.reserve_render_resource(
-        :max_rendered_text_bytes,
+        :max_output_bytes,
         max(byte_size(transformed) - byte_size(text), 0),
         :style
       )
@@ -5836,8 +7030,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     registry = Map.fetch!(style, :_font_registry)
 
     registry =
+      case {:maps.get(:font_width, style, 100), :maps.get(:font_oblique, style, nil)} do
+        {100, nil} -> Map.delete(registry, :selection)
+        {width, oblique} -> Map.put(registry, :selection, %{width: width, oblique: oblique})
+      end
+
+    registry =
       if Map.has_key?(registry, :scoped),
-        do: Map.put(registry, :active_scope, Map.get(style, :_font_family_scope)),
+        do: Map.put(registry, :active_scope, :maps.get(:_font_family_scope, style, nil)),
         else: registry
 
     with {:ok, families, font_face} <-
@@ -5847,7 +7047,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
              Map.fetch!(style, :font_style),
              registry,
              cache
-           ) do
+           ),
+         {:ok, style} <-
+           (case :maps.get(:font_controls, style, nil) do
+              %{:"size-adjust" => {_, :from_font}} ->
+                NativeElixirPdfUtilities.Validators.FontMetricValidator.prepare_reference(
+                  font_face,
+                  style
+                )
+
+              _ ->
+                {:ok, style}
+            end),
+         {:ok, font_face} <-
+           NativeElixirPdfUtilities.Validators.FontRenderingValidator.prepare(font_face, style) do
       {:ok,
        style
        |> Map.put(:_font_registry, registry)
@@ -5864,9 +7077,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   defp load_image_style(src, opts, kind) do
     image_budget = Keyword.fetch!(opts, :__image_budget__)
 
+    {src, parameters} =
+      if :binary.match(src, "param(") == :nomatch and :binary.match(src, "#%") == :nomatch,
+        do: {src, %{}},
+        else: CssLinkParameterValidator.reference(src)
+
     case image_source(src, opts, image_budget, kind) do
       {:ok, svg, :svg} ->
-        {:ok, %{svg_image: svg}}
+        {:ok, %{svg_image: svg, _svg_link_parameters: parameters}}
 
       {:ok, data, expected_format} ->
         decoded =
@@ -5908,8 +7126,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
     fonts = Keyword.get(opts, :fonts, [])
     font_options = Keyword.take(opts, [:system_font_discovery])
 
+    parameters = Keyword.get(opts, :__image_parameters__, %{})
+
     loader = fn ->
-      with {:ok, png, viewport, actual_scale} <-
+      with {:ok, svg} <- CssLinkParameterValidator.svg(svg, parameters),
+           {:ok, png, viewport, actual_scale} <-
              SvgRasterizer.rasterize_image_with_scale(
                svg,
                raster_options,
@@ -5935,7 +7156,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
     RenderCache.fetch(
       Keyword.fetch!(opts, :__render_cache__),
-      {:rasterized_svg, owner, svg, raster_options, fonts, font_options},
+      {:rasterized_svg, owner, svg, raster_options, fonts, font_options, parameters},
       loader,
       fn _image ->
         case SvgValidator.validate(svg, raster_options, image_budget) do
@@ -5951,8 +7172,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp svg_raster_options(style) do
-    case Map.get(style, :object_fit, :fill) do
-      fit when fit in [:contain, :cover] ->
+    case {:maps.get(:object_fit, style, :fill), :maps.get(:object_view_box, style, :none)} do
+      {fit, view} when fit in [:contain, :cover] or view != :none ->
         []
 
       _ ->
@@ -5965,7 +7186,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp target_image_width(style) do
-    case {Map.get(style, :width), Map.get(style, :height), Map.get(style, :aspect_ratio)} do
+    case {:maps.get(:width, style, nil), :maps.get(:height, style, nil),
+          :maps.get(:aspect_ratio, style, nil)} do
       {width, _height, _ratio} when is_number(width) ->
         width
 
@@ -5978,7 +7200,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
   end
 
   defp target_image_height(style) do
-    case {Map.get(style, :height), Map.get(style, :width), Map.get(style, :aspect_ratio)} do
+    case {:maps.get(:height, style, nil), :maps.get(:width, style, nil),
+          :maps.get(:aspect_ratio, style, nil)} do
       {height, _width, _ratio} when is_number(height) ->
         height
 

@@ -101,8 +101,9 @@ defmodule NativeElixirPdfUtilities.Stamp do
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def overlay(pdf, overlay_pdf, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :overlay_pdf, fn ->
-      with {:ok, target_context} <- Reader.read_validated(pdf),
-           {:ok, overlay_context} <- Reader.read_validated(overlay_pdf),
+      with :ok <- StampValidator.admit_overlay_inputs(pdf, overlay_pdf),
+           {:ok, target_context} <- Reader.read_admitted(pdf),
+           {:ok, overlay_context} <- Reader.read_for_import(overlay_pdf, :admitted),
            {:ok, plan} <- StampValidator.prepare_overlay(target_context, overlay_context, options),
            {:ok, stamped} <- StampWriter.write(plan) do
         {:ok, stamped}
@@ -137,7 +138,8 @@ defmodule NativeElixirPdfUtilities.Stamp do
   end
 
   defp generated_text_stamp(pdf, text, options, kind, operation) do
-    with {:ok, target_context} <- Reader.read_validated(pdf),
+    with :ok <- StampValidator.admit_text_inputs(pdf, text),
+         {:ok, target_context} <- Reader.read_admitted(pdf),
          {:ok, text_plan} <- StampValidator.prepare_text(target_context, text, options, kind),
          {:ok, stamped} <- render_generated_stamp(target_context, text_plan) do
       {:ok, stamped}
@@ -150,7 +152,7 @@ defmodule NativeElixirPdfUtilities.Stamp do
     pages = Enum.map(text_plan.appearances, & &1.page)
 
     with {:ok, appearance_pdf} <- PdfWriter.render(pages),
-         {:ok, appearance_context} <- Reader.read_validated(appearance_pdf),
+         {:ok, appearance_context} <- Reader.read_admitted(appearance_pdf),
          {:ok, plan} <-
            StampValidator.prepare_generated_overlay(target_context, appearance_context, text_plan) do
       StampWriter.write(plan)

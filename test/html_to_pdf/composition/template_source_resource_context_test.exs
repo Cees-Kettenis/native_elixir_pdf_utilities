@@ -1,7 +1,7 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceResourceContextTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.Validators.TemplateExecutionValidator
   Code.require_file(Paths.support("png_fixture.ex"))
@@ -173,6 +173,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceResourceContextTest d
     assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
     assert {:ok, "Replacement"} = Text.extract(pdf)
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceResourceContextGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{HtmlToPdf}
+  alias NativeElixirPdfUtilities.Validators.TemplateExecutionValidator
+  Code.require_file(Paths.support("png_fixture.ex"))
+  alias NativeElixirPdfUtilities.TestSupport.PngFixture
+  @opts [system_font_discovery: false, compress_streams: false, forms: :static]
 
   test "dormant image occurrences still consume the shared image budget on reuse" do
     alias NativeElixirPdfUtilities.Limits
@@ -185,9 +194,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceResourceContextTest d
     assert {:ok, _} = HtmlToPdf.render(html, opts)
     limits = Limits.effective()
     on_exit(fn -> Limits.install(limits) end)
-    Limits.install(Map.put(limits, :max_image_count, 1))
+    Limits.install(Map.put(limits, :max_entries, 1))
     assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlToPdf.render(html, opts)
-    assert diagnostic.stage == :limits and diagnostic.message =~ "image count"
+    assert diagnostic.stage == :html and diagnostic.message =~ "max_entries"
     assert Process.get({TemplateExecutionValidator, :execution}) == nil
   end
 end

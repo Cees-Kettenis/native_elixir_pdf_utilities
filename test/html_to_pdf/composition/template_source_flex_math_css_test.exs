@@ -1,36 +1,31 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceFlexMathCssTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.{HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style}
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, MathLayoutValidator}
   @opts [system_font_discovery: false, compress_streams: false]
 
-  for declaration <- [
-        "flex:1 1 2em",
-        "flex:1 2 calc(1rem + 2pt)",
-        "display:inline math",
-        "display:block math",
-        "display:math"
-      ] do
-    test "unapplied #{declaration} permits original replacement" do
-      for selector <- [".absent", "@media screen{p"] do
-        declaration = unquote(declaration)
+  test "unmatched and inactive flex and Math declarations permit original replacement" do
+    declarations = [
+      "flex:1 1 2em",
+      "flex:1 2 calc(1rem + 2pt)",
+      "display:inline math",
+      "display:block math",
+      "display:math"
+    ]
 
-        rule =
-          if selector == ".absent",
-            do: ".absent{#{declaration}}",
-            else: "@media screen{p{#{declaration}}}"
+    assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
+    assert {:ok, "Good"} = Text.extract(expected)
 
-        html =
-          "<style>#{rule}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
+    for declaration <- declarations,
+        rule <- [".absent{#{declaration}}", "@media screen{p{#{declaration}}}"] do
+      html =
+        "<style>#{rule}</style><body><?marker name='A'><template for='A'><p>Good</p></template></body>"
 
-        assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
-        assert {:ok, expected} = HtmlToPdf.render("<p>Good</p>", @opts)
-        assert pdf == expected
-        assert {:ok, "Good"} = Text.extract(pdf)
-      end
+      assert {:ok, pdf} = HtmlToPdf.render(html, @opts)
+      assert pdf == expected, rule
     end
   end
 
@@ -82,10 +77,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TemplateSourceFlexMathCssTest do
     assert diagnostic.source == "display:inline math"
 
     html =
-      "<style>.selected{flex:var(--missing)}</style><body><?marker name='A'><template for='A'><p class='selected'>Good</p></template></body>"
+      "<style>.selected{flex:1 1 1pt extra}</style><body><?marker name='A'><template for='A'><p class='selected'>Good</p></template></body>"
 
     assert {:error, {:invalid_css, diagnostic}} = HtmlToPdf.render(html, @opts)
-    assert diagnostic.source == "flex:var(--missing)"
+    assert diagnostic.source == "flex:1 1 1pt extra"
   end
 
   test "Math display keyword grammar never issues a context for malformed public input" do

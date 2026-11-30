@@ -38,8 +38,8 @@ defmodule NativeElixirPdfUtilities.Attachments do
   def embed(pdf, attachments, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :embed, fn ->
       result =
-        with {:ok, attachments} <- AttachmentValidator.prepare(attachments, opts),
-             {:ok, context} <- Reader.read_validated(pdf),
+        with {:ok, attachments} <- AttachmentValidator.prepare(attachments, opts, pdf),
+             {:ok, context} <- Reader.read_admitted(pdf),
              {:ok, existing} <- AttachmentValidator.inspect_document(context),
              :ok <- AttachmentValidator.prepare_write(context, existing, attachments) do
           case attachments do

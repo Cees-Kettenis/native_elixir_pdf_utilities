@@ -29,6 +29,11 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
     File.write!(path, "")
     assert {:ok, ""} = FileReader.read(path, 1)
     assert {:error, :enoent} = FileReader.read(Path.join(root, "missing"), 1)
+    assert {:error, {:invalid_options, _}} = FileReader.read(nil, 1)
+
+    assert {:error, {:invalid_document, _}} =
+             FileValidator.validate_info(%File.Stat{type: :directory}, 10, path)
+
     assert {:error, {:invalid_options, %{stage: :file}}} = FileReader.read(path, 0)
 
     assert {:error, {:invalid_document, %{stage: :file, source: ^root}}} =
@@ -36,6 +41,68 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
 
     assert {:error, {:invalid_document, %{stage: :file, source: ^root}}} =
              FileReader.read(root, 1)
+  end
+
+  @tag skip: :os.type() != {:unix, :linux}
+  test "regular files with a zero reported size still obey the actual byte ceiling" do
+    # Linux exposes this process's newline-terminated status as a regular
+    # file. Its reported size is zero even though the descriptor yields data.
+    path = "/proc/self/comm"
+    assert File.stat!(path).size == 0
+    expected = File.read!(path)
+    assert byte_size(expected) > 1
+    assert {:ok, ^expected} = FileReader.read(path, byte_size(expected))
+
+    assert {:error, {:resource_limit_exceeded, %{source: ^path}}} =
+             FileReader.read(path, byte_size(expected) - 1)
+  end
+
+  test "an empty authorized file still fits an exhausted operation", %{root: root} do
+    path = Path.join(root, "empty.css")
+    File.write!(path, "")
+    Limits.install(%{Limits.effective() | max_input_bytes: 1})
+
+    HtmlValidator.with_render_budget(fn ->
+      HtmlValidator.reserve_render_resource(:max_input_bytes, 1, :html)
+      assert {:ok, ""} = FileReader.read(path, :remaining_input)
+      File.write!(path, "x")
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :file, source: ^path}}} =
+               FileReader.read(path, :remaining_input)
+    end)
+  end
+
+  test "remaining-byte admission rejects a new oversized source before opening it", %{root: root} do
+    exact = Path.join(root, "exact.txt")
+    excess = Path.join(root, "excess.txt")
+    File.write!(exact, "yes")
+    File.write!(excess, "more")
+    Limits.install(%{Limits.effective() | max_input_bytes: 5})
+
+    task =
+      Task.async(fn ->
+        receive do
+          :read -> :ok
+        end
+
+        HtmlValidator.with_render_budget(fn ->
+          HtmlValidator.reserve_render_resource(:max_input_bytes, 2, :html)
+          assert {:ok, "yes"} = FileReader.read(exact, :remaining_input)
+          FileReader.read(excess, :remaining_input)
+        end)
+      end)
+
+    :erlang.trace_pattern({:file, :open, 2}, true, [:local])
+
+    try do
+      :erlang.trace(task.pid, true, [:call])
+      send(task.pid, :read)
+      assert {:error, {:resource_limit_exceeded, %{source: ^excess}}} = Task.await(task)
+      assert_receive {:trace, _, :call, {:file, :open, [^exact, _]}}
+      refute_receive {:trace, _, :call, {:file, :open, [^excess, _]}}
+    after
+      :erlang.trace_pattern({:file, :open, 2}, false, [:local])
+    end
   end
 
   @tag skip: match?({:win32, _}, :os.type())
@@ -153,9 +220,7 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
 
     Limits.install(%{
       Limits.effective()
-      | max_html_source_bytes: 4,
-        max_css_source_bytes: 4,
-        max_pdf_input_bytes: 4
+      | max_input_bytes: 4
     })
 
     assert {:error, {:resource_limit_exceeded, %{operation: :render_file, source: ^path}}} =
@@ -173,6 +238,40 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
              Text.extract_file_spans(path)
   end
 
+  test "configured stylesheets consume aggregate input as each file is admitted", %{root: root} do
+    alias NativeElixirPdfUtilities.HtmlToPdf.RenderCache
+    dom = %{type: :document, children: []}
+    first = Path.join(root, "first.css")
+    second = Path.join(root, "second.css")
+    File.write!(first, "/*a*/")
+    File.write!(second, "/*b*/")
+    opts = [stylesheets: [{:file, first}, {:file, second}]]
+    limits = Limits.effective()
+
+    for load <- [&Style.load_stylesheets/2, &Style.prepare_stylesheets/2] do
+      Limits.install(%{limits | max_input_bytes: 9})
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :file, source: ^second}}} =
+               load.(dom, opts)
+
+      repeated = [stylesheets: [{:file, first}, {:file, first}]]
+
+      RenderCache.with_stylesheets(fn ->
+        Limits.install(%{limits | max_input_bytes: 10})
+        assert {:ok, [%{css: "/*a*/"}, %{css: "/*a*/"}]} = load.(dom, repeated)
+        Limits.install(%{limits | max_input_bytes: 9})
+        assert {:error, {:resource_limit_exceeded, %{stage: :css}}} = load.(dom, repeated)
+      end)
+
+      Limits.install(%{limits | max_input_bytes: 10})
+      assert {:ok, [%{css: "/*a*/"}, %{css: "/*b*/"}]} = load.(dom, opts)
+    end
+
+    Limits.install(limits)
+    File.write!(second, <<255>>)
+    assert {:error, {:invalid_css, %{stage: :css}}} = Style.prepare_stylesheets(dom, opts)
+  end
+
   test "local image reads use remaining aggregate capacity and stop at count limits", %{
     root: root
   } do
@@ -180,9 +279,8 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
 
     Limits.install(%{
       Limits.effective()
-      | max_image_source_bytes: 4,
-        max_aggregate_image_source_bytes: 5,
-        max_image_count: 2
+      | max_input_bytes: 5,
+        max_entries: 2
     })
 
     budget = HtmlValidator.new_image_budget()
@@ -193,7 +291,7 @@ defmodule NativeElixirPdfUtilities.FileReaderTest do
 
     assert :ok = HtmlValidator.reserve_image_source(budget, 1)
     assert {:error, {:resource_limit_exceeded, _}} = HtmlValidator.image_source_read_limit(budget)
-    Limits.install(%{Limits.effective() | max_image_count: 3})
+    Limits.install(%{Limits.effective() | max_entries: 3})
     assert {:error, {:resource_limit_exceeded, _}} = HtmlValidator.image_source_read_limit(budget)
   end
 end

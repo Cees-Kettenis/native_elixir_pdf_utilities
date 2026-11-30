@@ -34,7 +34,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
   end
 
   defp curve(points, precision) do
-    HtmlValidator.reserve_render_resource(:max_clip_projection_work, 1, :layout)
+    HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
     {ax, ay} = hd(points)
     {bx, by} = List.last(points)
     squared = (bx - ax) * (bx - ax) + (by - ay) * (by - ay)
@@ -70,7 +70,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
   @spec edges(tuple()) :: [tuple()]
   def edges(expression) do
     case expression do
-      {:contour, edges} -> edges
+      {kind, edges} when kind in [:contour, :evenodd] -> edges
       {_, children} -> Enum.flat_map(children, &edges/1)
     end
   end
@@ -119,7 +119,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
     ys = Enum.flat_map(edges, fn {{_, y}, {_, b}} -> [y, b] end)
 
     HtmlValidator.reserve_render_resource(
-      :max_clip_projection_work,
+      :max_work,
       length(edges) * ceil(:math.log2(max(length(edges), 1))),
       :layout
     )
@@ -132,14 +132,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
       |> Enum.sort_by(fn {{{_, y}, {_, b}}, _} -> min(y, b) end)
       |> Enum.reduce({[], []}, fn {{{_, y}, {_, b}} = edge, index}, {active, ys} ->
         HtmlValidator.reserve_render_resource(
-          :max_clip_projection_work,
+          :max_work,
           length(active) + 1,
           :layout
         )
 
         low = min(y, b)
         active = Enum.filter(active, fn {{{_, a}, {_, b}}, _} -> max(a, b) >= low end)
-        HtmlValidator.reserve_render_resource(:max_clip_projection_work, length(active), :layout)
+        HtmlValidator.reserve_render_resource(:max_work, length(active), :layout)
 
         ys =
           Enum.reduce(active, ys, fn {other, previous}, ys ->
@@ -153,7 +153,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
     ys = ys ++ intersections
 
     HtmlValidator.reserve_render_resource(
-      :max_clip_projection_work,
+      :max_work,
       length(ys) * (1 + ceil(:math.log2(max(length(ys), 1)))),
       :layout
     )
@@ -163,7 +163,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
     {indexed, _count, contours} = scan_paths(expression, 0)
 
     HtmlValidator.reserve_render_resource(
-      :max_clip_projection_work,
+      :max_work,
       (length(contours) + length(edges)) *
         (1 + ceil(:math.log2(max(length(contours) + length(edges), 1)))),
       :layout
@@ -194,7 +194,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
         {_, active_boundaries} = boundaries
 
         HtmlValidator.reserve_render_resource(
-          :max_clip_projection_work,
+          :max_work,
           map_size(active_contours) + map_size(active_boundaries),
           :layout
         )
@@ -208,7 +208,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
         {scan, scan_work} = scan_expression(indexed, crossings)
 
         HtmlValidator.reserve_render_resource(
-          :max_clip_projection_work,
+          :max_work,
           map_size(active_boundaries) * ceil(:math.log2(max(map_size(active_boundaries), 1))),
           :layout
         )
@@ -219,7 +219,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
           |> Enum.sort_by(&elem(&1, 0))
           |> Enum.chunk_every(2, 1, :discard)
           |> Enum.flat_map(fn [{left, a}, {right, b}] ->
-            HtmlValidator.reserve_render_resource(:max_clip_projection_work, scan_work, :layout)
+            HtmlValidator.reserve_render_resource(:max_work, scan_work, :layout)
 
             if right > left and contains?(scan, (left + right) / 2) do
               [al, ar, bl, br] = [x_at(a, top), x_at(b, top), x_at(a, bottom), x_at(b, bottom)]
@@ -240,8 +240,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
   # the link rectangle that still determine its real winding.
   defp scan_paths(expression, index) do
     case expression do
-      {:contour, edges} ->
-        {{:scan_path, index}, index + 1, Enum.map(edges, &{index, &1})}
+      {kind, edges} when kind in [:contour, :evenodd] ->
+        {{if(kind == :evenodd, do: :scan_path_evenodd, else: :scan_path), index}, index + 1,
+         Enum.map(edges, &{index, &1})}
 
       {kind, children} ->
         {children, next} =
@@ -259,7 +260,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
       Enum.split_while(pending, fn {_, {_, {{_, a}, {_, b}}}} -> min(a, b) <= y end)
 
     HtmlValidator.reserve_render_resource(
-      :max_clip_projection_work,
+      :max_work,
       2 * (map_size(active) + length(new)) + 1,
       :layout
     )
@@ -291,9 +292,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
   # those once for all cells instead of revisiting every curve chord per cell.
   defp scan_expression(expression, crossings) do
     case expression do
-      {:scan_path, index} ->
+      {kind, index} when kind in [:scan_path, :scan_path_evenodd] ->
         points = Map.get(crossings, index, [])
-        {{:scan, points}, length(points) + 1}
+
+        {{if(kind == :scan_path_evenodd, do: :scan_evenodd, else: :scan), points},
+         length(points) + 1}
 
       {kind, children} ->
         {children, work} =
@@ -311,13 +314,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
       {:intersection, children} ->
         Enum.all?(children, &contains?(&1, x))
 
-      {:scan, crossings} ->
+      {kind, crossings} when kind in [:scan, :scan_evenodd] ->
         winding =
           Enum.reduce(crossings, 0, fn {position, direction}, total ->
             if position > x, do: total + direction, else: total
           end)
 
-        winding != 0
+        if kind == :scan_evenodd, do: rem(winding, 2) != 0, else: winding != 0
     end
   end
 
@@ -337,9 +340,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
   @spec contains_point?(tuple(), number(), number()) :: boolean()
   def contains_point?(expression, x, y) do
     case expression do
-      {:contour, edges} ->
+      {kind, edges} when kind in [:contour, :evenodd] ->
         HtmlValidator.reserve_render_resource(
-          :max_clip_projection_work,
+          :max_work,
           length(edges) + 1,
           :pagination
         )
@@ -356,7 +359,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
           {indexed, _count, contours} = scan_paths(expression, 0)
 
           HtmlValidator.reserve_render_resource(
-            :max_clip_projection_work,
+            :max_work,
             length(contours) * 2,
             :pagination
           )
@@ -372,7 +375,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry do
             end)
 
           {scan, work} = scan_expression(indexed, crossings)
-          HtmlValidator.reserve_render_resource(:max_clip_projection_work, work, :pagination)
+          HtmlValidator.reserve_render_resource(:max_work, work, :pagination)
           contains?(scan, x)
         end
 

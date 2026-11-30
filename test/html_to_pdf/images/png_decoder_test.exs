@@ -3,6 +3,32 @@ alias NativeElixirPdfUtilities.TestSupport.Paths
 Code.require_file(Paths.support("png_fixture.ex"))
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoderTest do
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.HtmlToPdf
+  alias NativeElixirPdfUtilities.TestSupport.PngFixture, as: PNG
+
+  test "a dictionary request rejects the stream even if the decoder returned partial output" do
+    alias NativeElixirPdfUtilities.Validators.FlateValidator
+
+    assert FlateValidator.chunk({:need_dictionary, 1, []}) == :invalid_data
+    assert FlateValidator.chunk({:need_dictionary, 1, ["partial"]}) == :invalid_data
+  end
+
+  test "images with identical samples but different geometry have distinct PDF resources" do
+    a = PNG.build(2, 1, 0, 8, 0, fn _, _ -> [128] end)
+    b = PNG.build(1, 2, 0, 8, 0, fn _, _ -> [128] end)
+    c = PNG.build(1, 1, 0, 16, 0, fn _, _ -> [0x8080] end)
+
+    assert {:ok, pdf} =
+             HtmlToPdf.render("<img src=\"a\"><img src=\"b\"><img src=\"c\"><img src=\"a\">",
+               assets: %{"a" => {:bytes, a}, "b" => {:bytes, b}, "c" => {:bytes, c}}
+             )
+
+    assert length(Regex.scan(~r/\/Subtype \/Image/, pdf)) == 3
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoderGlobalStateTest do
   use ExUnit.Case, async: false
   alias NativeElixirPdfUtilities.HtmlToPdf.PngDecoder
   alias NativeElixirPdfUtilities.HtmlToPdf
@@ -151,29 +177,65 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoderTest do
     end
   end
 
+  test "both PNG axes and cumulative pixels are admitted before inflation" do
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator, as: Budget
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    Limits.install(%{limits | max_raster_dimension: 2})
+
+    for {w, h} <- [{3, 1}, {1, 3}] do
+      assert {:error, {:resource_limit_exceeded, %{message: message}}} =
+               decode(PNG.solid_rgb(w, h))
+
+      assert message =~ "max_raster_dimension"
+    end
+
+    Limits.install(%{limits | max_raster_pixels: 4})
+    png = PNG.solid_rgb(2, 1)
+
+    Budget.with_budget(fn ->
+      assert {:ok, _} = decode(png)
+      assert {:ok, _} = decode(png)
+      assert {:error, {:resource_limit_exceeded, %{message: message}}} = decode(png)
+      assert message =~ "max_raster_pixels"
+    end)
+  end
+
+  test "retained PNG data chunks share one entry allowance across images" do
+    alias NativeElixirPdfUtilities.Validators.{PngValidator, ResourceBudgetValidator}
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    Limits.install(%{limits | max_entries: 4})
+    <<_signature::64, chunks::binary>> = PNG.solid_rgb(1, 1)
+
+    chunks =
+      :binary.replace(
+        chunks,
+        PNG.chunk("IEND", ""),
+        PNG.chunk("IDAT", "") <> PNG.chunk("IEND", "")
+      )
+
+    ResourceBudgetValidator.with_budget(fn ->
+      assert {:ok, %{idat: [_, _]}} = PngValidator.prepare(chunks)
+      assert {:ok, %{idat: [_, _]}} = PngValidator.prepare(chunks)
+
+      assert {:error, {:resource_limit_exceeded, %{message: message}}} =
+               PngValidator.prepare(chunks)
+
+      assert message =~ "max_entries"
+    end)
+  end
+
   test "working and final buffer budgets are checked before decompression" do
     old = Limits.effective()
     on_exit(fn -> Limits.install(old) end)
     png = PNG.build(2, 2, 6, 16, 1, fn _, _ -> [1, 2, 3, 4] end)
-    Limits.install(%{old | max_png_working_bytes: 1})
+    Limits.install(%{old | max_operation_memory_bytes: 1})
     assert {:error, {:resource_limit_exceeded, %{message: message}}} = decode(png)
     assert message =~ "work buffers"
-    Limits.install(%{old | max_decoded_image_bytes: 31})
+    Limits.install(%{old | max_decoded_bytes: 31})
     assert {:error, {:resource_limit_exceeded, %{message: message}}} = decode(png)
     assert message =~ "decoded image"
-  end
-
-  test "images with identical samples but different geometry have distinct PDF resources" do
-    a = PNG.build(2, 1, 0, 8, 0, fn _, _ -> [128] end)
-    b = PNG.build(1, 2, 0, 8, 0, fn _, _ -> [128] end)
-    c = PNG.build(1, 1, 0, 16, 0, fn _, _ -> [0x8080] end)
-
-    assert {:ok, pdf} =
-             HtmlToPdf.render("<img src=\"a\"><img src=\"b\"><img src=\"c\"><img src=\"a\">",
-               assets: %{"a" => {:bytes, a}, "b" => {:bytes, b}, "c" => {:bytes, c}}
-             )
-
-    assert length(Regex.scan(~r/\/Subtype \/Image/, pdf)) == 3
   end
 
   defp decode(png) do

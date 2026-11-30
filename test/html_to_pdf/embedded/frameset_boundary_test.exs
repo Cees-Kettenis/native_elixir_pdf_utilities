@@ -1,57 +1,12 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
-  alias NativeElixirPdfUtilities.HtmlToPdf.{Frameset, ResourceContext}
-  alias NativeElixirPdfUtilities.Validators.{FramesetValidator, HtmlValidator}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Limits}
+  alias NativeElixirPdfUtilities.Validators.{FramesetValidator}
 
   setup do
     limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
+
     %{limits: limits}
-  end
-
-  test "prepared track and cell cardinality is rejected before malformed track traversal", %{
-    limits: limits
-  } do
-    assert {:ok, prepared} = FramesetValidator.prepare(%{"border" => "0"})
-    Limits.install(Map.put(limits, :max_frameset_tracks, 2))
-
-    plan =
-      Map.merge(prepared, %{rows: [:malformed, :malformed, :malformed], columns: [relative: 1.0]})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FramesetValidator.prepare_layout(plan, 150, 90)
-
-    assert diagnostic.stage == :limits and diagnostic.source == "frameset"
-    assert diagnostic.message =~ "max_frameset_tracks"
-    Limits.install(Map.put(limits, :max_frameset_cells, 3))
-
-    plan =
-      Map.merge(prepared, %{
-        rows: [:malformed, :malformed],
-        columns: [relative: 1.0, relative: 1.0]
-      })
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             FramesetValidator.prepare_layout(plan, 150, 90)
-
-    assert diagnostic.message =~ "max_frameset_cells"
-
-    Limits.install(limits |> Map.put(:max_frameset_tracks, 2) |> Map.put(:max_frameset_cells, 4))
-
-    valid =
-      Map.merge(prepared, %{
-        rows: [relative: 1.0, relative: 1.0],
-        columns: [relative: 1.0, relative: 1.0]
-      })
-
-    assert {:ok, %{columns: [75.0, 75.0], rows: [45.0, 45.0]}} =
-             FramesetValidator.prepare_layout(valid, 150, 90)
-
-    assert {:error, {:invalid_document, malformed}} =
-             FramesetValidator.prepare_layout(plan, 150, 90)
-
-    assert malformed.message =~ "canonical nonnegative tracks"
   end
 
   test "malformed public prepared plans retain canonical diagnostics within allowed cardinality" do
@@ -78,69 +33,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
              FramesetValidator.prepare_layout(plan, -1, 90)
 
     assert diagnostic.operation == :layout_viewport
-  end
-
-  test "attribute maps, numeric dimensions and inherited border values use shared validation", %{
-    limits: limits
-  } do
-    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.prepare(nil)
-    assert diagnostic.message =~ "attribute map"
-    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.prepare_frame([], nil)
-    assert diagnostic.message =~ "attribute map"
-
-    for attributes <- [%{"frameborder" => "unknown"}, %{"border" => "malformed"}] do
-      assert {:ok, recovered} =
-               FramesetValidator.prepare(attributes, %{border_enabled: true, border_width: 0.0})
-
-      assert recovered.border_enabled and recovered.border_width == 0.0
-    end
-
-    Limits.install(Map.put(limits, :max_css_numeric_magnitude, 1))
-    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.tracks("2")
-    assert diagnostic.message =~ "dimension exceeds"
-
-    assert {:error, {:invalid_document, diagnostic}} =
-             FramesetValidator.prepare(%{}, %{border_enabled: true, border_width: 2})
-
-    assert diagnostic.message =~ "inherited frameset border"
-
-    assert {:error, {:invalid_document, diagnostic}} =
-             FramesetValidator.prepare(%{"border" => "3"})
-
-    assert diagnostic.message =~ "border exceeds"
-
-    assert {:error, {:invalid_document, diagnostic}} =
-             FramesetValidator.prepare_frame(%{"marginwidth" => "2"}, %{
-               border_enabled: true,
-               border_width: 0.0
-             })
-
-    assert diagnostic.message =~ "margin exceeds"
-  end
-
-  test "public frameset and frame numeric failures preserve their resource diagnostic", %{
-    limits: limits
-  } do
-    Limits.install(Map.put(limits, :max_html_numeric_token_bytes, 1))
-
-    for result <- [
-          FramesetValidator.prepare(%{"border" => "00"}),
-          FramesetValidator.prepare_frame(%{"marginwidth" => "10"}, %{
-            border_enabled: true,
-            border_width: 0.0
-          })
-        ] do
-      assert {:error, {:resource_limit_exceeded, diagnostic}} = result
-      assert diagnostic.stage == :html and diagnostic.reason == :resource_limit_exceeded
-
-      assert diagnostic.message =~ "max_html_numeric_token_bytes" and
-               diagnostic.source in ["00", "10"]
-    end
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<frameset border='00'><frame></frameset>")
-
-    assert diagnostic.operation == :render and diagnostic.source == "00"
   end
 
   test "legacy malformed margins recover absent hints and canonical body margins reject incomplete records" do
@@ -199,6 +91,126 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
 
     assert diagnostic.message =~ "target navigation" and diagnostic.source == "frameset"
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{Frameset, ResourceContext}
+  alias NativeElixirPdfUtilities.Validators.{FramesetValidator, HtmlValidator}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    %{limits: limits}
+  end
+
+  test "prepared track and cell cardinality is rejected before malformed track traversal", %{
+    limits: limits
+  } do
+    assert {:ok, prepared} = FramesetValidator.prepare(%{"border" => "0"})
+    Limits.install(Map.put(limits, :max_entries, 2))
+
+    plan =
+      Map.merge(prepared, %{rows: [:malformed, :malformed, :malformed], columns: [relative: 1.0]})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FramesetValidator.prepare_layout(plan, 150, 90)
+
+    assert diagnostic.stage == :limits and diagnostic.source == "frameset"
+    assert diagnostic.message =~ "max_entries"
+    Limits.install(Map.put(limits, :max_entries, 3))
+
+    plan =
+      Map.merge(prepared, %{
+        rows: [:malformed, :malformed],
+        columns: [relative: 1.0, relative: 1.0]
+      })
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             FramesetValidator.prepare_layout(plan, 150, 90)
+
+    assert diagnostic.message =~ "max_entries"
+
+    Limits.install(limits |> Map.put(:max_entries, 2) |> Map.put(:max_entries, 4))
+
+    valid =
+      Map.merge(prepared, %{
+        rows: [relative: 1.0, relative: 1.0],
+        columns: [relative: 1.0, relative: 1.0]
+      })
+
+    assert {:ok, %{columns: [75.0, 75.0], rows: [45.0, 45.0]}} =
+             FramesetValidator.prepare_layout(valid, 150, 90)
+
+    assert {:error, {:invalid_document, malformed}} =
+             FramesetValidator.prepare_layout(plan, 150, 90)
+
+    assert malformed.message =~ "canonical nonnegative tracks"
+  end
+
+  test "attribute maps, numeric dimensions and inherited border values use shared validation", %{
+    limits: limits
+  } do
+    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.prepare(nil)
+    assert diagnostic.message =~ "attribute map"
+    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.prepare_frame([], nil)
+    assert diagnostic.message =~ "attribute map"
+
+    for attributes <- [%{"frameborder" => "unknown"}, %{"border" => "malformed"}] do
+      assert {:ok, recovered} =
+               FramesetValidator.prepare(attributes, %{border_enabled: true, border_width: 0.0})
+
+      assert recovered.border_enabled and recovered.border_width == 0.0
+    end
+
+    Limits.install(Map.put(limits, :max_numeric_magnitude, 1))
+    assert {:error, {:invalid_document, diagnostic}} = FramesetValidator.tracks("2")
+    assert diagnostic.message =~ "dimension exceeds"
+
+    assert {:error, {:invalid_document, diagnostic}} =
+             FramesetValidator.prepare(%{}, %{border_enabled: true, border_width: 2})
+
+    assert diagnostic.message =~ "inherited frameset border"
+
+    assert {:error, {:invalid_document, diagnostic}} =
+             FramesetValidator.prepare(%{"border" => "3"})
+
+    assert diagnostic.message =~ "border exceeds"
+
+    assert {:error, {:invalid_document, diagnostic}} =
+             FramesetValidator.prepare_frame(%{"marginwidth" => "2"}, %{
+               border_enabled: true,
+               border_width: 0.0
+             })
+
+    assert diagnostic.message =~ "margin exceeds"
+  end
+
+  test "public frameset and frame numeric failures preserve their resource diagnostic", %{
+    limits: limits
+  } do
+    Limits.install(Map.put(limits, :max_numeric_token_bytes, 1))
+
+    for result <- [
+          FramesetValidator.prepare(%{"border" => "00"}),
+          FramesetValidator.prepare_frame(%{"marginwidth" => "10"}, %{
+            border_enabled: true,
+            border_width: 0.0
+          })
+        ] do
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = result
+      assert diagnostic.stage == :html and diagnostic.reason == :resource_limit_exceeded
+
+      assert diagnostic.message =~ "max_numeric_token_bytes" and
+               diagnostic.source in ["00", "10"]
+    end
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlToPdf.render("<frameset border='00'><frame></frameset>")
+
+    assert diagnostic.operation == :render and diagnostic.source == "00"
+  end
 
   test "scene nesting and child limits run before malformed descendant validation", %{
     limits: limits
@@ -212,13 +224,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
       children: []
     }
 
-    Limits.install(Map.put(limits, :max_html_depth, 1))
+    Limits.install(Map.put(limits, :max_depth, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              FramesetValidator.prepare_scene(node, 150, 90, 2)
 
-    assert diagnostic.message =~ "max_html_depth" and diagnostic.stage == :limits
-    Limits.install(Map.put(limits, :max_html_nodes, 1))
+    assert diagnostic.message =~ "max_depth" and diagnostic.stage == :limits
+    Limits.install(Map.put(limits, :max_entries, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              FramesetValidator.prepare_scene(
@@ -228,7 +240,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
                1
              )
 
-    assert diagnostic.message =~ "max_html_nodes"
+    assert diagnostic.message =~ "max_entries"
     Limits.install(limits)
     frame = %{type: :element, tag: "frame", style: %{display: :block, embedded_document: %{}}}
 
@@ -252,9 +264,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FramesetBoundaryTest do
         children: []
       }
 
-      Limits.install(Map.put(limits, :max_layout_boxes, 0))
+      Limits.install(Map.put(limits, :max_entries, 0))
       assert {:error, {:resource_limit_exceeded, diagnostic}} = Frameset.layout(node, 150, 90)
-      assert diagnostic.stage == :layout and diagnostic.message =~ "max_layout_boxes"
+      assert diagnostic.stage == :limits and diagnostic.message =~ "max_entries"
       assert ResourceContext.current() == context
       Limits.install(limits)
       assert {:ok, group} = Frameset.layout(node, 150, 90)

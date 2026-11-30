@@ -11,7 +11,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedResource do
   alias NativeElixirPdfUtilities.FileReader
   alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
   alias NativeElixirPdfUtilities.HtmlToPdf.ResourceContext
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
   alias NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator
   alias NativeElixirPdfUtilities.Validators.ObjectValidator
@@ -57,11 +56,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedResource do
                      {:ok, maximum} <-
                        if(kind in [:raster, :svg],
                          do: HtmlValidator.image_source_read_limit(context.image_budget),
-                         else: {:ok, Limits.get(:max_html_source_bytes)}
+                         else: {:ok, :remaining_input}
                        ),
                      {:ok, bytes} <- FileReader.read(path, maximum),
                      {:ok, kind, _mime} <-
                        EmbeddedViewportValidator.prepare_initial_file(bytes, path),
+                     :ok <-
+                       if(kind == :raster,
+                         do: ResourceContext.admit_initial_image(child, path, bytes),
+                         else: :ok
+                       ),
                      do: {:ok, bytes, kind}
             end) do
       {:ok, %{context: child, source: descriptor, bytes: bytes, kind: kind}}
@@ -104,7 +108,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedResource do
          {:ok, maximum} <-
            if(mime in ["image/png", "image/jpeg", "image/svg+xml"],
              do: HtmlValidator.image_source_read_limit(context.image_budget),
-             else: {:ok, Limits.get(:max_html_source_bytes)}
+             else: {:ok, :remaining_input}
            ),
          {:file, path} <- descriptor,
          {:ok, bytes} <- FileReader.read(path, maximum),
@@ -142,7 +146,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedResource do
            (case descriptor do
               {:srcdoc, html} -> {:ok, html}
               {:blank, _url} -> {:ok, ""}
-              {:file, path} -> FileReader.read(path, Limits.get(:max_html_source_bytes))
+              {:file, path} -> FileReader.read(path, :remaining_input)
             end),
          :ok <-
            if(kind == :object, do: ObjectValidator.validate_content(html, descriptor), else: :ok),

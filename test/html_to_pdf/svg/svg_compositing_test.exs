@@ -1,7 +1,7 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgCompositingTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   Code.require_file(Paths.support("png_fixture.ex"))
   Code.require_file(Paths.support("svg_public_workflow.ex"))
   alias NativeElixirPdfUtilities.HtmlToPdf.{SvgRasterizer, PngDecoder}
@@ -41,6 +41,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgCompositingTest do
 
     for c <- :binary.bin_to_list(transparent_gray.data), do: assert(abs(c - 128) <= 1)
     assert :binary.bin_to_list(transparent_gray.alpha_data) == [128, 128, 128]
+  end
+
+  test "SVG CSS blending reaches the converter instead of being discarded by host styles" do
+    image =
+      raster(
+        "<rect width='3' height='1' fill='red'/><rect width='3' height='1' fill='blue' style='mix-blend-mode:multiply'/>"
+      )
+
+    assert image.data == <<0, 0, 0, 0, 0, 0, 0, 0, 0>>
+
+    assert {:ok, "color-dodge"} =
+             NativeElixirPdfUtilities.Validators.SvgStyleValidator.parse(
+               "mix-blend-mode",
+               "COLOR-DODGE"
+             )
+
+    assert :error =
+             NativeElixirPdfUtilities.Validators.SvgStyleValidator.parse(
+               "mix-blend-mode",
+               "unknown"
+             )
   end
 
   test "inherited and overridden modes survive isolated opacity boundaries" do

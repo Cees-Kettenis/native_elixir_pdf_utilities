@@ -24,7 +24,8 @@ defmodule NativeElixirPdfUtilities.Merge do
 
   Input page order determines output page order. Existing outlines are appended
   in input order and their local destinations are remapped to output pages.
-  Other catalog-level structures such as forms are not preserved.
+  Optional-content layers retain their visibility settings. Other catalog-level
+  structures such as forms are not preserved.
   """
   @spec merge([pdf_bin()]) ::
           {:ok, pdf_bin()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
@@ -50,7 +51,7 @@ defmodule NativeElixirPdfUtilities.Merge do
     inputs
     |> Enum.with_index(1)
     |> Enum.reduce_while({:ok, []}, fn {input, index}, {:ok, prepared} ->
-      with {:ok, context} <- Reader.read_validated(input),
+      with {:ok, context} <- Reader.read_for_import(input),
            {:ok, assembly_input} <- MergeValidator.prepare(context) do
         {:cont, {:ok, [assembly_input | prepared]}}
       else

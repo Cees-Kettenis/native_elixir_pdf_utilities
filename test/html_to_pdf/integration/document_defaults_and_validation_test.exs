@@ -1,12 +1,10 @@
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest do
-  use ExUnit.Case, async: false
-  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Limits, Text}
+  use ExUnit.Case, async: true
+  alias NativeElixirPdfUtilities.{Forms, HtmlToPdf, Text}
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
-    EmbeddedViewport,
-    FormValueBackend,
     HtmlComposition,
     HtmlTree,
     ResourceContext,
@@ -19,19 +17,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
   alias NativeElixirPdfUtilities.Pdf.Reader
 
   alias NativeElixirPdfUtilities.Validators.{
-    EmbeddedFormValidator,
     HtmlFormValidator,
-    HtmlFormValueValidator,
     HtmlValidator,
-    TemplatePatchValidator,
-    WriterValidator
+    TemplatePatchValidator
   }
-
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
 
   test "automatic and initial quotes restore quote glyphs after an ancestor suppresses them" do
     html =
@@ -123,23 +112,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
     assert :error = HtmlValidator.parse_css_shadow_selector(":host(")
   end
 
-  test "CSS size preparation distinguishes auto margins from signed and unsigned lengths" do
-    assert {:ok, :auto} = HtmlValidator.prepare_css_length_source("auto", :margin)
-
-    assert {:ok, %{value: "0"}} =
-             HtmlValidator.prepare_css_length_source("0", :margin)
-
-    assert :error = HtmlValidator.prepare_css_length_source("wat", :margin)
-    Limits.install(%{Limits.effective() | max_css_work: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.with_render_budget(fn ->
-               HtmlValidator.validate_prepared_css_size({:min, [1.0, 2.0]})
-             end)
-
-    assert diagnostic.stage == :layout and diagnostic.message =~ "max_css_work"
-  end
-
   test "caller canvas plans reject extra properties and body-only layout keeps source background" do
     assert {:ok, dom} = HtmlParser.parse_detailed("<body style='background:#eef'>Actual</body>")
     assert {:ok, tree} = Style.compute_detailed(dom)
@@ -197,66 +169,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
              HtmlFormValidator.with_layout_mode(:static, fn -> HtmlFormValidator.layout_mode() end)
 
     assert HtmlFormValidator.layout_mode() == :interactive
-  end
-
-  test "native URL resource failures remain attributed to the caller input" do
-    Limits.install(%{Limits.effective() | max_html_form_value_bytes: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render("<input type=url value='https://example.test'>")
-
-    assert diagnostic.stage == :html and diagnostic.source == "input/url"
-    assert diagnostic.message =~ "max_html_form_value_bytes"
-  end
-
-  test "native replies cannot reset the cumulative compiler budget between requests" do
-    {:ok, initial} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
-
-    {:ok, :matched, %{compile: compile}} =
-      FormValueBackend.run(initial)
-
-    assert compile > 0
-    Limits.install(%{Limits.effective() | max_html_pattern_compile_work: compile})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.with_render_budget(fn ->
-               {:ok, one} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
-               assert {:ok, :matched} = HtmlFormValueValidator.result(FormValueBackend.run(one))
-               {:ok, two} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
-               HtmlFormValueValidator.result(FormValueBackend.run(two))
-             end)
-
-    assert diagnostic.operation == :initial_form_value and
-             diagnostic.message =~ "max_html_pattern_compile_work"
-  end
-
-  test "Elixir pattern compilation enforces configured work independently of obsolete native operand bounds" do
-    Limits.install(%{Limits.effective() | max_html_pattern_compile_work: 100})
-    {:ok, request} = HtmlFormValueValidator.prepare(:pattern, String.duplicate("()", 200), [""])
-    assert {:limit, :max_html_pattern_compile_work} = reply = FormValueBackend.run(request)
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlFormValueValidator.result(reply)
-    assert diagnostic.message =~ "max_html_pattern_compile_work"
-    assert diagnostic.operation == :initial_form_value
-  end
-
-  test "fixed OTP engine bounds diagnose valid authored patterns instead of ignoring them" do
-    Limits.install(%{
-      Limits.effective()
-      | max_html_pattern_bytes: 200_000,
-        max_html_pattern_compile_work: 20_000_000
-    })
-
-    for pattern <- ["a{100000}", String.duplicate("()", 65_536)] do
-      assert {:error, {:unsupported_html, diagnostic}} =
-               NativeElixirPdfUtilities.Validators.HtmlPatternValidator.initial_pattern(pattern, [
-                 ""
-               ])
-
-      assert diagnostic.operation == :initial_form_value
-      assert diagnostic.stage == :html
-      assert diagnostic.message =~ "fixed engine bound"
-      assert diagnostic.message =~ "not an invalid authored HTML pattern"
-    end
   end
 
   test "RGB function whitespace preserves the channel and alpha values" do
@@ -509,24 +421,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
     assert HtmlValidator.document_metadata_options(dom, []) == [metadata: %{author: "Actual"}]
   end
 
-  test "CSS dependency resource failures retain the canonical originating validator diagnostic" do
-    original = Limits.effective()
-    Limits.install(%{original | max_css_variable_depth: 0})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.compute_custom_properties(%{
-               "--actual" => "var(--missing,var(--other,real))"
-             })
-
-    assert diagnostic.stage == :limits and diagnostic.message =~ "max_css_variable_depth"
-    Limits.install(%{original | max_html_numeric_token_bytes: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlValidator.prepare_css_length_source("calc(1pt)", :length)
-
-    assert diagnostic.operation == :prepare_css_calculation and diagnostic.source == "calc(1pt)"
-  end
-
   test "invalid responsive measurement and SVG reclassification reject corrupted image transport" do
     png =
       File.read!(Paths.fixture("html_to_pdf/browser_parity/assets/initial-small.png"))
@@ -582,89 +476,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
     assert Enum.map(list._initial_form_state.suggestions, & &1.value) == ["b"]
   end
 
-  test "child producer records enforce static recomputation, aggregate limits and repeated ownership" do
-    with_child_fields("<input name=first value=Alpha><input name=second value=Beta>", fn surface,
-                                                                                         fields ->
-      assert {:ok, descriptor} = EmbeddedFormValidator.issue(surface.context, fields)
-
-      group = %{
-        type: :drawing_group,
-        width: 180,
-        height: 100,
-        transform: {1, 0, 0, 1, 0, 0},
-        boxes: [],
-        embedded_widgets: descriptor
-      }
-
-      assert {:ok, normalized} =
-               WriterValidator.prepare([%{size: {180, 100}, boxes: [group]}], [])
-
-      assert {:ok, merged} = HtmlFormValidator.merge_composition(normalized.pages, [], [])
-      assert Enum.map(merged, & &1.name) == ["CHILD_1_first", "CHILD_1_second"]
-
-      assert {:error, {:unsupported_form, diagnostic}} =
-               HtmlFormValidator.merge_composition(normalized.pages, [], forms: :static)
-
-      assert diagnostic.message =~ "recompute static child artwork"
-      original = Limits.effective()
-
-      for {key, value, message} <- [
-            {:max_pdf_form_fields, 1, "shared field"},
-            {:max_pdf_form_text_bytes, 7, "child PDF field name"},
-            {:max_html_tree_work, 1, "max_html_tree_work"}
-          ] do
-        Limits.install(Map.put(original, key, value))
-
-        assert {:error, {:resource_limit_exceeded, diagnostic}} =
-                 HtmlFormValidator.merge_composition(normalized.pages, [], [])
-
-        assert diagnostic.stage == :forms and diagnostic.message =~ message
-        Limits.install(original)
-      end
-
-      [page] = normalized.pages
-      [start, finish] = page.boxes
-      [one, two] = start.embedded_widgets.fields
-      invalid = put_in(start.embedded_widgets.fields, [one, %{two | name: one.name}])
-
-      assert {:error, {:invalid_form, diagnostic}} =
-               HtmlFormValidator.merge_composition([%{page | boxes: [invalid, finish]}], [], [])
-
-      assert diagnostic.message =~ "duplicate HTML name"
-      assert {:ok, independent} = EmbeddedFormValidator.issue(surface.context, fields)
-
-      assert {:ok, doubled} =
-               WriterValidator.prepare(
-                 [%{size: {180, 100}, boxes: [group, %{group | embedded_widgets: independent}]}],
-                 []
-               )
-
-      assert {:error, {:unsupported_form, diagnostic}} =
-               HtmlFormValidator.merge_composition(doubled.pages, [], [])
-
-      assert diagnostic.message =~ "child control cannot repeat"
-    end)
-  end
-
-  test "appearance text exhaustion retains its shared resource failure" do
-    assert {:ok, dom} = HtmlParser.parse_detailed("<input name=actual value='Actual value'>")
-    assert {:ok, tree} = Style.compute_detailed(dom)
-    assert {:ok, layout} = Layout.layout(tree)
-
-    assert {:ok, _, [field]} =
-             HtmlFormValidator.prepare([%{size: layout.page_size, boxes: layout.boxes}], [])
-
-    assert field.name == "actual" and field.value == "Actual value"
-    refute Map.has_key?(field, :html_owner)
-    refute Map.has_key?(field, :html_control_id)
-    Limits.install(%{Limits.effective() | max_appearance_text_bytes: 1})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlFormValidator.prepare([%{size: layout.page_size, boxes: layout.boxes}], [])
-
-    assert diagnostic.stage == :forms and diagnostic.message =~ "max_appearance_text_bytes"
-  end
-
   test "already styled image hosts preserve authored dimensions when preparing skipped artwork" do
     png =
       File.read!(Paths.fixture("html_to_pdf/browser_parity/assets/initial-small.png"))
@@ -713,6 +524,213 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationTest d
 
     assert diagnostic.stage == :style and diagnostic.source == "noscript"
     assert diagnostic.message =~ "head contents accept only supported style and meta"
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentDefaultsAndValidationGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.{
+    EmbeddedViewport,
+    FormValueBackend,
+    ResourceContext,
+    HtmlParser,
+    Layout,
+    Style
+  }
+
+  alias NativeElixirPdfUtilities.Validators.{
+    EmbeddedFormValidator,
+    HtmlFormValidator,
+    HtmlFormValueValidator,
+    HtmlValidator,
+    WriterValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "CSS size preparation distinguishes auto margins from signed and unsigned lengths" do
+    assert {:ok, :auto} = HtmlValidator.prepare_css_length_source("auto", :margin)
+
+    assert {:ok, %{value: "0"}} =
+             HtmlValidator.prepare_css_length_source("0", :margin)
+
+    assert :error = HtmlValidator.prepare_css_length_source("wat", :margin)
+    Limits.install(%{Limits.effective() | max_work: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.with_render_budget(fn ->
+               HtmlValidator.validate_prepared_css_size({:min, [1.0, 2.0]})
+             end)
+
+    assert diagnostic.stage == :layout and diagnostic.message =~ "max_work"
+  end
+
+  test "native URL resource failures remain attributed to the caller input" do
+    Limits.install(%{Limits.effective() | max_input_bytes: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlToPdf.render("<input type=url value='https://example.test'>")
+
+    assert diagnostic.stage == :html and diagnostic.operation == :render
+    refute Map.has_key?(diagnostic, :source)
+    assert diagnostic.message =~ "max_input_bytes"
+  end
+
+  test "native replies cannot reset the cumulative compiler budget between requests" do
+    {:ok, initial} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
+
+    {:ok, :matched, %{compile: compile, matches: matches}} =
+      FormValueBackend.run(initial)
+
+    assert compile > 0
+    Limits.install(%{Limits.effective() | max_work: compile + matches})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.with_render_budget(fn ->
+               {:ok, one} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
+               assert {:ok, :matched} = HtmlFormValueValidator.result(FormValueBackend.run(one))
+               {:ok, two} = HtmlFormValueValidator.prepare(:pattern, "(a)", ["a"])
+               HtmlFormValueValidator.result(FormValueBackend.run(two))
+             end)
+
+    assert diagnostic.operation == :initial_form_value and
+             diagnostic.message =~ "max_work"
+  end
+
+  test "Elixir pattern compilation enforces configured work independently of obsolete native operand bounds" do
+    Limits.install(%{Limits.effective() | max_work: 100})
+    {:ok, request} = HtmlFormValueValidator.prepare(:pattern, String.duplicate("()", 200), [""])
+    assert {:limit, :max_work} = reply = FormValueBackend.run(request)
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = HtmlFormValueValidator.result(reply)
+    assert diagnostic.message =~ "max_work"
+    assert diagnostic.operation == :initial_form_value
+  end
+
+  test "fixed OTP engine bounds diagnose valid authored patterns instead of ignoring them" do
+    Limits.install(%{
+      Limits.effective()
+      | max_input_bytes: 200_000,
+        max_work: 20_000_000
+    })
+
+    for pattern <- ["a{100000}", String.duplicate("()", 65_536)] do
+      assert {:error, {:unsupported_html, diagnostic}} =
+               NativeElixirPdfUtilities.Validators.HtmlPatternValidator.initial_pattern(pattern, [
+                 ""
+               ])
+
+      assert diagnostic.operation == :initial_form_value
+      assert diagnostic.stage == :html
+      assert diagnostic.message =~ "fixed engine bound"
+      assert diagnostic.message =~ "not an invalid authored HTML pattern"
+    end
+  end
+
+  test "CSS dependency resource failures retain the canonical originating validator diagnostic" do
+    original = Limits.effective()
+    Limits.install(%{original | max_depth: 0})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.compute_custom_properties(%{
+               "--actual" => "var(--missing,var(--other,real))"
+             })
+
+    assert diagnostic.stage == :limits and diagnostic.message =~ "max_depth"
+    Limits.install(%{original | max_numeric_token_bytes: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlValidator.prepare_css_length_source("calc(1pt)", :length)
+
+    assert diagnostic.operation == :prepare_css_calculation and diagnostic.source == "calc(1pt)"
+  end
+
+  test "child producer records enforce static recomputation, aggregate limits and repeated ownership" do
+    with_child_fields("<input name=first value=Alpha><input name=second value=Beta>", fn surface,
+                                                                                         fields ->
+      assert {:ok, descriptor} = EmbeddedFormValidator.issue(surface.context, fields)
+
+      group = %{
+        type: :drawing_group,
+        width: 180,
+        height: 100,
+        transform: {1, 0, 0, 1, 0, 0},
+        boxes: [],
+        embedded_widgets: descriptor
+      }
+
+      assert {:ok, normalized} =
+               WriterValidator.prepare([%{size: {180, 100}, boxes: [group]}], [])
+
+      assert {:ok, merged} = HtmlFormValidator.merge_composition(normalized.pages, [], [])
+      assert Enum.map(merged, & &1.name) == ["CHILD_1_first", "CHILD_1_second"]
+
+      assert {:error, {:unsupported_form, diagnostic}} =
+               HtmlFormValidator.merge_composition(normalized.pages, [], forms: :static)
+
+      assert diagnostic.message =~ "recompute static child artwork"
+      original = Limits.effective()
+
+      for {key, value, message} <- [
+            {:max_entries, 1, "shared field"},
+            {:max_input_bytes, 7, "child PDF field name"},
+            {:max_work, 1, "max_work"}
+          ] do
+        Limits.install(Map.put(original, key, value))
+
+        assert {:error, {:resource_limit_exceeded, diagnostic}} =
+                 HtmlFormValidator.merge_composition(normalized.pages, [], [])
+
+        assert diagnostic.stage == :forms and diagnostic.message =~ message
+        Limits.install(original)
+      end
+
+      [page] = normalized.pages
+      [start, finish] = page.boxes
+      [one, two] = start.embedded_widgets.fields
+      invalid = put_in(start.embedded_widgets.fields, [one, %{two | name: one.name}])
+
+      assert {:error, {:invalid_form, diagnostic}} =
+               HtmlFormValidator.merge_composition([%{page | boxes: [invalid, finish]}], [], [])
+
+      assert diagnostic.message =~ "duplicate HTML name"
+      assert {:ok, independent} = EmbeddedFormValidator.issue(surface.context, fields)
+
+      assert {:ok, doubled} =
+               WriterValidator.prepare(
+                 [%{size: {180, 100}, boxes: [group, %{group | embedded_widgets: independent}]}],
+                 []
+               )
+
+      assert {:error, {:unsupported_form, diagnostic}} =
+               HtmlFormValidator.merge_composition(doubled.pages, [], [])
+
+      assert diagnostic.message =~ "child control cannot repeat"
+    end)
+  end
+
+  test "appearance text exhaustion retains its shared resource failure" do
+    assert {:ok, dom} = HtmlParser.parse_detailed("<input name=actual value='Actual value'>")
+    assert {:ok, tree} = Style.compute_detailed(dom)
+    assert {:ok, layout} = Layout.layout(tree)
+
+    assert {:ok, _, [field]} =
+             HtmlFormValidator.prepare([%{size: layout.page_size, boxes: layout.boxes}], [])
+
+    assert field.name == "actual" and field.value == "Actual value"
+    refute Map.has_key?(field, :html_owner)
+    refute Map.has_key?(field, :html_control_id)
+    Limits.install(%{Limits.effective() | max_output_bytes: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlFormValidator.prepare([%{size: layout.page_size, boxes: layout.boxes}], [])
+
+    assert diagnostic.stage == :forms and diagnostic.message =~ "max_output_bytes"
   end
 
   defp with_child_fields(html, callback) do

@@ -11,7 +11,9 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Tokenizer
+  alias NativeElixirPdfUtilities.Validators.LinkActionValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
+  alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
 
   @typedoc "A parsed object retained for merge serialization."
@@ -42,7 +44,8 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
           required(:objects) => [object_context()],
           required(:pages) => [PdfValidator.ref()],
           required(:inherited) => inherited_pages(),
-          required(:outlines) => [OutlineValidator.item()],
+          required(:outlines) => [OutlineValidator.imported_item()],
+          optional(:layers) => map() | nil,
           optional(:map) => %{optional(PdfValidator.ref()) => non_neg_integer()}
         }
 
@@ -55,7 +58,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
     result =
       case NativeElixirPdfUtilities.Validators.CollectionValidator.bounded_length(
              inputs,
-             Limits.get(:max_merge_inputs)
+             Limits.get(:max_entries)
            ) do
         {:ok, 0} ->
           Diagnostics.error(:merge, :empty_pdf_list, "merge/1 expects at least one PDF binary",
@@ -64,12 +67,17 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
           )
 
         {:ok, _count} ->
+          remaining =
+            NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.remaining(
+              :max_input_bytes
+            )
+
           Enum.reduce_while(inputs, {:ok, 0}, fn input, {:ok, aggregate_bytes} ->
             cond do
               not is_binary(input) ->
                 {:halt, :invalid}
 
-              aggregate_bytes + byte_size(input) > Limits.get(:max_aggregate_merge_input_bytes) ->
+              aggregate_bytes + byte_size(input) > remaining ->
                 {:halt, resource_limit_error("aggregate merge input bytes exceed the limit")}
 
               true ->
@@ -105,7 +113,9 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   """
   @spec prepare(PdfValidator.context()) ::
           {:ok, input_context()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare(pdf_context) do
+  @spec prepare(PdfValidator.context(), :all | Enumerable.t()) ::
+          {:ok, input_context()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare(pdf_context, selection \\ :all) do
     case pdf_context do
       %{document: document, pages: pages} ->
         objects =
@@ -118,190 +128,32 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
 
         object_by_ref = Map.new(objects, &{{&1.obj, &1.gen}, &1})
 
-        with :ok <- validate_serializable_objects(objects),
-             {:ok, objects} <-
-               normalize_named_link_destinations(
+        with :ok <-
+               PdfValidator.validate_artwork_import(pdf_context, selection, :pages, :preserve),
+             {:ok, layers} <- OptionalContentValidator.prepare(pdf_context),
+             :ok <- validate_serializable_objects(objects),
+             {:ok, inherited} <- prepare_page_inheritances(document, pages, object_by_ref),
+             {:ok, outlines} <-
+               OutlineValidator.extract(pdf_context, MapSet.new(get_in(layers, ["OCGs"]) || [])),
+             {:ok, objects, outlines} <-
+               LinkActionValidator.normalize(
                  document,
                  Map.get(pdf_context, :catalog, %{}),
-                 objects
-               ),
-             {:ok, inherited} <- prepare_page_inheritances(document, pages, object_by_ref),
-             {:ok, outlines} <- OutlineValidator.extract(pdf_context) do
+                 objects,
+                 outlines
+               ) do
           {:ok,
            %{
              objects: objects,
              pages: Enum.map(pages, & &1.ref),
              inherited: inherited,
+             layers: layers,
              outlines: outlines
            }}
         end
 
       _ ->
         error(:merge_validation, "shared PDF validation context is malformed")
-    end
-  end
-
-  defp normalize_named_link_destinations(document, catalog, objects) do
-    case Enum.any?(objects, &named_link_destination?(document, &1.value)) do
-      false ->
-        {:ok, objects}
-
-      true ->
-        result =
-          case OutlineValidator.named_destinations(document, catalog) do
-            {:ok, named_destinations} ->
-              Enum.reduce_while(objects, {:ok, []}, fn object, {:ok, normalized} ->
-                case normalize_named_link_object(document, named_destinations, object) do
-                  {:ok, object} -> {:cont, {:ok, [object | normalized]}}
-                  {:error, _error} = destination_error -> {:halt, destination_error}
-                end
-              end)
-
-            {:error, _error} = destination_error ->
-              destination_error
-          end
-
-        case result do
-          {:ok, normalized} ->
-            {:ok, Enum.reverse(normalized)}
-
-          {:error, {reason, diagnostic}} ->
-            stage = if reason == :resource_limit_exceeded, do: :limits, else: :annotations
-
-            {:error,
-             {reason,
-              diagnostic
-              |> Map.put(:stage, stage)
-              |> Map.put(:operation, :merge)
-              |> Map.put(:module, __MODULE__)}}
-        end
-    end
-  end
-
-  defp named_link_destination?(document, value) do
-    case value do
-      values when is_list(values) ->
-        Enum.any?(values, &named_link_destination?(document, &1))
-
-      dictionary when is_map(dictionary) ->
-        if PdfValidator.named?(document, Map.get(dictionary, "Subtype"), "Link") do
-          case link_destination(document, dictionary) do
-            {:ok, {_location, destination}} -> named_destination?(document, destination)
-            :none -> false
-          end
-        else
-          Enum.any?(dictionary, fn {_key, value} -> named_link_destination?(document, value) end)
-        end
-
-      _ ->
-        false
-    end
-  end
-
-  defp link_destination(document, dictionary) do
-    case Map.fetch(dictionary, "Dest") do
-      {:ok, destination} ->
-        {:ok, {:destination, destination}}
-
-      :error ->
-        case Map.get(dictionary, "A") do
-          nil ->
-            :none
-
-          action ->
-            case PdfValidator.resolve(document, action) do
-              {:ok, action} when is_map(action) ->
-                if PdfValidator.named?(document, Map.get(action, "S"), "GoTo"),
-                  do: {:ok, {{:action, action}, Map.get(action, "D")}},
-                  else: :none
-
-              _ ->
-                :none
-            end
-        end
-    end
-  end
-
-  defp named_destination?(document, destination) do
-    case PdfValidator.resolve(document, destination) do
-      {:ok, {kind, value}} when kind in [:name, :string, :hex] and is_binary(value) -> true
-      _ -> false
-    end
-  end
-
-  defp normalize_named_link_object(document, named_destinations, object) do
-    with {:ok, value} <- normalize_named_link_value(document, named_destinations, object.value) do
-      case value == object.value do
-        true -> {:ok, object}
-        false -> {:ok, Map.put(object, :value_override, value)}
-      end
-    end
-  end
-
-  defp normalize_named_link_value(document, named_destinations, value) do
-    case value do
-      dictionary when is_map(dictionary) ->
-        if PdfValidator.named?(document, Map.get(dictionary, "Subtype"), "Link") do
-          normalize_named_link_dictionary(document, named_destinations, dictionary)
-        else
-          Enum.reduce_while(dictionary, {:ok, %{}}, fn {key, value}, {:ok, normalized} ->
-            case normalize_named_link_value(document, named_destinations, value) do
-              {:ok, value} -> {:cont, {:ok, Map.put(normalized, key, value)}}
-              {:error, _} = error -> {:halt, error}
-            end
-          end)
-        end
-
-      values when is_list(values) ->
-        values
-        |> Enum.reduce_while({:ok, []}, fn value, {:ok, normalized} ->
-          case normalize_named_link_value(document, named_destinations, value) do
-            {:ok, value} -> {:cont, {:ok, [value | normalized]}}
-            {:error, _} = error -> {:halt, error}
-          end
-        end)
-        |> case do
-          {:ok, normalized} -> {:ok, Enum.reverse(normalized)}
-          error -> error
-        end
-
-      value ->
-        {:ok, value}
-    end
-  end
-
-  defp normalize_named_link_dictionary(document, named_destinations, dictionary) do
-    case link_destination(document, dictionary) do
-      {:ok, {location, destination}} ->
-        case PdfValidator.resolve(document, destination) do
-          {:ok, {kind, _name} = named_destination} when kind in [:name, :string, :hex] ->
-            case OutlineValidator.resolve_named_destination(
-                   document,
-                   named_destination,
-                   named_destinations
-                 ) do
-              {:ok, nil} ->
-                {:ok, dictionary}
-
-              {:ok, destination} ->
-                case location do
-                  :destination ->
-                    {:ok, Map.put(dictionary, "Dest", destination)}
-
-                  {:action, action} ->
-                    {:ok, Map.put(dictionary, "A", Map.put(action, "D", destination))}
-                end
-
-              {:error, _error} = destination_error ->
-                destination_error
-            end
-
-          _ ->
-            {:ok, dictionary}
-        end
-
-      :none ->
-        {:ok, dictionary}
     end
   end
 
@@ -314,7 +166,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
     case is_list(inputs) and is_integer(start_id) and start_id > 0 do
       true ->
         with :ok <- validate_generated_entry_count(start_id) do
-          page_limit = min(Limits.get(:max_pdf_pages), Limits.get(:max_merged_pages))
+          page_limit = Limits.get(:max_pages)
 
           inputs
           |> Enum.reduce_while({:ok, [], start_id, 0}, fn input,
@@ -327,7 +179,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
                   page_count > page_limit ->
                     {:halt,
                      resource_limit_error(
-                       "merged output requires #{page_count} pages, exceeding min(max_pdf_pages, max_merged_pages) (#{page_limit})"
+                       "merged output requires #{page_count} pages, exceeding max_pages (#{page_limit})"
                      )}
 
                   true ->
@@ -397,14 +249,14 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   end
 
   defp merged_output_entry_limit do
-    min(Limits.get(:max_merged_objects), Limits.get(:max_pdf_objects))
+    Limits.get(:max_entries)
   end
 
   defp validate_combined_outlines(inputs, page_count) do
     outlines = Enum.flat_map(inputs, &Map.get(&1, :outlines, []))
 
-    case OutlineValidator.normalize(outlines, page_count) do
-      {:ok, _outlines} ->
+    case OutlineValidator.validate_imported(outlines, page_count) do
+      :ok ->
         :ok
 
       {:error, {reason, diagnostic}} ->
@@ -709,11 +561,18 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   defp validate_reference_remapping(inputs) do
     Enum.reduce_while(inputs, {:ok, inputs}, fn input, {:ok, inputs} ->
       missing_reference =
-        Enum.find_value(input.objects, fn object ->
-          object
-          |> object_references()
-          |> Enum.find(fn ref -> not Map.has_key?(input.map, ref) end)
-        end)
+        Enum.find(
+          NativeElixirPdfUtilities.Pdf.ObjectMapping.references([
+            Map.get(input, :layers),
+            Map.get(input, :outlines)
+          ]),
+          &(not Map.has_key?(input.map, &1))
+        ) ||
+          Enum.find_value(input.objects, fn object ->
+            object
+            |> object_references()
+            |> Enum.find(fn ref -> not Map.has_key?(input.map, ref) end)
+          end)
 
       case missing_reference do
         nil ->

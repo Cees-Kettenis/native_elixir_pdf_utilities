@@ -1,4 +1,102 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.HtmlToPdf.{CssParser, HtmlParser}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    CssValueValidator,
+    HtmlCssSourceValidator,
+    HtmlValidator
+  }
+
+  test "foreign style text binds entities, CDATA and original comment boundaries" do
+    html =
+      "<svg><style>p{color:bl&#117;e}<!--gap--><![CDATA[p{width:3pt}]]></style></svg><p>Good</p>"
+
+    assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
+    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
+    [entry] = provenance.embedded
+    assert {:ok, authored} = CssParser.prepare_source_stylesheet(entry.css, entry.descriptor)
+    [first, second] = authored.authored_rules
+    assert hd(first.source_declarations).source.text == "color:bl&#117;e"
+    assert hd(second.source_declarations).source.text == "width:3pt"
+    assert hd(second.source_declarations).source.offset == 51
+
+    assert hd(first.source_declarations).source.owner ==
+             hd(second.source_declarations).source.owner
+
+    html = "<svg><style>p{color:blue}<!--gap-->p{width:b&#97;nanas}</style></svg><p>Bad</p>"
+    assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
+    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
+    [entry] = provenance.embedded
+    assert {:ok, authored} = CssParser.prepare_source_stylesheet(entry.css, entry.descriptor)
+    [_, second] = authored.authored_rules
+    record = hd(second.source_declarations)
+
+    assert {:error, {:invalid_css, diagnostic}} =
+             CssValueValidator.validate_source_cascade(
+               %{_custom_properties: %{}},
+               [record],
+               HtmlValidator.new_css_budget(),
+               hd(dom.children)
+             )
+
+    assert diagnostic.source == "width:b&#97;nanas"
+    assert diagnostic.column == 38
+  end
+
+  test "embedded CSS binds replacement characters and preserves their original byte spans" do
+    css = "/*a\0b*/p{color:red}"
+
+    for style <- ["<style>#{css}</style>", "<svg><style><![CDATA[#{css}]]></style></svg>"] do
+      assert {:ok, dom} = HtmlParser.parse_document_detailed("<p>\0</p>" <> style)
+      assert {:ok, %{embedded: [%{descriptor: descriptor}]}} = HtmlCssSourceValidator.prepare(dom)
+      assert descriptor.css == "/*a�b*/p{color:red}"
+      assert HtmlCssSourceValidator.map_span(descriptor, 3, 3).text == "\0"
+      assert HtmlCssSourceValidator.map_span(descriptor, 6, 1).text == "b"
+    end
+  end
+
+  test "empty boundaries and multibyte span validation retain original extents" do
+    assert {:ok, dom} = HtmlParser.parse_document_detailed("<p style=''>Good</p><style></style>")
+    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
+    descriptor = provenance.inline |> Map.values() |> hd()
+    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 10
+    descriptor = hd(provenance.embedded).descriptor
+    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 27
+
+    assert {:ok, dom} = HtmlParser.parse_document_detailed("<p style='--x:🙂;width:3pt'>Good</p>")
+    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
+    descriptor = provenance.inline |> Map.values() |> hd()
+    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 10
+    last = HtmlCssSourceValidator.map_span(descriptor, byte_size(descriptor.css), 0)
+    assert last.offset == 28
+
+    for descriptor <- [descriptor, HtmlCssSourceValidator.local(descriptor.css)] do
+      for {at, size} <- [{5, 0}, {5, 1}, {4, 1}, {-1, 1}, {0, -1}, {:invalid, 1}] do
+        assert {:error, {:invalid_document, diagnostic}} =
+                 HtmlValidator.with_render_budget(fn ->
+                   HtmlCssSourceValidator.map_span(descriptor, at, size)
+                 end)
+
+        assert diagnostic.stage == :html
+        assert diagnostic.reason == :invalid_document
+        assert diagnostic.module == HtmlCssSourceValidator
+        assert diagnostic.message =~ "outside"
+      end
+
+      assert HtmlCssSourceValidator.map_span(descriptor, 4, 0).length == 0
+      assert HtmlCssSourceValidator.map_span(descriptor, 4, 4).text == "🙂"
+    end
+
+    assert {:error, {:invalid_document, _}} =
+             HtmlValidator.with_render_budget(fn ->
+               HtmlCssSourceValidator.map_span(nil, 0, 0)
+             end)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextGlobalStateTest do
   use ExUnit.Case, async: false
 
   alias NativeElixirPdfUtilities.{Diagnostics, Limits}
@@ -205,7 +303,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert {:ok, normal} = Style.compute_detailed(dom, source_budget: nil)
     assert find_styled(normal, "p").style.font_face != nil
 
-    assert {:error, {:invalid_css, _}} = collect(dom, ["p{color:red"])
+    assert {:ok, _, _} = collect(dom, ["p{color:red"])
 
     assert {:error, {:invalid_options, diagnostic}} =
              Style.with_source_style_contexts(dom, [], HtmlValidator.new_css_budget(), fn _,
@@ -219,27 +317,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
 
   test "declaration failures retain exact original context sources without replay expansion" do
     for css <- [
-          "width:var(--size)",
-          "--size:var(--missing);width:var(--size)",
+          "display:var(--size)",
+          "--size:inline math;display:var(--size)",
           "bad-property:x",
           "width : bananas",
-          "color",
+          "color:bananas",
           "width:1pt!important!important"
         ] do
-      html = "<div style='--size:bananas'>\n  <p style='#{css}'>Bad</p></div>"
+      html = "<div style='--size:inline math'>\n  <p style='#{css}'>Bad</p></div>"
       assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
       assert {:error, {:invalid_css, diagnostic}} = collect(dom)
       assert diagnostic.stage == :css
-      assert diagnostic.source in [css, "--size:var(--missing)", "width:var(--size)"]
+      assert diagnostic.source in [css, "--size:inline math", "display:var(--size)"]
       assert diagnostic.line == 2 and diagnostic.column >= 13
     end
 
     assert {:ok, dom} =
-             HtmlParser.parse_document_detailed("<p style='--x:abc;width:var(--x)'>Bad</p>")
+             HtmlParser.parse_document_detailed(
+               "<p style='--x:inline math;display:var(--x)'>Bad</p>"
+             )
 
     budget = HtmlValidator.new_css_budget()
     assert {:error, {:invalid_css, _}} = collect(dom, [], budget)
-    assert :atomics.get(budget, 1) == 9
+    assert :atomics.get(budget, 1) == 44
     assert :atomics.get(budget, 2) > 0
   end
 
@@ -305,17 +405,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert {:ok, _, _} = collect(dom, [], budget)
     used = :atomics.get(budget, 1)
     assert used == 9
-    Limits.install(Map.put(Limits.effective(), :max_css_variable_total_bytes, used + 1))
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, used + 1))
     assert {:error, {:resource_limit_exceeded, diagnostic}} = collect(dom, [], budget)
-    assert diagnostic.message =~ "max_css_variable_total_bytes"
+    assert diagnostic.message =~ "max_input_bytes"
 
-    Limits.install(Map.put(Limits.effective(), :max_css_variable_total_bytes, 10_000_000))
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 10_000_000))
     source = "p{color:red}"
 
     Limits.install(
       Map.put(
         Limits.effective(),
-        :max_aggregate_css_source_bytes,
+        :max_input_bytes,
         byte_size(source) + byte_size("color:red")
       )
     )
@@ -326,10 +426,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
                collect(%{type: :document, children: []}, [source])
              end)
 
-    assert diagnostic.message =~ "max_aggregate_css_source_bytes"
+    assert diagnostic.message =~ "max_input_bytes"
 
-    Limits.install(Map.put(Limits.effective(), :max_aggregate_css_source_bytes, 20_000_000))
-    Limits.install(Map.put(Limits.effective(), :max_html_nodes, 2))
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, 20_000_000))
+    Limits.install(Map.put(Limits.effective(), :max_entries, 2))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              HtmlValidator.with_render_budget(fn ->
@@ -338,7 +438,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
                HtmlParser.parse_detailed("<p>Later</p>")
              end)
 
-    assert diagnostic.message =~ "max_html_nodes"
+    assert diagnostic.message =~ "max_entries"
   end
 
   test "legacy roots still traverse hidden synthetic body contexts without minting originals" do
@@ -396,50 +496,53 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert node.source.text == "<p style='--x:&fjlig;;width&colon;3pt'>"
 
     assert {:ok, dom} =
-             HtmlParser.parse_document_detailed("<p style='color:red;&NewLine;  color'>Bad</p>")
+             HtmlParser.parse_document_detailed(
+               "<p style='color:red;&NewLine;  color:bananas'>Bad</p>"
+             )
 
     assert {:error, {:invalid_css, diagnostic}} = collect(dom)
-    assert diagnostic.source == "color"
+    assert diagnostic.source == "color:bananas"
     assert diagnostic.line == 1 and diagnostic.column == 32
-    assert diagnostic.message =~ "line 1:"
+    assert diagnostic.message =~ diagnostic.source
   end
 
   test "inline, embedded and font syntax failures report exact original declaration offsets" do
     for {html, snippet} <- [
-          {"<p style='color:red;\r\n  color'>Bad</p>", "color"},
-          {"<style>p{color:red;\r\n  color}</style>", "color"},
-          {"<style>@font-face{font-family:X;src:url(x.ttf);\r\n  font-family}</style>",
-           "font-family"}
+          {"<p style='color:red;\r\n  color:bananas'>Bad</p>", "color:bananas"},
+          {"<style>p{color:red;\r\n  color:bananas}</style>", "color:bananas"},
+          {"<style>@font-face{font-family:X;src:url(x.ttf);\r\n  font-style:wrong}</style>",
+           "font-style:wrong"}
         ] do
       assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
       assert {:error, {:invalid_css, diagnostic}} = collect(dom)
       assert diagnostic.source == snippet
       assert diagnostic.line == 2 and diagnostic.column == 3
-      assert diagnostic.message =~ "line 2:"
+      assert diagnostic.message != ""
     end
 
-    assert {:error, {:invalid_css, diagnostic}} =
-             CssParser.prepare_source_stylesheet("p{color:red;\n  color}")
+    assert {:ok, prepared} = CssParser.prepare_source_stylesheet("p{color:red;\n  color:bananas}")
+    record = List.last(hd(prepared.rules).source_declarations)
 
-    assert diagnostic.source == "color" and diagnostic.line == 2 and diagnostic.column == 3
+    assert record.source.text == "color:bananas" and record.source.line == 2 and
+             record.source.column == 3
   end
 
-  test "source selector syntax failures keep their original stylesheet location" do
-    html = "<style>/* original */\r\np:unknown{color:red}</style><p>Text</p>"
+  test "selector recovery preserves the following value failure location" do
+    html = "<style>/* original */\r\np:unknown{color:red}\np{width:bananas}</style><p>Text</p>"
     assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
     assert {:error, {:invalid_css, diagnostic}} = collect(dom)
-    assert diagnostic.source == "p:unknown"
-    assert diagnostic.line == 2 and diagnostic.column == 1
-    assert diagnostic.message =~ "line 2:"
+    assert diagnostic.source == "width:bananas"
+    assert diagnostic.line == 3 and diagnostic.column == 3
+    assert diagnostic.message =~ diagnostic.source
   end
 
   test "embedded stylesheet records bind original owners across preprocessing and repeated snippets" do
     html =
-      "\uFEFF<style>.unused{width:bananas}</style>\r\n<style>/*é🙂*/\r p{wi/**/dth:bananas}</style><p>Bad</p>"
+      "\uFEFF<style>.unused{width:3pt}</style>\r\n<style>/*é🙂*/\r p{width:ba/**/nanas}</style><p>Bad</p>"
 
     assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
     assert {:error, {:invalid_css, diagnostic}} = collect(dom)
-    assert diagnostic.source == "wi/**/dth:bananas"
+    assert diagnostic.source == "width:ba/**/nanas"
     assert diagnostic.line == 3 and diagnostic.column == 4
 
     html = "<style>p{color:blue}</style>\r\n<style>p{color:blue}</style><p>Good</p>"
@@ -462,42 +565,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert {:error, {:invalid_css, diagnostic}} = collect(dom)
     assert diagnostic.source == "font-display:bad"
     assert diagnostic.line == 2 and diagnostic.column == 41
-  end
-
-  test "foreign style text binds entities, CDATA and original comment boundaries" do
-    html =
-      "<svg><style>p{color:bl&#117;e}<!--gap--><![CDATA[p{width:3pt}]]></style></svg><p>Good</p>"
-
-    assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
-    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
-    [entry] = provenance.embedded
-    assert {:ok, authored} = CssParser.prepare_source_stylesheet(entry.css, entry.descriptor)
-    [first, second] = authored.authored_rules
-    assert hd(first.source_declarations).source.text == "color:bl&#117;e"
-    assert hd(second.source_declarations).source.text == "width:3pt"
-    assert hd(second.source_declarations).source.offset == 51
-
-    assert hd(first.source_declarations).source.owner ==
-             hd(second.source_declarations).source.owner
-
-    html = "<svg><style>p{color:blue}<!--gap-->p{width:b&#97;nanas}</style></svg><p>Bad</p>"
-    assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
-    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
-    [entry] = provenance.embedded
-    assert {:ok, authored} = CssParser.prepare_source_stylesheet(entry.css, entry.descriptor)
-    [_, second] = authored.authored_rules
-    record = hd(second.source_declarations)
-
-    assert {:error, {:invalid_css, diagnostic}} =
-             CssValueValidator.validate_source_cascade(
-               %{_custom_properties: %{}},
-               [record],
-               HtmlValidator.new_css_budget(),
-               hd(dom.children)
-             )
-
-    assert diagnostic.source == "width:b&#97;nanas"
-    assert diagnostic.column == 38
   end
 
   test "forged canonical attributes, source ownership and text cannot create bound provenance" do
@@ -699,56 +766,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert diagnostic.source == "width:bad"
   end
 
-  test "empty boundaries and multibyte span validation retain original extents" do
-    assert {:ok, dom} = HtmlParser.parse_document_detailed("<p style=''>Good</p><style></style>")
-    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
-    descriptor = provenance.inline |> Map.values() |> hd()
-    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 10
-    descriptor = hd(provenance.embedded).descriptor
-    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 27
-
-    assert {:ok, dom} = HtmlParser.parse_document_detailed("<p style='--x:🙂;width:3pt'>Good</p>")
-    assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
-    descriptor = provenance.inline |> Map.values() |> hd()
-    assert HtmlCssSourceValidator.map_span(descriptor, 0, 0).offset == 10
-    last = HtmlCssSourceValidator.map_span(descriptor, byte_size(descriptor.css), 0)
-    assert last.offset == 28
-
-    for descriptor <- [descriptor, HtmlCssSourceValidator.local(descriptor.css)] do
-      for {at, size} <- [{5, 0}, {5, 1}, {4, 1}, {-1, 1}, {0, -1}, {:invalid, 1}] do
-        assert {:error, {:invalid_document, diagnostic}} =
-                 HtmlValidator.with_render_budget(fn ->
-                   HtmlCssSourceValidator.map_span(descriptor, at, size)
-                 end)
-
-        assert diagnostic.stage == :html
-        assert diagnostic.reason == :invalid_document
-        assert diagnostic.module == HtmlCssSourceValidator
-        assert diagnostic.message =~ "outside"
-      end
-
-      assert HtmlCssSourceValidator.map_span(descriptor, 4, 0).length == 0
-      assert HtmlCssSourceValidator.map_span(descriptor, 4, 4).text == "🙂"
-    end
-
-    assert {:error, {:invalid_document, _}} =
-             HtmlValidator.with_render_budget(fn ->
-               HtmlCssSourceValidator.map_span(nil, 0, 0)
-             end)
-  end
-
   test "mapping work is cumulative and exhausted before original diagnostic scans" do
     assert {:ok, dom} = HtmlParser.parse_document_detailed("<p style='width:bananas'>Bad</p>")
     assert {:ok, provenance} = HtmlCssSourceValidator.prepare(dom)
     descriptor = provenance.inline |> Map.values() |> hd()
-    Limits.install(Map.put(Limits.effective(), :max_html_tree_work, 1))
+    Limits.install(Map.put(Limits.effective(), :max_work, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              HtmlValidator.with_render_budget(fn ->
                HtmlCssSourceValidator.map_span(descriptor, 0, 13)
              end)
 
-    assert diagnostic.message =~ "max_html_tree_work"
+    assert diagnostic.message =~ "max_work"
     assert {:error, {:resource_limit_exceeded, _}} = collect(dom)
 
     scans = [{String, :split, 3}, {String, :length, 1}, {String, :valid?, 1}]
@@ -783,7 +812,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     {_, nil, %{style: first}} = Enum.find(contexts, fn {node, _, _} -> node.tag == "p" end)
     {_, nil, %{style: own}} = Enum.find(contexts, fn {node, _, _} -> node.tag == "div" end)
     assert first.width == 40.0
-    assert own.width == {:min, [20.0, 30.0]} and own.height == 30.0
+
+    assert NativeElixirPdfUtilities.HtmlToPdf.Layout.resolve_content_size(own, :width, 100, nil) ==
+             20.0
+
+    assert own.height == 30.0
     assert {:ok, result, _} = collect(dom, [".absent{width:2em}"])
 
     pending =
@@ -869,12 +902,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     assert literal.status == :checked_without_element_context
     used = :atomics.get(budget, 1)
     assert used == byte_size("3px")
-    Limits.install(Map.put(Limits.effective(), :max_css_variable_total_bytes, used))
+    Limits.install(Map.put(Limits.effective(), :max_input_bytes, used))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              collect(dom, [".absent{width:3px}"], budget)
 
-    assert diagnostic.message =~ "max_css_variable_total_bytes"
+    assert diagnostic.message =~ "max_input_bytes"
   end
 
   test "each authored declaration retains the original contexts that completed shared validation" do
@@ -987,10 +1020,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
 
   test "detached source syntax and static URL failures retain original actionable diagnostics" do
     for {html, reason, source, line, column} <- [
-          {"<template><p style='color:red;\r\n  color'>Inert</p></template>", :invalid_css,
-           "color", 2, 3},
-          {"<template><style>p{color:red;\r\n  color}</style></template>", :invalid_css, "color",
-           2, 3},
+          {"<template><p style='color:red;\r\n  background-image:url(javascript:run)'>Inert</p></template>",
+           :unsupported_html, "url(javascript:run)", 2, 20},
+          {"<template><style>p{color:red;\r\n  background-image:url(javascript:run)}</style></template>",
+           :unsupported_html, "url(javascript:run)", 2, 20},
           {"<template><style>p{background-image:url('javascript:run()')}</style></template>",
            :unsupported_html, "url('javascript:run()')", 1, 37}
         ] do
@@ -1079,7 +1112,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
     provenance = %{records: %{id => [record]}, insertion_contexts: %{}}
     node = %{tag: "p", node_id: id, source: %{text: "<p>"}}
     limits = Limits.effective()
-    Limits.install(Map.put(limits, :max_css_work, 2))
+    Limits.install(Map.put(limits, :max_work, 2))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              CssSourceContextValidator.with_context_obligations([], provenance, fn _,
@@ -1091,9 +1124,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SourceStyleContextTest do
              end)
 
     assert diagnostic.stage == :css and diagnostic.reason == :resource_limit_exceeded
-    assert diagnostic.message =~ "max_css_work"
+    assert diagnostic.message =~ "max_work"
 
-    Limits.install(Map.put(limits, :max_css_work, 4))
+    Limits.install(Map.put(limits, :max_work, 4))
 
     assert {:ok, :done, [obligation]} =
              HtmlValidator.with_render_budget(fn ->

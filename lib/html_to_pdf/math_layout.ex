@@ -2,7 +2,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.HtmlToPdf.{Font, Layout}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{Font, Layout, Visibility}
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
   alias NativeElixirPdfUtilities.Validators.FontValidator
   alias NativeElixirPdfUtilities.Validators.MathLayoutValidator
@@ -19,7 +19,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
   def measure(node, context \\ %{}) do
     with_context(fn ->
       with {:ok, prepared} <- MathLayoutValidator.prepare_element(node, context),
-           measured = measure_prepared(prepared, prepared.stretch_constraint),
+           measured = measure_visible(prepared, node),
            :ok <- MathLayoutValidator.validate_measured_geometry(measured) do
         {:ok, measured}
       end
@@ -34,6 +34,72 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
          {:ok, measured} <- measure(request.source, request.context) do
       {:ok, [%{request.atom | style: Map.put(request.atom.style, :_math_box, measured)}]}
     end
+  end
+
+  defp measure_visible(prepared, source) do
+    key = {__MODULE__, :visibility}
+
+    hidden = fn hidden, node ->
+      Map.get(Map.get(node, :style, %{}), :visibility, :visible) in [
+        :hidden,
+        :force_hidden,
+        :collapse
+      ] or
+        Map.get(Map.get(node, :style, %{}), :_force_hidden, false) or
+        Enum.any?(Map.get(node, :children, []), &hidden.(hidden, &1))
+    end
+
+    previous = Process.put(key, hidden.(hidden, source))
+
+    try do
+      measure_prepared(prepared, prepared.stretch_constraint)
+    after
+      if previous == nil, do: Process.delete(key), else: Process.put(key, previous)
+    end
+  end
+
+  defp visible_math_text(items) do
+    text = fn text, box ->
+      case box do
+        %{_css_hidden_artwork: true} ->
+          ""
+
+        %{type: :glyph_group, actual_text: actual} ->
+          actual
+
+        %{boxes: children} ->
+          Enum.map_join(children, &text.(text, &1))
+
+        _ ->
+          Map.get(
+            box,
+            :_css_actual_text,
+            Map.get(box, :_math_actual_text, Map.get(box, :text, ""))
+          )
+      end
+    end
+
+    {parts, _} =
+      Enum.map_reduce(items, MapSet.new(), fn item, seen ->
+        case item do
+          %{kind: :glyph, logical_group: id, logical_text: actual} ->
+            {if(MapSet.member?(seen, id), do: "", else: actual), MapSet.put(seen, id)}
+
+          %{kind: :glyph, text: actual} ->
+            {actual, seen}
+
+          %{kind: :native, box: box} ->
+            {text.(text, box), seen}
+
+          %{kind: :logical, actual_text: actual} ->
+            {actual, seen}
+
+          _ ->
+            {"", seen}
+        end
+      end)
+
+    Enum.join(parts)
   end
 
   defp measure_prepared(prepared, constraint \\ nil) do
@@ -88,7 +154,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
             end
 
           width =
-            Layout.resolve_content_size(
+            Layout.resolved_content_size(
               prepared.style,
               :width,
               Map.get(prepared, :available_inline_size),
@@ -138,6 +204,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
             else
               []
             end
+
+          rule =
+            Enum.map(rule, fn item -> %{item | box: Visibility.mark(item.box, prepared.style)} end)
 
           positioned = fn field ->
             Enum.flat_map(offsets, fn {child, x, y} ->
@@ -215,10 +284,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
             Enum.map(prepared.rows, fn row -> Enum.map(row, &measure_prepared(&1.content)) end)
 
           placement =
-            case MathTableValidator.prepare_geometry(prepared, rows) do
-              {:ok, geometry} -> geometry
-              {:error, _} = error -> throw({:math_layout_error, error})
-            end
+            MathTableValidator.prepare_geometry(prepared, rows) |> math_value()
 
           placement =
             if Enum.any?(prepared.rows, fn row ->
@@ -232,22 +298,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
                   Enum.map_reduce(row, index, fn cell, index ->
                     measured =
                       if Map.has_key?(cell, :content_layout_source) do
-                        with {:ok, request} <-
-                               MathTableValidator.prepare_cell_reflow(cell, elem(widths, index)) do
-                          measured =
-                            measure_prepared(
-                              request.prepared,
-                              request.prepared.stretch_constraint
-                            )
+                        request =
+                          MathTableValidator.prepare_cell_reflow(cell, elem(widths, index))
+                          |> math_value()
 
-                          # Allocation gives the anonymous cell row its used
-                          # width before percentage children reflow. A narrower
-                          # painted child does not recenter that containing row.
-                          used_width = min(elem(intrinsic, index).width, elem(widths, index))
-                          %{measured | width: max(measured.width, used_width)}
-                        else
-                          error -> throw({:math_layout_error, error})
-                        end
+                        measured =
+                          measure_prepared(
+                            request.prepared,
+                            request.prepared.stretch_constraint
+                          )
+
+                        # Allocation gives the anonymous cell row its used
+                        # width before percentage children reflow. A narrower
+                        # painted child does not recenter that containing row.
+                        used_width = min(elem(intrinsic, index).width, elem(widths, index))
+                        %{measured | width: max(measured.width, used_width)}
                       else
                         elem(intrinsic, index)
                       end
@@ -256,10 +321,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
                   end)
                 end)
 
-              case MathTableValidator.prepare_geometry(prepared, rows) do
-                {:ok, geometry} -> geometry
-                error -> throw({:math_layout_error, error})
-              end
+              MathTableValidator.prepare_geometry(prepared, rows) |> math_value()
             else
               placement
             end
@@ -372,10 +434,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
           inner = measure_prepared(prepared.inner, constraint)
 
           placed =
-            case MathLayoutValidator.prepare_padded_placement(prepared, inner) do
-              {:ok, placed} -> placed
-              {:error, _} = error -> throw({:math_layout_error, error})
-            end
+            MathLayoutValidator.prepare_padded_placement(prepared, inner) |> math_value()
 
           inner
           |> Map.merge(
@@ -397,10 +456,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
           index = if prepared.index, do: measure_prepared(prepared.index)
 
           resolved =
-            case MathLayoutValidator.prepare_radical_stretch(prepared, base) do
-              {:ok, resolved} -> resolved
-              {:error, _} = error -> throw({:math_layout_error, error})
-            end
+            MathLayoutValidator.prepare_radical_stretch(prepared, base) |> math_value()
 
           surd = stretch_geometry(resolved.shape)
           thickness = prepared.rule_thickness
@@ -489,6 +545,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
               []
             end
 
+          rule =
+            Enum.map(rule, fn item -> %{item | box: Visibility.mark(item.box, prepared.style)} end)
+
           positioned = fn field ->
             Enum.flat_map(offsets, fn {child, x, y} ->
               Enum.map(Map.fetch!(child, field), &%{&1 | x: &1.x + x, y: &1.y + y})
@@ -557,10 +616,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
                 end
 
               target =
-                case MathLayoutValidator.prepare_limit_stretch(prepared, measured) do
-                  {:ok, target} -> target
-                  {:error, _} = error -> throw({:math_layout_error, error})
-                end
+                MathLayoutValidator.prepare_limit_stretch(prepared, measured) |> math_value()
 
               measured =
                 Enum.reduce(pending, measured, fn index, measured ->
@@ -750,10 +806,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
 
             _ ->
               measured =
-                case row(children) do
-                  {:ok, measured} -> measured
-                  {:error, _} = error -> throw({:math_layout_error, error})
-                end
+                row(children) |> math_value()
 
               {items, _, _} =
                 Enum.reduce(children, {[], 0.0, 0.0}, fn child, {items, offset, previous} ->
@@ -822,16 +875,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
       )
 
     measured =
-      if Map.get(prepared, :kind) in [:token, :operator] do
-        group = make_ref()
-        logical = %{logical_group: group, logical_text: measured.actual_text}
-
-        measured
-        |> Map.update!(:drawing_items, fn items ->
-          Enum.map(items, fn item ->
-            if item.kind == :glyph, do: Map.merge(item, logical), else: item
-          end)
-        end)
+      if (Map.get(prepared.style, :visibility, :visible) in [:hidden, :force_hidden, :collapse] or
+            Map.get(prepared.style, :_force_hidden, false)) and
+           prepared.kind in [:glyph, :operator] do
+        %{measured | glyphs: [], drawing_items: [], actual_text: ""}
       else
         measured
       end
@@ -842,6 +889,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
         Map.put(measured, :drawing_items, [
           %{kind: :logical, actual_text: measured.actual_text, x: 0.0, y: 0.0}
         ])
+      else
+        measured
+      end
+
+    measured =
+      if Process.get({__MODULE__, :visibility}, false),
+        do: %{measured | actual_text: visible_math_text(measured.drawing_items)},
+        else: measured
+
+    measured =
+      if Map.get(prepared, :kind) in [:token, :operator] do
+        group = make_ref()
+        logical = %{logical_group: group, logical_text: measured.actual_text}
+
+        measured
+        |> Map.update!(:drawing_items, fn items ->
+          Enum.map(items, fn item ->
+            if item.kind == :glyph, do: Map.merge(item, logical), else: item
+          end)
+        end)
       else
         measured
       end
@@ -1038,10 +1105,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
     below = margin.bottom + padding.bottom + border.bottom
 
     available = Map.get(style, :_math_available_inline_size)
-    content_width = Layout.resolve_content_size(style, :width, available, measured.width)
+    content_width = Layout.resolved_content_size(style, :width, available, measured.width)
 
     content_height =
-      Layout.resolve_content_size(style, :height, nil, measured.ascent + measured.descent)
+      Layout.resolved_content_size(style, :height, nil, measured.ascent + measured.descent)
 
     background =
       if Map.get(style, :background_color) not in [nil, :transparent] or
@@ -1091,12 +1158,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
     )
     |> Map.put(
       :min_content_width,
-      Layout.resolve_content_size(style, :width, available, measured.min_content_width) +
+      Layout.resolved_content_size(style, :width, available, measured.min_content_width) +
         left + right
     )
     |> Map.put(
       :max_content_width,
-      Layout.resolve_content_size(style, :width, available, measured.max_content_width) +
+      Layout.resolved_content_size(style, :width, available, measured.max_content_width) +
         left + right
     )
   end
@@ -1307,6 +1374,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathLayout do
          }}
       end
     end)
+  end
+
+  # Preserve the owning validator's diagnostic at each fallible geometry step.
+  defp math_value(result) do
+    case result do
+      {:ok, value} -> value
+      {:error, _} = error -> throw({:math_layout_error, error})
+    end
   end
 
   @doc false

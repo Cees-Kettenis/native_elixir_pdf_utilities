@@ -21,35 +21,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   @spec paginate(term(), [render_option()]) ::
           {:ok, [page()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def paginate(layout_tree, opts \\ []) do
-    HtmlValidator.with_render_budget(fn ->
-      margins =
-        case layout_tree do
-          layout_tree when is_map(layout_tree) ->
-            layout_tree
-            |> Map.get(:margins, Map.get(layout_tree, :margin, 0.0))
-            |> PageGeometry.normalize_margins()
+    NativeElixirPdfUtilities.Validators.FontValidator.with_budget(fn ->
+      HtmlValidator.with_render_budget(fn ->
+        margins =
+          case layout_tree do
+            layout_tree when is_map(layout_tree) ->
+              layout_tree
+              |> Map.get(:margins, Map.get(layout_tree, :margin, 0.0))
+              |> PageGeometry.normalize_margins()
 
-          _ ->
-            {:error, :invalid_margin}
+            _ ->
+              {:error, :invalid_margin}
+          end
+
+        case HtmlValidator.validate_pagination_input(layout_tree, opts, margins) do
+          :ok ->
+            {:ok, margins} = margins
+
+            paginate_boxes(
+              layout_tree.page_size,
+              layout_tree.boxes,
+              margins,
+              layout_tree,
+              opts
+            )
+
+          {:error, {reason, diagnostic}} ->
+            {:error,
+             {reason,
+              Diagnostics.with_context(diagnostic, operation: :paginate, module: __MODULE__)}}
         end
-
-      case HtmlValidator.validate_pagination_input(layout_tree, opts, margins) do
-        :ok ->
-          {:ok, margins} = margins
-
-          paginate_boxes(
-            layout_tree.page_size,
-            layout_tree.boxes,
-            margins,
-            layout_tree,
-            opts
-          )
-
-        {:error, {reason, diagnostic}} ->
-          {:error,
-           {reason,
-            Diagnostics.with_context(diagnostic, operation: :paginate, module: __MODULE__)}}
-      end
+      end)
     end)
   end
 
@@ -57,21 +59,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   @spec finalize([page()], map(), [render_option()]) ::
           {:ok, [page()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def finalize(pages, layout_tree, opts) do
-    with :ok <-
-           Enum.reduce_while(pages, :ok, fn page, :ok ->
-             case NativeElixirPdfUtilities.Validators.CssStackingValidator.validate_boxes(
-                    page.boxes
-                  ) do
-               :ok -> {:cont, :ok}
-               error -> {:halt, error}
-             end
-           end),
-         pages =
-           Enum.map(pages, fn page ->
-             %{page | boxes: NativeElixirPdfUtilities.HtmlToPdf.Stacking.order(page.boxes)}
-           end),
-         {:ok, pages} <-
-           NativeElixirPdfUtilities.Validators.CssTransformValidator.materialize(pages, opts) do
+    with {:ok, pages} <- prepare_paint(pages, layout_tree, opts) do
       NativeElixirPdfUtilities.Validators.HtmlLinkValidator.resolve_pages(
         pages,
         Map.get(layout_tree, :link_scope),
@@ -82,21 +70,162 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     end
   end
 
+  @doc false
+  @spec prepare_paint([page()], map(), keyword()) :: {:ok, [page()]} | {:error, {atom(), map()}}
+  def prepare_paint(pages, layout_tree, opts) do
+    with :ok <-
+           Enum.reduce_while(pages, :ok, fn page, :ok ->
+             case NativeElixirPdfUtilities.Validators.CssStackingValidator.validate_boxes(
+                    page.boxes
+                  ) do
+               :ok -> {:cont, :ok}
+               error -> {:halt, error}
+             end
+           end),
+         pages =
+           if(Map.get(layout_tree, :css_fixed_backgrounds, false),
+             do: NativeElixirPdfUtilities.HtmlToPdf.CssBackground.resolve_fixed_pages(pages),
+             else: pages
+           ),
+         pages =
+           Enum.map(pages, fn page ->
+             %{page | boxes: NativeElixirPdfUtilities.HtmlToPdf.Stacking.order(page.boxes)}
+           end) do
+      NativeElixirPdfUtilities.Validators.CssTransformValidator.materialize(pages, opts)
+    end
+  end
+
+  @doc "Fragments already validated layout boxes into column viewports, retaining link and transform scopes for final page placement."
+  @spec fragment_columns([map()], number(), number()) :: {:ok, [page()]} | {:error, term()}
+  @spec fragment_columns([map()], number(), number(), map() | nil) ::
+          {:ok, [page()]} | {:error, term()}
+  def fragment_columns(boxes, width, height, publishing \\ nil) do
+    with :ok <-
+           NativeElixirPdfUtilities.Validators.CssColumnsValidator.validate_fragment_geometry(
+             width,
+             height
+           ) do
+      boxes =
+        Enum.map(
+          NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.translate_boxes(boxes, 0.0, height),
+          fn box ->
+            Enum.reduce([:break_before, :break_after], box, fn key, box ->
+              case Map.get(box, key) do
+                :column ->
+                  Map.put(box, key, :page)
+
+                :page ->
+                  box =
+                    Map.put(
+                      box,
+                      if(key == :break_before,
+                        do: :column_page_break_before,
+                        else: :column_page_break_after
+                      ),
+                      true
+                    )
+
+                  if box.type == :page_break, do: Map.put(box, :type, :flow_marker), else: box
+
+                _ ->
+                  box
+              end
+            end)
+          end
+        )
+
+      paginate_boxes(
+        {width, height},
+        boxes,
+        %{top: 0.0, right: 0.0, bottom: 0.0, left: 0.0},
+        %{publishing_context: publishing},
+        [],
+        :columns
+      )
+    end
+  end
+
+  @doc false
+  @spec fragment_regions([map()], number(), [number()]) :: {:ok, [page()]} | {:error, term()}
+  def fragment_regions(boxes, width, heights) do
+    maximum = Enum.max(heights)
+
+    reserves =
+      heights
+      |> Enum.with_index(1)
+      |> Map.new(fn {height, index} ->
+        {index, %{top: 0.0, bottom: maximum - height}}
+      end)
+
+    context = %{reserves: reserves, page_offset: 0, minimum_pages: %{}, direction: :ltr}
+    fragment_columns(boxes, width, maximum, context)
+  end
+
+  @doc "Measures the remaining physical page height after an already validated source prefix."
+  @spec remaining_height([map()], {number(), number()}, map(), number(), number()) ::
+          {:ok, number()} | {:error, term()}
+  def remaining_height(boxes, page_size, margins, x, y) do
+    id = make_ref()
+    marker = %{type: :flow_marker, x: x, y: y, width: 0.0, height: 0.0, flow_id: id}
+
+    with {:ok, pages} <-
+           paginate_boxes(page_size, boxes ++ [marker], margins, %{}, [], :measure_pages) do
+      placed =
+        Enum.find_value(pages, &Enum.find(&1.boxes, fn box -> Map.get(box, :flow_id) == id end))
+
+      {:ok, max(placed.y - margins.bottom, 0.0)}
+    end
+  end
+
   defp paginate_boxes(
          page_size,
          boxes,
          margins,
          layout_tree,
-         opts
+         opts,
+         context \\ :pages
        ) do
+    Process.put(
+      {__MODULE__, :page_budget},
+      if(context == :columns, do: :max_entries, else: :max_pages)
+    )
+
+    try do
+      do_paginate_boxes(page_size, boxes, margins, layout_tree, opts, context)
+    after
+      Process.delete({__MODULE__, :page_budget})
+    end
+  end
+
+  defp check_page_count(count) do
+    HtmlValidator.check_render_resource(
+      Process.get({__MODULE__, :page_budget}, :max_pages),
+      count,
+      :pagination
+    )
+  end
+
+  defp do_paginate_boxes(page_size, boxes, margins, layout_tree, opts, context) do
     {_page_width, page_height} = page_size
     content_height = page_height - margins.top - margins.bottom
     pagination_order = make_ref()
 
     boxes =
-      boxes
-      |> Enum.with_index()
-      |> Enum.map(fn {box, index} -> Map.put(box, pagination_order, index) end)
+      Enum.with_index(boxes, fn box, index ->
+        box =
+          case Map.get(box, :break_inside) do
+            :avoid_page ->
+              Map.put(box, :break_inside, if(context != :columns, do: :avoid, else: :auto))
+
+            :avoid_column ->
+              Map.put(box, :break_inside, if(context == :columns, do: :avoid, else: :auto))
+
+            _ ->
+              box
+          end
+
+        Map.put(box, pagination_order, index)
+      end)
 
     {canvas_boxes, boxes} = Enum.split_with(boxes, &(Map.get(&1, :position_anchor) == :canvas))
 
@@ -116,29 +245,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
 
     fieldset_paints = Enum.reverse(fieldset_paints)
 
-    flow_boxes =
-      if fieldset_paints == [] do
-        flow_boxes
-      else
-        Enum.map(flow_boxes, fn box ->
-          case Map.get(box, :fieldset_paint_id) do
-            nil ->
-              if Map.has_key?(box, :fieldset_ancestors),
-                do: Map.put(box, :fieldset_source_y, box.y),
-                else: box
-
-            _ ->
-              top = box.y + box.fieldset_bounds.top
-
-              box
-              |> Map.put(:type, :flow_marker)
-              |> Map.put(:width, 0.0)
-              |> Map.put(:height, 0.0)
-              |> Map.put(:y, top)
-              |> Map.put(:fieldset_source_y, top)
-          end
-        end)
-      end
+    flow_boxes = prepare_fieldset_source(flow_boxes, fieldset_paints)
 
     atomic_anchor = make_ref()
 
@@ -182,7 +289,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     pages =
       groups
       |> keep_table_groups(headers, content_height)
-      |> groups_to_pages(headers, page_size, margins)
+      |> keep_avoided_breaks(content_height, context)
+      |> groups_to_pages(
+        headers,
+        page_size,
+        margins,
+        Map.get(layout_tree, :publishing_context),
+        Map.get(layout_tree, :page_spread, %{recto: :right, first: :right}),
+        pagination_order
+      )
       |> restore_atomic_overflow(
         Enum.reverse(atomic_overflow),
         atomic_anchor,
@@ -198,17 +313,29 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
       |> paint_table_outlines()
       |> Enum.map(fn page ->
         background = Enum.map(canvas_boxes, &Map.delete(&1, pagination_order))
-        HtmlValidator.reserve_render_resource(:max_layout_boxes, length(background), :pagination)
+        HtmlValidator.reserve_render_resource(:max_entries, length(background), :pagination)
         %{page | boxes: background ++ page.boxes}
       end)
 
     with {:ok, pages} <-
-           finalize(pages, layout_tree, Keyword.put(opts, :css_fragmentation_margins, margins)) do
+           if(context != :pages or Map.get(layout_tree, :publishing_defer_finalization, false),
+             do: {:ok, pages},
+             else:
+               finalize(
+                 pages,
+                 layout_tree,
+                 Keyword.put(opts, :css_fragmentation_margins, margins)
+               )
+           ) do
       {:ok,
        Enum.map(pages, fn page ->
          %{
            page
-           | boxes: Enum.reject(page.boxes, &(Map.get(&1, :role) == :explicit_block_space))
+           | boxes:
+               if(context == :pages,
+                 do: Enum.reject(page.boxes, &(Map.get(&1, :role) == :explicit_block_space)),
+                 else: page.boxes
+               )
          }
        end)}
     end
@@ -262,7 +389,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     alias NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry
 
     Enum.reduce(boxes, locations, fn box, locations ->
-      HtmlValidator.reserve_render_resource(:max_html_tree_work, 1, :pagination)
+      HtmlValidator.reserve_render_resource(:max_work, 1, :pagination)
 
       locations =
         case Map.get(box, :inline_fragment_anchors, []) do
@@ -372,7 +499,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
                     do: paint.y + paint.fieldset_bounds.bottom + last_delta,
                     else: margins.bottom
 
-                HtmlValidator.reserve_render_resource(:max_layout_boxes, 1, :pagination)
+                HtmlValidator.reserve_render_resource(:max_entries, 1, :pagination)
 
                 case paint.type do
                   :rect ->
@@ -386,8 +513,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
 
                     widths = %{
                       widths
-                      | top: if(index == first_page, do: widths.top, else: 0.0),
-                        bottom: if(index == last_page, do: widths.bottom, else: 0.0)
+                      | top:
+                          if(
+                            index == first_page or
+                              Map.get(paint, :box_decoration_break) == "clone",
+                            do: widths.top,
+                            else: 0.0
+                          ),
+                        bottom:
+                          if(
+                            index == last_page or Map.get(paint, :box_decoration_break) == "clone",
+                            do: widths.bottom,
+                            else: 0.0
+                          )
                     }
 
                     paint =
@@ -419,6 +557,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
                         border_widths: widths,
                         stroke_width: Enum.max(Map.values(widths))
                     }
+
+                    paint =
+                      if Map.get(paint, :box_decoration_break) != "clone" and
+                           (index != first_page or index != last_page) and
+                           (paint.border_radius > 0 or Map.has_key?(paint, :border_radii)) do
+                        radii =
+                          Map.get_lazy(paint, :border_radii, fn ->
+                            Map.new(
+                              [:top_left, :top_right, :bottom_left, :bottom_right],
+                              &{&1, {paint.border_radius, paint.border_radius}}
+                            )
+                          end)
+
+                        radii =
+                          Map.new(radii, fn {corner, pair} ->
+                            cut? =
+                              (corner in [:top_left, :top_right] and index != first_page) or
+                                (corner in [:bottom_left, :bottom_right] and index != last_page)
+
+                            {corner, if(cut?, do: {0.0, 0.0}, else: pair)}
+                          end)
+
+                        paint = Map.put(paint, :border_radius, 0.0)
+
+                        if Enum.any?(radii, fn {_corner, {x, y}} -> x > 0 and y > 0 end),
+                          do: Map.put(paint, :border_radii, radii),
+                          else: Map.delete(paint, :border_radii)
+                      else
+                        paint
+                      end
 
                     paint =
                       if index == first_page, do: paint, else: Map.delete(paint, :border_cutout)
@@ -463,9 +631,33 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
                       }
                     })
                 end
+                |> then(fn fragment ->
+                  # A source ending exactly at a page boundary can retain an
+                  # anchor on the next fragment without any background area.
+                  if fragment.type == :rect and fragment.height == 0 do
+                    fragment
+                    |> Map.drop([
+                      :fill_color,
+                      :stroke_color,
+                      :stroke_width,
+                      :border_widths,
+                      :border_colors,
+                      :border_styles,
+                      :border_radius,
+                      :border_cutout
+                    ])
+                    |> Map.merge(%{type: :flow_marker, width: 0.0})
+                  else
+                    fragment
+                  end
+                end)
                 |> Map.merge(
                   Map.take(paint, [pagination_order, :fieldset_paint_id, :fieldset_ancestors])
                 )
+              end)
+              |> Enum.reject(fn box ->
+                box.type == :rect and Map.get(box, :fill_color) == nil and
+                  not NativeElixirPdfUtilities.Validators.WriterValidator.visible_border?(box)
               end)
             end)
 
@@ -486,7 +678,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
                     delta
                   )
 
-                HtmlValidator.reserve_render_resource(:max_layout_boxes, 1, :pagination)
+                HtmlValidator.reserve_render_resource(:max_entries, 1, :pagination)
 
                 NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.clip_boxes(
                   [source],
@@ -649,7 +841,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
         pages
 
       _ ->
-        HtmlValidator.check_render_resource(:max_pdf_pages, length(pages) + 1, :pagination)
+        check_page_count(length(pages) + 1)
 
         {:ok, boxes, next} =
           HtmlTableValidator.prepare_cell_page_fragments(
@@ -835,7 +1027,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
       else
         Enum.map(remaining_pages, fn page ->
           HtmlValidator.reserve_render_resource(
-            :max_layout_boxes,
+            :max_entries,
             length(fixed_boxes),
             :pagination
           )
@@ -873,7 +1065,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     end)
   end
 
-  defp groups_to_pages(groups, headers, page_size, margins) do
+  defp groups_to_pages(groups, headers, page_size, margins, publishing, spread, pagination_order) do
     {_width, page_height} = page_size
     content_top = page_height - margins.top
 
@@ -882,8 +1074,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
       page_count: 0,
       current_boxes: [],
       current_y: content_top,
+      page_spread: spread,
       position_delta: 0.0,
-      clip_origins: %{}
+      clip_origins: %{},
+      pagination_order: pagination_order
+    }
+
+    initial_state =
+      if publishing == nil,
+        do: initial_state,
+        else: Map.merge(initial_state, %{publishing: publishing, base_margins: margins})
+
+    initial_state = %{
+      initial_state
+      | current_y: page_height - current_margins(initial_state, margins).top
     }
 
     final_state =
@@ -924,6 +1128,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   # Consume actual capacity so following content keeps its source offset even
   # when the reservation alone crosses a page boundary.
   defp consume_block_space(group, state, page_size, margins) do
+    margins = current_margins(state, margins)
     reserve = Map.get(group, :placement_height, group.height)
     full_height = elem(page_size, 1) - margins.top - margins.bottom
 
@@ -975,8 +1180,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
         do: Map.put(marker, :fieldset_source_y, group.top - taken),
         else: marker
 
-    HtmlValidator.check_render_resource(:max_rendered_pages, state.page_count + 1, :pagination)
-    HtmlValidator.check_render_resource(:max_pdf_pages, state.page_count + 1, :pagination)
+    check_page_count(state.page_count + 1)
 
     state = %{
       state
@@ -1001,7 +1205,154 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   end
 
   defp place_group(group, state, headers, page_size, margins) do
+    margins = current_margins(state, margins)
+
+    state =
+      case state do
+        %{publishing: publishing} ->
+          targets = Enum.flat_map(group.boxes, &Map.get(&1, :publishing_targets, []))
+          minimum = Enum.reduce(targets, 1, &max(Map.get(publishing.minimum_pages, &1, 1), &2))
+          advance_to_page(state, minimum - publishing.page_offset, page_size, margins)
+
+        _ ->
+          state
+      end
+
+    {group, state} =
+      if group.break_before in [:left, :right, :recto, :verso],
+        do:
+          {%{group | break_before: :auto},
+           force_break(group.break_before, state, page_size, margins)},
+        else: {group, state}
+
+    parallel? = Enum.any?(group.boxes, &Map.has_key?(&1, :parallel_item_bounds))
+
+    {group, state} =
+      if parallel? and group.break_before == :page,
+        do: {%{group | break_before: :auto}, page_break(state, page_size, margins)},
+        else: {group, state}
+
+    if parallel? and group.height > max(target_group_top(state, group) - margins.bottom, 0.0) and
+         (group.break_inside != :avoid or
+            group.height > elem(page_size, 1) - margins.top - margins.bottom) do
+      {:ok, units} =
+        NativeElixirPdfUtilities.Validators.LayoutFragmentationValidator.prepare_parallel_units(
+          group.boxes,
+          elem(page_size, 1) - margins.top - margins.bottom
+        )
+        |> propagate_error()
+
+      place_parallel_group(group, group.top, units, state, headers, page_size, margins)
+    else
+      place_ordinary_group(group, state, headers, page_size, margins)
+    end
+  end
+
+  defp place_parallel_group(group, source_top, units, state, headers, page_size, margins) do
+    margins = current_margins(state, margins)
+    capacity = max(target_group_top(state, %{group | top: source_top}) - margins.bottom, 0.0)
+
+    cut =
+      NativeElixirPdfUtilities.Validators.LayoutFragmentationValidator.whole_unit_cut(
+        units,
+        source_top,
+        max(group.bottom, source_top - capacity)
+      )
+
+    cond do
+      cut == source_top and state.current_boxes != [] ->
+        place_parallel_group(
+          group,
+          source_top,
+          units,
+          page_break(state, page_size, margins),
+          headers,
+          page_size,
+          margins
+        )
+
+      cut == source_top ->
+        # Restrictions on an atom taller than a complete page relax to ensure
+        # progress, while normal lines and fitting rows retain whole-unit cuts.
+        cut = max(group.bottom, source_top - (elem(page_size, 1) - margins.top - margins.bottom))
+        place_parallel_fragment(group, source_top, cut, units, state, headers, page_size, margins)
+
+      true ->
+        place_parallel_fragment(group, source_top, cut, units, state, headers, page_size, margins)
+    end
+  end
+
+  defp place_parallel_fragment(group, top, bottom, units, state, headers, page_size, margins) do
+    # Keep source scopes on the clipped artwork until final page materialization.
+    order = make_ref()
+
+    source =
+      Enum.with_index(group.boxes) |> Enum.map(fn {box, index} -> Map.put(box, order, index) end)
+
+    boxes = atomic_slice_boxes(source, top, bottom, elem(page_size, 0), order)
+    boxes = Enum.map(boxes, &Map.delete(&1, order))
+
+    marker =
+      hd(group.boxes)
+      |> Map.take(Enum.filter(Map.keys(hd(group.boxes)), &is_reference/1))
+      |> Map.merge(%{
+        type: :flow_marker,
+        x: 0.0,
+        y: bottom,
+        width: 0.0,
+        height: top - bottom,
+        flow_id: make_ref()
+      })
+
+    fragment = %{
+      group
+      | boxes: [marker | boxes],
+        top: top,
+        bottom: bottom,
+        height: top - bottom,
+        break_before: if(top == group.top, do: group.break_before, else: :auto),
+        break_after: if(bottom == group.bottom, do: group.break_after, else: :auto)
+    }
+
+    state = place_whole_group(fragment, state, headers, page_size, margins)
+
+    if bottom > group.bottom,
+      do:
+        place_parallel_group(
+          group,
+          bottom,
+          units,
+          page_break(state, page_size, margins),
+          headers,
+          page_size,
+          margins
+        ),
+      else: state
+  end
+
+  defp place_ordinary_group(group, state, headers, page_size, margins) do
+    margins = current_margins(state, margins)
     content_height = elem(page_size, 1) - margins.top - margins.bottom
+
+    group =
+      case Map.get(group, :_hyphenation_reservation) do
+        {control, height} ->
+          if NativeElixirPdfUtilities.Validators.CssHyphenationValidator.forbids_fragment_end?(
+               control,
+               :page,
+               state.page_count + 1
+             ) and height <= content_height,
+             do:
+               Map.put(
+                 group,
+                 :placement_height,
+                 max(height, Map.get(group, :placement_height, 0.0))
+               ),
+             else: group
+
+        nil ->
+          group
+      end
 
     group =
       if group.table_section == :head and Map.get(group, :placement_height, 0.0) > content_height,
@@ -1046,6 +1397,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   # their whole height to a fresh page. Every cut comes from canonical native
   # line/atomic geometry, and each continuation reserves the repeated heading.
   defp place_table_row(group, source_top, state, headers, page_size, margins) do
+    margins = current_margins(state, margins)
     remaining = source_top - group.bottom
     target_top = target_group_top(state, %{group | top: source_top})
     capacity = max(target_top - margins.bottom, 0.0)
@@ -1143,6 +1495,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
   end
 
   defp place_whole_group(group, state, headers, page_size, margins) do
+    margins = current_margins(state, margins)
+
     state =
       case Map.get(group, :break_before) do
         :page ->
@@ -1154,6 +1508,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
           state
       end
 
+    margins = current_margins(state, margins)
     target_top = target_group_top(state, group)
 
     group_bottom = target_top - Map.get(group, :placement_height, group.height)
@@ -1230,13 +1585,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
           %{state | position_delta: target_top - group.top}
 
         _ ->
-          HtmlValidator.check_render_resource(
-            :max_rendered_pages,
-            state.page_count + 1,
-            :pagination
-          )
-
-          HtmlValidator.check_render_resource(:max_pdf_pages, state.page_count + 1, :pagination)
+          check_page_count(state.page_count + 1)
 
           %{
             state
@@ -1247,8 +1596,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
       end
 
     case Map.get(group, :break_after) do
-      :page -> page_break(state, page_size, margins)
-      _ -> state
+      :page ->
+        page_break(state, page_size, margins)
+
+      value when value in [:left, :right, :recto, :verso] ->
+        force_break(value, state, page_size, margins)
+
+      _ ->
+        state
     end
   end
 
@@ -1284,7 +1639,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
               true ->
                 shifted_boxes =
                   header.boxes
-                  |> Enum.map(&Map.drop(&1, [:outline_anchor, :html_targets]))
+                  |> Enum.map(
+                    &(&1
+                      |> Map.drop([:outline_anchor, :html_targets])
+                      |> Map.put(:repeated_table_header_copy, true))
+                  )
                   |> shift_boxes(state.current_y - header.top)
 
                 %{
@@ -1303,24 +1662,134 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     end
   end
 
-  defp page_break(state, page_size, margins) do
-    {_width, page_height} = page_size
-    content_top = page_height - margins.top
+  defp current_margins(state, margins) do
+    case state do
+      %{publishing: publishing, base_margins: base} ->
+        reserve =
+          Map.get(publishing.reserves, publishing.page_offset + state.page_count + 1, %{
+            top: 0.0,
+            bottom: 0.0
+          })
 
+        %{base | top: base.top + reserve.top, bottom: base.bottom + reserve.bottom}
+
+      _ ->
+        margins
+    end
+  end
+
+  defp advance_to_page(state, minimum, page_size, margins) do
+    if state.page_count + 1 >= minimum do
+      state
+    else
+      state =
+        if state.current_boxes == [],
+          do: mark_blank(state),
+          else: state
+
+      advance_to_page(page_break(state, page_size, margins), minimum, page_size, margins)
+    end
+  end
+
+  defp force_break(value, state, page_size, margins) do
+    state = page_break(state, page_size, margins)
+    number = (get_in(state, [:publishing, :page_offset]) || 0) + state.page_count + 1
+    side = PageGeometry.page_side(number, state.page_spread.first)
+
+    if side == PageGeometry.break_side(value, state.page_spread.recto) do
+      state
+    else
+      page_break(mark_blank(state), page_size, margins)
+    end
+  end
+
+  defp mark_blank(state) do
+    HtmlValidator.reserve_render_resource(:max_entries, 1, :pagination)
+
+    blank =
+      %{
+        type: :flow_marker,
+        role: :publishing_blank,
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0
+      }
+      |> Map.put(state.pagination_order, -1)
+
+    %{state | current_boxes: [blank]}
+  end
+
+  defp page_break(state, page_size, margins) do
     pages =
       case state.current_boxes do
         [] -> state.pages
         boxes -> [boxes | state.pages]
       end
 
-    %{
+    state = %{
       state
       | pages: pages,
         page_count: state.page_count + if(state.current_boxes == [], do: 0, else: 1),
         current_boxes: [],
-        current_y: content_top,
         position_delta: nil
     }
+
+    margins = current_margins(state, margins)
+    %{state | current_y: elem(page_size, 1) - margins.top}
+  end
+
+  @doc "Finds a column's minimum height for fitting avoided groups, including their decorative edge allocations."
+  @spec minimum_column_height([map()], number()) :: number()
+  def minimum_column_height(boxes, upper) do
+    HtmlValidator.reserve_render_resource(:max_work, length(boxes), :columns)
+    paints = Enum.filter(boxes, &Map.has_key?(&1, :fieldset_paint_id))
+    boxes = prepare_fieldset_source(boxes, paints)
+
+    boxes
+    |> flow_groups()
+    |> Enum.reduce(0.0, fn group, minimum ->
+      avoided? = group.break_inside in [:avoid, :avoid_column]
+
+      reserved =
+        Enum.reduce(group.boxes, 0.0, fn box, reserved ->
+          case Map.get(box, :block_placement_height) do
+            nil ->
+              reserved
+
+            height ->
+              max(reserved, group.top - elem(PageGeometry.box_vertical_bounds(box), 0) + height)
+          end
+        end)
+
+      height = if avoided?, do: max(group.height, reserved), else: reserved
+      if height <= upper, do: max(minimum, height), else: minimum
+    end)
+  end
+
+  defp prepare_fieldset_source(flow_boxes, fieldset_paints) do
+    if fieldset_paints == [] do
+      flow_boxes
+    else
+      Enum.map(flow_boxes, fn box ->
+        case Map.get(box, :fieldset_paint_id) do
+          nil ->
+            if Map.has_key?(box, :fieldset_ancestors),
+              do: Map.put(box, :fieldset_source_y, box.y),
+              else: box
+
+          _ ->
+            top = box.y + box.fieldset_bounds.top
+
+            box
+            |> Map.put(:type, :flow_marker)
+            |> Map.put(:width, 0.0)
+            |> Map.put(:height, 0.0)
+            |> Map.put(:y, top)
+            |> Map.put(:fieldset_source_y, top)
+        end
+      end)
+    end
   end
 
   defp flow_groups(boxes) do
@@ -1384,8 +1853,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
       row_group: Map.get(first, :row_group),
       row_group_avoid: Map.get(first, :row_group_avoid, false),
       table_caption_side: Map.get(first, :table_caption_side),
-      block_placement_height: Map.get(first, :block_placement_height)
+      block_placement_height: Map.get(first, :block_placement_height),
+      css_margin_break: Enum.find_value(boxes, &Map.get(&1, :css_margin_break))
     }
+    |> Map.put(:_hyphenation_fragment_end, Map.get(first, :_hyphenation_fragment_end, :none))
+    |> Map.put(:_initial_letter_lines, Map.get(first, :_initial_letter_lines, 0))
+    |> Map.put(:_initial_letter_height, Map.get(first, :_initial_letter_height, 0.0))
   end
 
   defp fragment_flow_group(group, content_height) do
@@ -1399,7 +1872,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
         |> Enum.map(&flow_group/1)
         |> then(fn fragments ->
           first = hd(group.boxes)
-          orphans = Map.get(first, :orphans, 2)
+          orphans = max(Map.get(first, :orphans, 2), Map.get(first, :_initial_letter_lines, 0))
           widows = Map.get(first, :widows, 2)
           count = length(fragments)
 
@@ -1421,7 +1894,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
             height =
               if last_index == index,
                 do: fragment.height,
-                else: fragment.top - Enum.at(fragments, last_index).bottom
+                else: max(fragment.height, fragment.top - Enum.at(fragments, last_index).bottom)
+
+            height = max(height, fragment._initial_letter_height)
 
             # If a reservation exceeds a complete page, CSS break restrictions
             # must relax to make progress. Ordinary oversized paragraphs still
@@ -1430,6 +1905,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
               do: Map.put(fragment, :placement_height, height),
               else: fragment
           end)
+          |> Enum.reverse()
+          |> Enum.map_reduce(nil, fn fragment, next_bottom ->
+            control = fragment._hyphenation_fragment_end
+
+            case {control, next_bottom} do
+              {control, bottom} when control != :none and is_number(bottom) ->
+                {Map.put(fragment, :_hyphenation_reservation, {control, fragment.top - bottom}),
+                 bottom}
+
+              _ ->
+                {fragment, fragment.bottom}
+            end
+          end)
+          |> elem(0)
+          |> Enum.reverse()
         end)
 
       false ->
@@ -1444,10 +1934,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     if group.height > content_height and
          Enum.any?(group.boxes, &(Map.get(&1, :role) == :atomic_table_line)) do
       count = ceil(group.height / content_height)
-      HtmlValidator.check_render_resource(:max_rendered_pages, count, :pagination)
+      check_page_count(count)
 
       HtmlValidator.reserve_render_resource(
-        :max_table_grid_work,
+        :max_work,
         count * length(group.boxes),
         :pagination
       )
@@ -1470,7 +1960,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
           })
           |> Map.put(pagination_order, Map.fetch!(hd(group.boxes), pagination_order))
 
-        HtmlValidator.reserve_render_resource(:max_layout_boxes, length(boxes) + 1, :pagination)
+        HtmlValidator.reserve_render_resource(:max_entries, length(boxes) + 1, :pagination)
 
         %{
           group
@@ -1524,11 +2014,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
             )
 
           total = max(total, first_page + count)
-          HtmlValidator.check_render_resource(:max_rendered_pages, total, :pagination)
-          HtmlValidator.check_render_resource(:max_pdf_pages, total, :pagination)
+          check_page_count(total)
 
           HtmlValidator.reserve_render_resource(
-            :max_table_grid_work,
+            :max_work,
             count * length(source.boxes),
             :pagination
           )
@@ -1544,7 +2033,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
                 |> atomic_slice_boxes(top, bottom, page_width, pagination_order)
                 |> shift_boxes(delta)
 
-              HtmlValidator.reserve_render_resource(:max_layout_boxes, length(boxes), :pagination)
+              HtmlValidator.reserve_render_resource(:max_entries, length(boxes), :pagination)
               Map.update(paint, first_page + offset, boxes, &(boxes ++ &1))
             end)
 
@@ -1610,52 +2099,91 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
 
   defp keep_table_groups(groups, headers, content_height) do
     groups =
-      groups
-      |> Enum.chunk_by(fn group ->
-        if group.row_group_avoid, do: group.row_group, else: make_ref()
-      end)
-      |> Enum.flat_map(fn [first | rest] = rows ->
-        height = first.top - List.last(rows).bottom
-        header_height = Map.get(headers, first.table_id, %{height: 0}).height
+      if Enum.any?(groups, & &1.row_group_avoid) do
+        groups
+        |> Enum.chunk_by(fn group ->
+          if group.row_group_avoid, do: group.row_group, else: make_ref()
+        end)
+        |> Enum.flat_map(fn [first | rest] = rows ->
+          height = first.top - List.last(rows).bottom
+          header_height = Map.get(headers, first.table_id, %{height: 0}).height
 
-        if first.row_group_avoid and height + header_height <= content_height do
-          [Map.put(first, :placement_height, height) | rest]
-        else
-          rows
-        end
-      end)
-
-    # A table heading must travel with at least its first body row. Looking
-    # ahead also preserves a fitting first row group when starting a table.
-    groups
-    |> Enum.with_index()
-    |> Enum.map(fn {group, index} ->
-      if group.table_section == :head do
-        following = Enum.drop(groups, index + 1)
-
-        {headings, body} =
-          Enum.split_while(
-            following,
-            &(&1.table_id == group.table_id and &1.table_section == :head)
-          )
-
-        case body do
-          [row | _] when row.table_id == group.table_id ->
-            heading_height = group.top - List.last([group | headings]).bottom
-            required = heading_height + Map.get(row, :placement_height, row.height)
-
-            required =
-              if required <= content_height, do: required, else: heading_height + row.height
-
-            Map.put(group, :placement_height, required)
-
-          _ ->
-            group
-        end
+          if first.row_group_avoid and height + header_height <= content_height do
+            [Map.put(first, :placement_height, height) | rest]
+          else
+            rows
+          end
+        end)
       else
-        group
+        groups
       end
-    end)
+
+    # Advance a list cursor so each heading can find its following body row
+    # without scanning the earlier tables again.
+    {groups, _} =
+      Enum.map_reduce(groups, groups, fn group, [_current | following] ->
+        if group.table_section == :head do
+          {headings, body} =
+            Enum.split_while(
+              following,
+              &(&1.table_id == group.table_id and &1.table_section == :head)
+            )
+
+          kept =
+            case body do
+              [row | _] when row.table_id == group.table_id ->
+                heading_height = group.top - List.last([group | headings]).bottom
+                required = heading_height + Map.get(row, :placement_height, row.height)
+
+                required =
+                  if required <= content_height, do: required, else: heading_height + row.height
+
+                Map.put(group, :placement_height, required)
+
+              _ ->
+                group
+            end
+
+          {kept, following}
+        else
+          {group, following}
+        end
+      end)
+
+    groups
+  end
+
+  defp keep_avoided_breaks(groups, height, context) do
+    avoids = if context == :columns, do: [:avoid, :avoid_column], else: [:avoid, :avoid_page]
+    forced = [:page, :column, :left, :right, :recto, :verso]
+
+    {groups, _} =
+      Enum.reduce(Enum.reverse(groups), {[], nil}, fn group, {result, next} ->
+        group =
+          if next != nil and (group.break_after in avoids or next.break_before in avoids) and
+               group.break_after not in forced and next.break_before not in forced do
+            required =
+              max(
+                group.height,
+                group.top - next.top + Map.get(next, :placement_height, next.height)
+              )
+
+            if required <= height,
+              do:
+                Map.put(
+                  group,
+                  :placement_height,
+                  max(required, Map.get(group, :placement_height, group.height))
+                ),
+              else: group
+          else
+            group
+          end
+
+        {[group | result], group}
+      end)
+
+    groups
   end
 
   defp page_break_box?(box) do
@@ -1670,22 +2198,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
     |> Enum.filter(&(&1.repeat_table_header == true and not is_nil(&1.table_id)))
     |> Enum.group_by(& &1.table_id)
     |> Map.new(fn {table_id, header_groups} ->
-      top = header_groups |> Enum.map(& &1.top) |> Enum.max()
-      bottom = header_groups |> Enum.map(& &1.bottom) |> Enum.min()
+      {top, bottom, boxes} =
+        case header_groups do
+          [%{top: top, bottom: bottom, boxes: boxes}] ->
+            {top, bottom, boxes}
 
-      header = %{
-        boxes: Enum.flat_map(header_groups, & &1.boxes),
-        top: top,
-        bottom: bottom,
-        height: top - bottom
-      }
+          groups ->
+            {Enum.max_by(groups, & &1.top).top, Enum.min_by(groups, & &1.bottom).bottom,
+             Enum.flat_map(groups, & &1.boxes)}
+        end
 
-      {table_id, header}
+      {table_id, %{boxes: boxes, top: top, bottom: bottom, height: top - bottom}}
     end)
   end
 
   defp shift_boxes(boxes, delta_y) do
-    HtmlValidator.reserve_render_resource(:max_layout_boxes, length(boxes), :pagination)
+    HtmlValidator.reserve_render_resource(:max_entries, length(boxes), :pagination)
 
     Enum.map(boxes, fn box ->
       box =
@@ -1703,8 +2231,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Pagination do
 
   defp target_group_top(state, group) do
     case state.position_delta do
-      position_delta when is_number(position_delta) -> group.top + position_delta
-      nil -> state.current_y
+      position_delta when is_number(position_delta) ->
+        group.top + position_delta
+
+      nil ->
+        case Map.get(group, :css_margin_break) do
+          {"keep", amount} when is_number(amount) -> state.current_y - amount
+          _ -> state.current_y
+        end
     end
   end
 end

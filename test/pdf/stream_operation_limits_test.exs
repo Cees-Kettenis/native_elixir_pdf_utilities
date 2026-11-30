@@ -12,6 +12,61 @@ defmodule NativeElixirPdfUtilities.Pdf.StreamOperationLimitsTest do
     %{limits: limits}
   end
 
+  test "effect classification admits nested and plain box lists before traversal", %{
+    limits: limits
+  } do
+    alias NativeElixirPdfUtilities.Validators.WriterValidator
+    Limits.install(%{limits | max_entries: 2, max_depth: 1})
+    assert {:ok, false} = WriterValidator.effect_scene([%{boxes: [%{}, %{}]}])
+
+    assert {:ok, true} =
+             WriterValidator.effect_scene([%{boxes: [%{boxes: [%{css_effect: %{}}]}]}])
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             WriterValidator.effect_scene([%{boxes: [%{}, %{}, %{}]}])
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             WriterValidator.effect_scene([%{boxes: [%{boxes: [%{boxes: []}]}]}])
+  end
+
+  test "independent PDF inputs share a single allowance", %{limits: limits} do
+    pdf = File.read!(Paths.fixture("pdf_reader/classic-xref.pdf"))
+    other = pdf <> "\n"
+    total = byte_size(pdf) + byte_size(other)
+
+    inspect_both = fn ->
+      Operation.run(__MODULE__, :inspect_sources, fn ->
+        assert {:ok, _} = Reader.read(pdf)
+        NativeElixirPdfUtilities.Info.encrypted?(other)
+      end)
+    end
+
+    Limits.install(%{limits | max_input_bytes: total})
+    assert {:ok, false} = inspect_both.()
+    Limits.install(%{limits | max_input_bytes: total - 1})
+    assert {:error, {:resource_limit_exceeded, _}} = inspect_both.()
+    assert {:ok, _} = Reader.read(other)
+  end
+
+  test "Flate output charges completed chunks before a later work denial", %{limits: limits} do
+    alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator, as: Budget
+    text = :binary.copy(:erlang.list_to_binary(Enum.to_list(0..255)), 128)
+    {document, reference, _} = stream_document(:zlib.compress(text), "FlateDecode")
+
+    decode = fn ->
+      Operation.run(__MODULE__, :read, fn ->
+        result = Reader.decoded_stream(document, reference)
+        {result, Budget.snapshot().max_work}
+      end)
+    end
+
+    assert {{:ok, ^text}, used} = decode.()
+    Limits.install(%{limits | max_work: used - 1})
+    assert {{:error, {:resource_limit_exceeded, _}}, charged} = decode.()
+    assert charged > used - byte_size(text)
+    assert charged < used
+  end
+
   test "standalone stream decoding admits the worker before resolving or decoding", %{
     limits: limits
   } do
@@ -98,7 +153,7 @@ defmodule NativeElixirPdfUtilities.Pdf.StreamOperationLimitsTest do
   test "nested decodes retain aggregate reader charges and standalone failures leave no budget",
        %{limits: limits} do
     {document, reference, alias_reference} = stream_document("abc", nil)
-    Limits.install(%{limits | max_pdf_reader_decoded_bytes: 5})
+    Limits.install(%{limits | max_decoded_bytes: 5})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              Operation.run(__MODULE__, :aggregate_decode, fn ->
@@ -109,11 +164,11 @@ defmodule NativeElixirPdfUtilities.Pdf.StreamOperationLimitsTest do
              end)
 
     assert diagnostic.stage == :limits
-    assert diagnostic.message =~ "max_pdf_reader_decoded_bytes"
+    assert diagnostic.message =~ "max_decoded_bytes"
     assert {:ok, "abc"} = Reader.decoded_stream(document, reference)
     assert {:ok, "abc"} = Reader.decoded_stream(document, alias_reference)
 
-    Limits.install(%{limits | max_pdf_reader_decoded_bytes: 2})
+    Limits.install(%{limits | max_decoded_bytes: 2})
     assert {:error, {:resource_limit_exceeded, _}} = Reader.decoded_stream(document, reference)
     Limits.install(limits)
     assert {:ok, "abc"} = Reader.decoded_stream(document, reference)

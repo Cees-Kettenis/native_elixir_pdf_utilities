@@ -1,7 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.HtmlToPdf.{CssParser, HtmlParser, Style}
 
   alias NativeElixirPdfUtilities.Validators.{
@@ -10,22 +9,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
     HtmlValidator
   }
 
-  setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
-    :ok
-  end
-
   test "comments cannot create property, identifier, dimension, hash or function tokens" do
     for declaration <- ["co/**/lor:red", "--cu/**/stom:1pt"] do
-      for parse <- [
-            &CssParser.parse_declarations_detailed/1,
-            &CssParser.prepare_source_stylesheet("p{" <> &1 <> "}")
-          ] do
-        assert {:error, {:invalid_css, detail}} = parse.(declaration)
-        assert detail.stage == :css and detail.reason == :invalid_css
-        assert detail.source == declaration
-      end
+      assert {:error, :invalid_css} = HtmlValidator.validate_css_declaration(declaration)
+      assert {:ok, []} = CssParser.parse_declarations_detailed(declaration)
+
+      assert {:ok, %{rules: [%{declarations: []}]}} =
+               CssParser.prepare_source_stylesheet("p{" <> declaration <> "}")
     end
 
     for value <- ["1/**/0pt", "1/**/pt", "min/**/(1pt,2pt)", "mi/**/n(1pt,2pt)"] do
@@ -55,10 +45,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
              )
 
     for selector <- ["p/**/a", ".a/**/b", "#/**/a", "p:nth-child/**/(1)", ~S|p\31 /**/b|] do
-      assert {:error, {:invalid_css, _}} = CssParser.prepare_stylesheet(selector <> "{color:red}")
-
-      assert {:error, {:invalid_css, _}} =
-               CssParser.prepare_source_stylesheet(selector <> "{color:red}")
+      assert {:ok, %{rules: []}} = CssParser.prepare_stylesheet(selector <> "{color:red}")
+      assert {:ok, %{rules: []}} = CssParser.prepare_source_stylesheet(selector <> "{color:red}")
     end
   end
 
@@ -141,7 +129,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
     assert CssParser.strip_comments(~S|a\b/**/c|, " ") == ~S|a\b c|
     assert CssParser.strip_comments("x/* unfinished", " ") == "x/* unfinished"
 
-    assert {:error, {:invalid_css, _}} =
+    assert {:ok, [%{declarations: []}]} =
              CssParser.parse_detailed("p{} @media screen{p{color:red}} broken")
 
     assert {:ok, [{"content", ~S|"/* "|}]} =
@@ -168,17 +156,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
     end
   end
 
-  test "ordinary and authored failures name original comment bytes and locations" do
-    css = "/* before */\np { co/* authored */lor:red }"
-
-    for parse <- [&CssParser.parse_detailed/1, &CssParser.prepare_source_stylesheet/1] do
-      assert {:error, {:invalid_css, detail}} = parse.(css)
-      assert detail.source == "co/* authored */lor:red"
-      assert detail.line == 2 and detail.column == 5
-
-      assert detail.message ==
-               ~s(line 2: declaration "co/* authored */lor:red" is invalid or unsupported)
-    end
+  test "recovery keeps comments on the surrounding declaration source" do
+    css = "/* before */\np { co/* authored */lor:red; padding:2pt; width:ba/* authored */nanas }"
+    assert {:ok, prepared} = CssParser.prepare_source_stylesheet(css)
+    assert [padding, width] = hd(prepared.rules).source_declarations
+    assert padding.source.text == "padding:2pt"
+    assert width.source.text == "width:ba/* authored */nanas"
+    assert width.source.line == 2
+    assert binary_part(css, width.source.offset, width.source.length) == width.source.text
+    assert {:ok, dom} = HtmlParser.parse_detailed("<p>Text</p>")
+    assert {:error, {:invalid_css, detail}} = Style.compute_detailed(dom, stylesheets: [css: css])
+    assert detail.source == width.source.text
+    assert detail.line == width.source.line and detail.column == width.source.column
   end
 
   test "collection order and bounded growth survive large declarations selectors parts and values" do
@@ -202,11 +191,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
       values = Enum.map_join(1..count, " ", &"#{&1}pt")
       assert length(HtmlValidator.split_css_tokens(values)) == count
 
-      assert {:ok, {:min, sizes}} =
-               HtmlValidator.parse_css_size("min(" <> String.replace(values, " ", ",") <> ")")
+      source = "min(" <> String.replace(values, " ", ",") <> ")"
 
-      assert length(sizes) == count
-      assert hd(sizes) == 1.0 and List.last(sizes) == count * 1.0
+      assert {:ok, {:css_size_math, {^source, false}} = expression} =
+               HtmlValidator.parse_css_size(source)
+
+      assert {:ok, 1.0} =
+               NativeElixirPdfUtilities.Validators.CssSizingValidator.resolve_math(
+                 expression,
+                 nil,
+                 %{font_size: 12, line_height: 15, _root_font_size: 12}
+               )
     end
 
     assert {:ok, %{rules: [rule]}} =
@@ -246,37 +241,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
     end
   end
 
-  test "min depth is checked before recursion through applied and authored declarations" do
-    Limits.install(Map.put(Limits.effective(), :max_css_calculation_depth, 4))
-
-    assert {:ok, {:min, _}} =
-             HtmlValidator.parse_css_size(
-               String.duplicate("min(", 4) <> "1pt" <> String.duplicate(")", 4)
-             )
-
-    nested = String.duplicate("min(", 100) <> "1pt" <> String.duplicate(")", 100)
-
-    assert {:error, {:resource_limit_exceeded, detail}} =
-             HtmlValidator.with_render_budget(fn -> HtmlValidator.parse_css_size(nested) end)
-
-    assert detail.message =~ "max_css_calculation_depth"
-
-    for selector <- ["p", ".absent"], media <- ["print", "screen"] do
-      css = "@media #{media}{#{selector}{width:#{nested}}}"
-      assert {:ok, dom} = HtmlParser.parse_document_detailed("<p>Text</p>")
-
-      assert {:error, {:resource_limit_exceeded, detail}} =
-               Style.with_source_style_contexts(dom, [css], HtmlValidator.new_css_budget(), fn _,
-                                                                                               _,
-                                                                                               _ ->
-                 :ok
-               end)
-
-      assert detail.message =~ "max_css_calculation_depth"
-      assert detail.stage == :style and detail.reason == :resource_limit_exceeded
-    end
-  end
-
   test "nested minmax is rejected as a leaf while ordinary tracks remain supported" do
     nested = String.duplicate("minmax(1pt,", 100) <> "1fr" <> String.duplicate(")", 100)
 
@@ -313,5 +277,53 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesTest do
              )
 
     assert {:ok, _} = Style.compute_detailed(dom)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.CssParserBoundariesGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    HtmlValidator
+  }
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    :ok
+  end
+
+  test "min depth is checked before recursion through applied and authored declarations" do
+    Limits.install(Map.put(Limits.effective(), :max_depth, 4))
+
+    assert {:ok, {:css_size_math, _}} =
+             HtmlValidator.parse_css_size(
+               String.duplicate("min(", 4) <> "1pt" <> String.duplicate(")", 4)
+             )
+
+    nested = String.duplicate("min(", 100) <> "1pt" <> String.duplicate(")", 100)
+
+    assert {:error, {:resource_limit_exceeded, detail}} =
+             HtmlValidator.with_render_budget(fn -> HtmlValidator.parse_css_size(nested) end)
+
+    assert detail.message =~ "max_depth"
+
+    for selector <- ["p", ".absent"], media <- ["print", "screen"] do
+      css = "@media #{media}{#{selector}{width:#{nested}}}"
+      assert {:ok, dom} = HtmlParser.parse_document_detailed("<p>Text</p>")
+
+      assert {:error, {:resource_limit_exceeded, detail}} =
+               Style.with_source_style_contexts(dom, [css], HtmlValidator.new_css_budget(), fn _,
+                                                                                               _,
+                                                                                               _ ->
+                 :ok
+               end)
+
+      assert detail.message =~ "max_depth"
+      assert detail.stage == :css and detail.reason == :resource_limit_exceeded
+    end
   end
 end

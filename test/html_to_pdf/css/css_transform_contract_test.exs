@@ -1,13 +1,11 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.{HtmlToPdf}
   alias NativeElixirPdfUtilities.HtmlToPdf.{DrawingGeometry, Font, ResourceContext}
   alias NativeElixirPdfUtilities.Validators.{CssTransformValidator, HtmlValidator}
 
   setup do
-    limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
     {:ok, registry} = Font.load_registry(system_font_discovery: false)
     {:ok, _, face} = Font.resolve("DejaVu Sans", 400, :normal, registry)
 
@@ -231,33 +229,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
     end)
   end
 
-  test "numeric bounds and malformed retained scopes use canonical errors", %{
-    style: style
-  } do
-    assert {:ok, limits} =
-             NativeElixirPdfUtilities.Validators.LimitsValidator.validate(
-               max_css_numeric_magnitude: 9_223_372_036_854_775_807,
-               max_pdf_numeric_magnitude: 9_223_372_036_854_775_807
-             )
-
-    Limits.install(limits)
-
-    assert {:ok, prepared} =
-             CssTransformValidator.apply(style, "transform", "scale(1e18) scale(1e18)")
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             CssTransformValidator.resolve(prepared, %{x: 0, top: 30, width: 20, height: 20})
-
-    assert diagnostic.message =~ "max_pdf_numeric_magnitude"
-    assert diagnostic.stage == :layout
-    source = %{type: :rect, x: 0, y: 0, width: 20, height: 20, css_transform_scopes: [nil]}
-
-    assert {:error, {:invalid_layout, diagnostic}} =
-             CssTransformValidator.materialize([%{size: {90, 60}, boxes: [source]}], [])
-
-    assert diagnostic.source == "css_transform_scopes"
-  end
-
   test "atomic inline transforms preserve numeric resource diagnostics" do
     for content <- [
           "<span style='display:inline-block;transform:scale(1000000000) scale(1000000000)'>Text</span>",
@@ -267,7 +238,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
                HtmlToPdf.render("<p>#{content}</p>", system_font_discovery: false)
 
       assert diagnostic.stage == :layout
-      assert diagnostic.message =~ "max_pdf_numeric_magnitude"
+      assert diagnostic.message =~ "max_numeric_magnitude"
     end
   end
 
@@ -351,47 +322,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
              end)
   end
 
-  test "transformed paint obeys the clip arrangement allocation ceiling" do
-    Limits.install(%{Limits.effective() | max_clip_projection_work: 0})
-
-    assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             HtmlToPdf.render(
-               "<style>html,body{margin:0}section{height:30pt;width:40pt;background:red;transform:rotate(5deg)}</style><section></section>",
-               page_size: {120, 90},
-               margin: 0
-             )
-
-    assert diagnostic.message =~ "max_clip_projection_work"
-    assert diagnostic.stage == :layout
-  end
-
-  test "scoped control preparation diagnoses invalid context and field capacity before issuance" do
-    alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Layout, Style}
-
-    assert true =
-             ResourceContext.run([], HtmlValidator.new_image_budget(), fn context ->
-               assert {:ok, dom} =
-                        HtmlParser.parse_document_detailed(
-                          "<style>section{transform:translateX(3px)}</style><input name=plain><section><input name=moved></section>"
-                        )
-
-               assert {:ok, tree} = Style.compute_detailed(dom, [], context.image_budget)
-               assert {:ok, layout} = Layout.layout_viewport(tree, 120, 90)
-               pages = [%{size: {120, 90}, boxes: layout.boxes}]
-
-               assert {:error, {:invalid_options, diagnostic}} =
-                        CssTransformValidator.materialize(pages, [], :invalid)
-
-               assert diagnostic.message =~ "scoped context"
-               Limits.install(%{Limits.effective() | max_pdf_form_fields: 0})
-
-               assert {:error, {:resource_limit_exceeded, diagnostic}} =
-                        CssTransformValidator.materialize(pages, [], context)
-
-               assert diagnostic.message =~ "max_pdf_form_fields"
-             end)
-  end
-
   test "native clipped source fragments preserve measured transform recipes with optional page margins" do
     alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Layout, Style}
 
@@ -426,10 +356,167 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
     end)
   end
 
+  test "positioned fields in fragmented empty parents keep one source AP and widget slices" do
+    source =
+      "<style>html,body{margin:0;font-family:DejaVu Sans;font-size:10pt}section{position:relative;height:150pt;background:#ddd}input{position:absolute;left:10pt;top:35pt;width:60pt;height:95pt}</style><section><input name=actual value=Original></section>"
+
+    assert {:ok, pdf} = HtmlToPdf.render(source, page_size: {120, 90}, margin: 0)
+
+    assert {:ok, [%{name: "actual", value: "Original", widgets: widgets}]} =
+             NativeElixirPdfUtilities.Forms.fields(pdf)
+
+    assert Enum.map(widgets, & &1.page) == [1, 2]
+    assert {:ok, filled} = NativeElixirPdfUtilities.Forms.fill(pdf, %{"actual" => "Changed"})
+
+    assert {:ok, [%{value: "Changed", widgets: widgets}]} =
+             NativeElixirPdfUtilities.Forms.fields(filled)
+
+    assert length(widgets) == 2
+    assert {:ok, flattened} = NativeElixirPdfUtilities.Forms.flatten(filled)
+    assert {:ok, []} = NativeElixirPdfUtilities.Forms.fields(flattened)
+    assert {:ok, text} = NativeElixirPdfUtilities.Text.extract(flattened)
+    assert String.replace(text, ~r/\s+/, "") =~ "Changed"
+
+    assert {:ok, static} =
+             HtmlToPdf.render(source, page_size: {120, 90}, margin: 0, forms: :static)
+
+    assert {:ok, []} = NativeElixirPdfUtilities.Forms.fields(static)
+  end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.{HtmlToPdf, Limits}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{Font, ResourceContext}
+  alias NativeElixirPdfUtilities.Validators.{CssTransformValidator, HtmlValidator}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    {:ok, registry} = Font.load_registry(system_font_discovery: false)
+    {:ok, _, face} = Font.resolve("DejaVu Sans", 400, :normal, registry)
+
+    %{
+      style: %{
+        font_face: face,
+        font_size: 12,
+        line_height: 15,
+        _root_font_face: face,
+        _root_font_size: 12,
+        _root_line_height: 15,
+        _position_viewport: %{width: 200, height: 120}
+      }
+    }
+  end
+
+  test "numeric bounds and malformed retained scopes use canonical errors", %{
+    style: style
+  } do
+    assert {:ok, limits} =
+             NativeElixirPdfUtilities.Validators.LimitsValidator.validate(
+               max_numeric_magnitude: 9_223_372_036_854_775_807
+             )
+
+    Limits.install(limits)
+
+    assert {:ok, prepared} =
+             CssTransformValidator.apply(style, "transform", "scale(1e18) scale(1e18)")
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             CssTransformValidator.resolve(prepared, %{x: 0, top: 30, width: 20, height: 20})
+
+    assert diagnostic.message =~ "max_numeric_magnitude"
+    assert diagnostic.stage == :layout
+    source = %{type: :rect, x: 0, y: 0, width: 20, height: 20, css_transform_scopes: [nil]}
+
+    assert {:error, {:invalid_layout, diagnostic}} =
+             CssTransformValidator.materialize([%{size: {90, 60}, boxes: [source]}], [])
+
+    assert diagnostic.source == "css_transform_scopes"
+  end
+
+  test "transformed paint obeys the clip arrangement allocation ceiling" do
+    Limits.install(%{Limits.effective() | max_work: 0})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             HtmlToPdf.render(
+               "<style>html,body{margin:0}section{height:30pt;width:40pt;background:red;transform:rotate(5deg)}</style><section></section>",
+               page_size: {120, 90},
+               margin: 0
+             )
+
+    assert diagnostic.message =~ "max_work"
+    assert diagnostic.stage == :html
+  end
+
+  test "print slicing retains a late projected-polygon geometry failure", %{style: style} do
+    assert {:ok, transformed} = CssTransformValidator.apply(style, "transform", "translateX(3px)")
+
+    assert {:ok, scope} =
+             CssTransformValidator.prepare_scope(transformed, %{
+               x: 0,
+               top: 30,
+               width: 50,
+               height: 30
+             })
+
+    source = %{
+      type: :rect,
+      x: 95,
+      y: 10,
+      width: 10,
+      height: 10,
+      fill_color: {1, 0, 0},
+      css_transform_scopes: [scope]
+    }
+
+    Limits.install(%{Limits.effective() | max_numeric_magnitude: 100})
+
+    assert {:error, {:invalid_document, diagnostic}} =
+             HtmlValidator.with_render_budget(fn ->
+               CssTransformValidator.materialize(
+                 [%{size: {120, 90}, boxes: [source]}],
+                 css_fragmentation_margins: %{left: 0, right: 0, top: 0, bottom: 0}
+               )
+             end)
+
+    assert diagnostic.stage == :layout
+    assert diagnostic.module == NativeElixirPdfUtilities.Validators.ClipGeometryValidator
+    assert diagnostic.message =~ "finite convex corners"
+  end
+
+  test "scoped control preparation diagnoses invalid context and field capacity before issuance" do
+    alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Layout, Style}
+
+    assert true =
+             ResourceContext.run([], HtmlValidator.new_image_budget(), fn context ->
+               assert {:ok, dom} =
+                        HtmlParser.parse_document_detailed(
+                          "<style>section{transform:translateX(3px)}</style><input name=plain><section><input name=moved></section>"
+                        )
+
+               assert {:ok, tree} = Style.compute_detailed(dom, [], context.image_budget)
+               assert {:ok, layout} = Layout.layout_viewport(tree, 120, 90)
+               pages = [%{size: {120, 90}, boxes: layout.boxes}]
+
+               assert {:error, {:invalid_options, diagnostic}} =
+                        CssTransformValidator.materialize(pages, [], :invalid)
+
+               assert diagnostic.message =~ "scoped context"
+               Limits.install(%{Limits.effective() | max_entries: 0})
+
+               assert {:error, {:resource_limit_exceeded, diagnostic}} =
+                        CssTransformValidator.materialize(pages, [], context)
+
+               assert diagnostic.message =~ "max_entries"
+             end)
+  end
+
   test "painted empty source capacity obeys page limits and rejects orphan descendant owners" do
     alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Layout, Pagination, Style}
     limits = Limits.effective()
-    Limits.install(%{limits | max_rendered_pages: 1})
+    Limits.install(%{limits | max_pages: 1})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              HtmlToPdf.render(
@@ -438,7 +525,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
                margin: 10
              )
 
-    assert diagnostic.message =~ "max_rendered_pages"
+    assert diagnostic.message =~ "max_pages"
     assert diagnostic.stage == :pagination
     Limits.install(limits)
 
@@ -465,32 +552,5 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssTransformContractTest do
       assert diagnostic.stage == :pagination
       assert diagnostic.source == "fieldset_paint_id"
     end)
-  end
-
-  test "positioned fields in fragmented empty parents keep one source AP and widget slices" do
-    source =
-      "<style>html,body{margin:0;font-family:DejaVu Sans;font-size:10pt}section{position:relative;height:150pt;background:#ddd}input{position:absolute;left:10pt;top:35pt;width:60pt;height:95pt}</style><section><input name=actual value=Original></section>"
-
-    assert {:ok, pdf} = HtmlToPdf.render(source, page_size: {120, 90}, margin: 0)
-
-    assert {:ok, [%{name: "actual", value: "Original", widgets: widgets}]} =
-             NativeElixirPdfUtilities.Forms.fields(pdf)
-
-    assert Enum.map(widgets, & &1.page) == [1, 2]
-    assert {:ok, filled} = NativeElixirPdfUtilities.Forms.fill(pdf, %{"actual" => "Changed"})
-
-    assert {:ok, [%{value: "Changed", widgets: widgets}]} =
-             NativeElixirPdfUtilities.Forms.fields(filled)
-
-    assert length(widgets) == 2
-    assert {:ok, flattened} = NativeElixirPdfUtilities.Forms.flatten(filled)
-    assert {:ok, []} = NativeElixirPdfUtilities.Forms.fields(flattened)
-    assert {:ok, text} = NativeElixirPdfUtilities.Text.extract(flattened)
-    assert String.replace(text, ~r/\s+/, "") =~ "Changed"
-
-    assert {:ok, static} =
-             HtmlToPdf.render(source, page_size: {120, 90}, margin: 0, forms: :static)
-
-    assert {:ok, []} = NativeElixirPdfUtilities.Forms.fields(static)
   end
 end

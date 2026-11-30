@@ -4,6 +4,79 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.MathFontValidator
+  alias NativeElixirPdfUtilities.Validators.CssFontValidator
+
+  @doc "Prepares the declared Unicode repertoire without changing the physical face's PDF character map."
+  @spec prepare_face_coverage(map(), map()) :: {:ok, map()}
+  def prepare_face_coverage(parsed, config) do
+    case Map.get(config, :unicode_range) do
+      nil ->
+        {:ok, parsed}
+
+      ranges ->
+        reserve(:max_work, length(ranges) + map_size(parsed.cmap))
+
+        {_ranges, coverage} =
+          parsed.cmap
+          |> Enum.sort()
+          |> Enum.reduce({ranges, %{}}, fn {codepoint, glyph}, {ranges, coverage} ->
+            ranges = Enum.drop_while(ranges, fn {_first, last} -> last < codepoint end)
+
+            case ranges do
+              [{first, _last} | _] when first <= codepoint ->
+                {ranges, Map.put(coverage, codepoint, glyph)}
+
+              _ ->
+                {ranges, coverage}
+            end
+          end)
+
+        {:ok, Map.put(parsed, :unicode_cmap, coverage)}
+    end
+  end
+
+  @doc "Infers physical variation matching ranges for supplied fonts while retaining authored CSS face descriptor bounds."
+  @spec prepare_variation_matching(map(), map()) :: {:ok, map()}
+  def prepare_variation_matching(parsed, config) do
+    case {parsed, config} do
+      {%{variation_axes: _axes}, %{css_face: true}} ->
+        {:ok, parsed}
+
+      {%{variation_axes: axes}, config} ->
+        parsed =
+          Enum.reduce(axes, parsed, fn axis, parsed ->
+            case axis.tag do
+              "wght" ->
+                Map.put(
+                  parsed,
+                  :weight_range,
+                  Map.get(config, :weight_range, {axis.minimum, axis.maximum})
+                )
+
+              "wdth" ->
+                Map.put(
+                  parsed,
+                  :width_range,
+                  Map.get(config, :width_range, {axis.minimum, axis.maximum})
+                )
+
+              "ital" ->
+                Map.put(parsed, :variation_italic?, axis.minimum <= 0 and axis.maximum >= 1)
+
+              "slnt" ->
+                Map.put(parsed, :variation_oblique, {-axis.maximum, -axis.minimum})
+
+              _ ->
+                parsed
+            end
+          end)
+
+        {:ok, parsed}
+
+      _ ->
+        {:ok, parsed}
+    end
+  end
 
   @doc "Normalizes supported font options through the canonical font configuration rules."
   @spec prepare_options(term()) ::
@@ -33,7 +106,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
           {:ok, [map()]} | :error | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_configs(fonts) do
     with_budget(fn ->
-      case validate_font_list(fonts, :max_font_count) do
+      case validate_font_list(fonts, :max_entries) do
         :ok ->
           Enum.reduce_while(fonts, {:ok, []}, fn font, {:ok, prepared} ->
             case normalize_config(font) do
@@ -68,7 +141,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     with_budget(fn ->
       case family do
         families when is_list(families) and families != [] ->
-          with :ok <- validate_font_list(families, :max_font_candidates) do
+          with :ok <- validate_font_list(families, :max_entries) do
             Enum.reduce_while(families, {:ok, []}, fn family, {:ok, prepared} ->
               case prepare_family(family) do
                 {:ok, family} -> {:cont, {:ok, [family | prepared]}}
@@ -128,14 +201,51 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         data = Map.get(font, :data, Map.get(font, "data"))
         weight = Map.get(font, :weight, Map.get(font, "weight", 400))
         style = Map.get(font, :style, Map.get(font, "style", :normal))
+        collection_index = Map.get(font, :collection_index, Map.get(font, "collection_index", 0))
+        settings = Map.get(font, :variation_settings, Map.get(font, "variation_settings", %{}))
+        instance = Map.get(font, :named_instance, Map.get(font, "named_instance"))
 
-        with {:ok, family} <- prepare_family(family),
+        with true <- is_integer(collection_index) and collection_index >= 0,
+             true <- Map.get(font, :css_face, false) in [true, false],
+             {:ok, metrics} <-
+               NativeElixirPdfUtilities.Validators.FontMetricValidator.prepare_descriptors(font),
+             {:ok, defaults} <-
+               NativeElixirPdfUtilities.Validators.CssFontControlsValidator.prepare_defaults(font),
+             {:ok, variation_request} <-
+               NativeElixirPdfUtilities.Validators.FontVariationValidator.prepare_request(
+                 settings,
+                 instance
+               ),
+             {:ok, family} <- prepare_family(family),
              {:ok, source} <- normalize_font_source(path, data),
-             {:ok, weight} <- normalize_weight(weight),
-             {:ok, style} <- normalize_style(style) do
+             {:ok, properties} <-
+               CssFontValidator.prepare_face_properties(
+                 Map.merge(
+                   Map.take(font, [:width, :width_range, :weight_range, :oblique, :unicode_range]),
+                   %{weight: weight, style: style}
+                 )
+               ) do
           {:ok,
            source
-           |> Map.merge(%{family: family, weight: weight, style: style})}
+           |> Map.merge(properties)
+           |> Map.merge(metrics)
+           |> Map.merge(defaults)
+           |> Map.put(:family, family)
+           |> then(fn config ->
+             if collection_index == 0,
+               do: config,
+               else: Map.put(config, :collection_index, collection_index)
+           end)
+           |> Map.merge(Map.take(font, [:css_face]))
+           |> then(fn config ->
+             if variation_request.settings == %{} and variation_request.instance == nil,
+               do: config,
+               else:
+                 Map.merge(config, %{
+                   variation_settings: variation_request.settings,
+                   named_instance: variation_request.instance
+                 })
+           end)}
         else
           _ -> :error
         end
@@ -156,7 +266,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
             {:ok, %{data: [data]}}
 
           candidates when is_list(candidates) ->
-            case validate_font_list(candidates, :max_font_candidates) == :ok and candidates != [] and
+            case validate_font_list(candidates, :max_entries) == :ok and candidates != [] and
                    Enum.all?(candidates, &(is_binary(&1) and byte_size(&1) > 0)) do
               true -> {:ok, %{data: candidates}}
               false -> :error
@@ -180,7 +290,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         end
 
       paths when is_list(paths) ->
-        case validate_font_list(paths, :max_font_candidates) == :ok and paths != [] and
+        case validate_font_list(paths, :max_entries) == :ok and paths != [] and
                Enum.all?(paths, &(is_binary(&1) and String.trim(&1) != "")) do
           true -> {:ok, Enum.map(paths, &String.trim/1)}
           false -> :error
@@ -188,38 +298,6 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
 
       _ ->
         :error
-    end
-  end
-
-  defp normalize_weight(weight) do
-    case weight do
-      weight when is_number(weight) and weight >= 100 and weight <= 900 ->
-        {:ok, weight}
-
-      "normal" ->
-        {:ok, 400}
-
-      "bold" ->
-        {:ok, 700}
-
-      weight when is_binary(weight) ->
-        case Integer.parse(String.trim(weight)) do
-          {weight, ""} when weight >= 100 and weight <= 900 -> {:ok, weight}
-          _ -> :error
-        end
-
-      _ ->
-        :error
-    end
-  end
-
-  defp normalize_style(style) do
-    case style do
-      :normal -> {:ok, :normal}
-      :italic -> {:ok, :italic}
-      "normal" -> {:ok, :normal}
-      "italic" -> {:ok, :italic}
-      _ -> :error
     end
   end
 
@@ -364,32 +442,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
               with {:ok, _font} <- memo({:validated_ttf, data}, fn -> prepare_ttf(data) end),
                    {:ok, tables} <- table_directory(data),
                    {:ok, names} <- table(data, tables, "name"),
-                   <<format::16, count::16, storage::16, _::binary>> <- names,
-                   true <-
-                     format in [0, 1] and count > 0 and storage >= 6 + count * 12 and
-                       storage <= byte_size(names) do
-                reserve(:max_font_math_work, count)
-
-                records =
-                  for index <- 0..(count - 1),
-                      <<platform::16, encoding::16, language::16, name_id::16, length::16,
-                        offset::16>> = binary_part(names, 6 + index * 12, 12),
-                      name_id in [1, 16],
-                      storage + offset + length <= byte_size(names) do
-                    unicode? = platform == 0 or (platform == 3 and encoding in [0, 1])
-                    mac? = platform == 1 and encoding == 0
-
-                    %{
-                      id: name_id,
-                      unicode?: unicode?,
-                      mac?: mac?,
-                      english?:
-                        (platform == 3 and language == 0x0409) or (mac? and language == 0),
-                      offset: storage + offset,
-                      length: length
-                    }
-                  end
-
+                   {:ok, records} <- font_name_records(names, [1, 16]) do
                 identity = :crypto.hash(:sha256, names)
 
                 decode = fn record ->
@@ -449,12 +502,62 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     end)
   end
 
+  @doc "Reads admitted localized name strings using the shared Unicode and MacRoman font-name decoder."
+  @spec prepare_name_strings(binary(), non_neg_integer()) :: {:ok, [String.t()]} | :error
+  def prepare_name_strings(data, name_id) do
+    with_budget(fn ->
+      with {:ok, tables} <- table_directory(data),
+           {:ok, names} <- table(data, tables, "name"),
+           {:ok, records} <- font_name_records(names, [name_id]) do
+        identity = :crypto.hash(:sha256, names)
+
+        {:ok,
+         records
+         |> Enum.map(&decode_family_record(names, identity, &1))
+         |> Enum.filter(&(is_binary(&1) and &1 != ""))
+         |> Enum.uniq()}
+      end
+    end)
+  end
+
+  defp font_name_records(names, ids) do
+    with <<format::16, count::16, storage::16, _::binary>> <- names,
+         true <-
+           format in [0, 1] and count > 0 and storage >= 6 + count * 12 and
+             storage <= byte_size(names) do
+      reserve(:max_work, count)
+
+      records =
+        for index <- 0..(count - 1),
+            <<platform::16, encoding::16, language::16, name_id::16, length::16, offset::16>> =
+              binary_part(names, 6 + index * 12, 12),
+            name_id in ids,
+            storage + offset + length <= byte_size(names) do
+          unicode? = platform == 0 or (platform == 3 and encoding in [0, 1])
+          mac? = platform == 1 and encoding == 0
+
+          %{
+            id: name_id,
+            unicode?: unicode?,
+            mac?: mac?,
+            english?: (platform == 3 and language == 0x0409) or (mac? and language == 0),
+            offset: storage + offset,
+            length: length
+          }
+        end
+
+      {:ok, Enum.filter(records, &(&1.unicode? or &1.mac?))}
+    else
+      _ -> :error
+    end
+  end
+
   # Name records can alias the same bytes. Decode only candidates needed by
   # the selection policy and reserve conservative UTF-8 expansion before work.
   defp decode_family_record(names, identity, record) do
     memo({:family_string, identity, record.unicode?, record.offset, record.length}, fn ->
-      reserve(:max_font_math_work, record.length)
-      reserve(:max_font_name_bytes, record.length * if(record.unicode?, do: 2, else: 3))
+      reserve(:max_work, record.length)
+      reserve(:max_decoded_bytes, record.length * if(record.unicode?, do: 2, else: 3))
       bytes = binary_part(names, record.offset, record.length)
 
       if record.unicode? do
@@ -496,7 +599,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
              {:ok, _},
              NativeElixirPdfUtilities.Validators.CollectionValidator.bounded_length(
                faces,
-               Limits.get(:max_font_count)
+               Limits.get(:max_entries)
              )
            ) and
              Enum.all?(faces, fn face ->
@@ -651,7 +754,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         %{type: :embedded, id: id, data: data, widths: widths}
         when is_binary(data) and is_list(widths) ->
           with :ok <- MathFontValidator.validate_pair_request(length(widths), pairs, script) do
-            reserve(:max_font_math_work, length(pairs))
+            reserve(:max_work, length(pairs))
 
             fingerprint = :crypto.hash(:sha256, data)
             reserve_source_fingerprint(fingerprint, byte_size(data))
@@ -704,24 +807,27 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
 
     case Process.get(key) do
       nil ->
-        {:garbage_collection, flags} = Process.info(self(), :garbage_collection)
-        previous_binary_floor = Keyword.fetch!(flags, :min_bin_vheap_size)
+        NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.with_budget(fn ->
+          {:garbage_collection, flags} = Process.info(self(), :garbage_collection)
+          previous_binary_floor = Keyword.fetch!(flags, :min_bin_vheap_size)
 
-        Process.put(key, %{
-          budget_id: make_ref(),
-          sources: MapSet.new(),
-          faces: MapSet.new(),
-          memo: %{}
-        })
+          Process.put(key, %{
+            budget_id: make_ref(),
+            sources: MapSet.new(),
+            admitted_sources: %{},
+            faces: MapSet.new(),
+            memo: %{}
+          })
 
-        try do
-          fun.()
-        catch
-          {:font_resource_limit, error} -> error
-        after
-          :erlang.process_flag(:min_bin_vheap_size, previous_binary_floor)
-          Process.delete(key)
-        end
+          try do
+            fun.()
+          catch
+            {:font_resource_limit, error} -> error
+          after
+            :erlang.process_flag(:min_bin_vheap_size, previous_binary_floor)
+            Process.delete(key)
+          end
+        end)
 
       _ ->
         fun.()
@@ -750,7 +856,9 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     try do
       result =
         try do
-          with_budget(loader)
+          NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.with_budget(fn ->
+            with_budget(loader)
+          end)
         catch
           {:font_resource_limit, error} -> error
         end
@@ -765,17 +873,21 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @doc false
   @spec reserve(Limits.key(), non_neg_integer()) :: :ok
   def reserve(limit, amount) do
-    key = {__MODULE__, :budget}
-    budget = Process.get(key)
+    case NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(limit, amount, :font,
+           operation: :load_registry,
+           module: __MODULE__
+         ) do
+      :ok -> :ok
+      error -> throw({:font_resource_limit, error})
+    end
 
-    used =
-      case budget do
-        %{^limit => used} -> used + amount
-        _ -> amount
-      end
+    # Source bytes also size the font scope's binary heap floor. All resource
+    # enforcement and parser-receipt counters belong to the operation ledger.
+    if limit == :max_input_bytes do
+      key = {__MODULE__, :budget}
+      Process.put(key, Map.update(Process.get(key), :max_input_bytes, amount, &(&1 + amount)))
+    end
 
-    check(limit, used)
-    Process.put(key, Map.put(budget, limit, used))
     :ok
   end
 
@@ -803,9 +915,26 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @doc false
   @spec read_limit() :: pos_integer()
   def read_limit do
-    used = source_bytes()
-    check(:max_aggregate_font_source_bytes, used + 1)
-    min(Limits.get(:max_font_source_bytes), Limits.get(:max_aggregate_font_source_bytes) - used)
+    remaining =
+      min(
+        Limits.get(:max_input_bytes) - source_bytes(),
+        NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.remaining(:max_input_bytes)
+      )
+
+    if remaining <= 0 do
+      throw(
+        {:font_resource_limit,
+         Diagnostics.error(
+           :font,
+           :resource_limit_exceeded,
+           "font source exceeds remaining max_input_bytes",
+           operation: :load_registry,
+           module: __MODULE__
+         )}
+      )
+    end
+
+    remaining
   end
 
   @doc "Returns cumulative checked source bytes in the current font scope, or zero outside one."
@@ -813,7 +942,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   def source_bytes do
     case Process.get({__MODULE__, :budget}) do
       nil -> 0
-      budget -> Map.get(budget, :max_aggregate_font_source_bytes, 0)
+      budget -> Map.get(budget, :max_input_bytes, 0)
     end
   end
 
@@ -839,9 +968,20 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   def reserve_face(font) do
     key = {__MODULE__, :budget}
     budget = Process.get(key)
-    identity = {font.family, font.weight, font.style}
+
+    identity =
+      {font.family, font.weight, font.style,
+       Map.take(font, [
+         :weight_range,
+         :width,
+         :width_range,
+         :oblique,
+         :unicode_range,
+         :collection_index
+       ])}
+
     faces = MapSet.put(budget.faces, identity)
-    check(:max_font_count, MapSet.size(faces))
+    check(:max_entries, MapSet.size(faces))
     Process.put(key, %{budget | faces: faces})
     :ok
   end
@@ -850,20 +990,38 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @spec reserve_source(binary()) :: :ok
   @spec reserve_source(binary(), binary() | nil) :: :ok
   def reserve_source(data, cached_fingerprint \\ nil) do
-    check(:max_font_source_bytes, byte_size(data))
+    check(:max_input_bytes, byte_size(data))
 
     # Cache-owned fingerprints describe these immutable bytes. Retain the
     # admission by exact payload so later stages need no additional SHA pass.
     memo({:source_admission, data}, fn ->
       fingerprint = cached_fingerprint || :crypto.hash(:sha256, data)
-      reserve_source_fingerprint(fingerprint, byte_size(data))
+      size = byte_size(data)
+      reserve_source_fingerprint(fingerprint, size)
+      key = {__MODULE__, :budget}
+      budget = Process.get(key)
+
+      sources =
+        Map.update(
+          budget.admitted_sources,
+          size,
+          %{fingerprint => data},
+          &Map.put(&1, fingerprint, data)
+        )
+
+      Process.put(key, %{budget | admitted_sources: sources})
+      :ok
     end)
   end
+
+  @doc "Previously admitted font bytes indexed by byte length and content fingerprint."
+  @spec admitted_sources() :: map()
+  def admitted_sources, do: Process.get({__MODULE__, :budget}).admitted_sources
 
   @doc false
   @spec reserve_source_fingerprint(binary(), non_neg_integer()) :: :ok
   def reserve_source_fingerprint(identity, source_bytes) do
-    check(:max_font_source_bytes, source_bytes)
+    check(:max_input_bytes, source_bytes)
     key = {__MODULE__, :budget}
     budget = Process.get(key)
 
@@ -872,7 +1030,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         :ok
 
       false ->
-        reserve(:max_aggregate_font_source_bytes, source_bytes)
+        reserve(:max_input_bytes, source_bytes)
         Process.put(key, %{Process.get(key) | sources: MapSet.put(budget.sources, identity)})
 
         # Font bytes stay referenced by this scope's parse memo and registries.
@@ -891,7 +1049,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @spec memo(term(), (-> result)) :: result when result: term()
   def memo(identity, loader) do
     key = {__MODULE__, :budget}
-    budget = Process.get(key)
+    budget = :erlang.get(key)
 
     case Map.fetch(budget.memo, identity) do
       {:ok, result} ->
@@ -899,8 +1057,8 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
 
       :error ->
         result = loader.()
-        budget = Process.get(key)
-        Process.put(key, %{budget | memo: Map.put(budget.memo, identity, result)})
+        budget = :erlang.get(key)
+        :erlang.put(key, %{budget | memo: Map.put(budget.memo, identity, result)})
         result
     end
   end
@@ -909,12 +1067,12 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @spec source_result(term()) :: term()
   def source_result(result) do
     case result do
-      {:error, {:resource_limit_exceeded, diagnostic}} ->
+      {:error, {:resource_limit_exceeded, %{stage: :file} = diagnostic}} ->
         diagnostic = %{
           diagnostic
           | stage: :font,
             message:
-              "font source exceeds max_font_source_bytes or remaining max_aggregate_font_source_bytes: " <>
+              "font source exceeds remaining max_input_bytes: " <>
                 diagnostic.message
         }
 
@@ -940,19 +1098,27 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     :erts_debug.flat_size(term) * :erlang.system_info(:wordsize) + :erlang.external_size(term)
   end
 
+  @doc "Admits one cache entry before its value is copied into the shared cache process."
+  @spec cache_entry_size(tuple()) :: non_neg_integer() | nil
+  def cache_entry_size(entry) do
+    bytes = cache_bytes(entry)
+    if bytes <= Limits.get(:max_cache_bytes), do: bytes
+  end
+
   @doc false
-  @spec cache_evictions([tuple()], pos_integer(), Limits.key()) :: [term()]
+  @spec cache_evictions([{term(), non_neg_integer(), integer()}], pos_integer(), Limits.key()) ::
+          [term()]
   def cache_evictions(entries, maximum_entries, byte_limit) do
-    # Both cache formats put the insertion sequence last and their key first.
+    maximum_bytes = Limits.get(byte_limit)
+
     {_retained, _bytes, evicted} =
       entries
-      |> Enum.sort_by(&elem(&1, tuple_size(&1) - 1), :desc)
-      |> Enum.reduce({0, 0, []}, fn entry, {count, bytes, evicted} ->
-        size = cache_bytes(entry)
-
-        case count < maximum_entries and bytes + size <= Limits.get(byte_limit) do
-          true -> {count + 1, bytes + size, evicted}
-          false -> {count, bytes, [elem(entry, 0) | evicted]}
+      |> Enum.sort_by(&elem(&1, 2), :desc)
+      |> Enum.reduce({0, 0, []}, fn {key, size, _sequence}, {count, bytes, evicted} ->
+        if count < maximum_entries and bytes + size <= maximum_bytes do
+          {count + 1, bytes + size, evicted}
+        else
+          {count, bytes, [key | evicted]}
         end
       end)
 
@@ -979,7 +1145,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
           | :error
           | {:error, {:resource_limit_exceeded, Diagnostics.diagnostic()}}
   def prepare_cmap(cmap, glyph_count) do
-    limit = Limits.get(:max_font_cmap_work)
+    limit = Limits.get(:max_work)
 
     case is_integer(glyph_count) and glyph_count > 0 and glyph_count <= 65_536 do
       false ->
@@ -1032,7 +1198,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
   @spec prepare_kerning(binary(), pos_integer()) ::
           {:ok, map()} | :error | {:error, {:resource_limit_exceeded, Diagnostics.diagnostic()}}
   def prepare_kerning(data, glyph_count) do
-    limit = Limits.get(:max_font_kerning_pairs)
+    limit = Limits.get(:max_work)
 
     case data do
       <<0::16, count::16, subtables::binary>> when count <= limit ->
@@ -1119,7 +1285,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     Diagnostics.error(
       :limits,
       :resource_limit_exceeded,
-      "font kerning-pair work exceeds the limit",
+      "font kerning-pair work exceeds max_work",
       operation: :load_registry,
       module: NativeElixirPdfUtilities.HtmlToPdf.Font,
       source: "kern"
@@ -1130,7 +1296,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     Diagnostics.error(
       :limits,
       :resource_limit_exceeded,
-      "font character-map work exceeds the limit",
+      "font character-map work exceeds max_work",
       operation: :load_registry,
       module: NativeElixirPdfUtilities.HtmlToPdf.Font
     )
@@ -1338,6 +1504,41 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
             nil
         end
 
+      script_metrics =
+        case table(data, tables, "OS/2") do
+          {:ok, os2} ->
+            for {name, offset} <- [subscript: 10, superscript: 18], into: %{} do
+              {name,
+               with {:ok, x_size} <- read_i16(os2, offset),
+                    {:ok, y_size} <- read_i16(os2, offset + 2),
+                    {:ok, x_offset} <- read_i16(os2, offset + 4),
+                    {:ok, y_offset} <- read_i16(os2, offset + 6),
+                    true <- x_size > 0 and y_size > 0 do
+                 %{x_size: x_size, y_size: y_size, x_offset: x_offset, y_offset: y_offset}
+               else
+                 _ -> nil
+               end}
+            end
+
+          :error ->
+            %{subscript: nil, superscript: nil}
+        end
+
+      aspect_metrics =
+        case table(data, tables, "OS/2") do
+          {:ok, os2} ->
+            for {name, offset} <- [x_height: 86, cap_height: 88], into: %{} do
+              {name,
+               case read_i16(os2, offset) do
+                 {:ok, value} when value > 0 -> value
+                 _ -> nil
+               end}
+            end
+
+          :error ->
+            %{x_height: nil, cap_height: nil}
+        end
+
       max_width =
         case table(data, tables, "hhea") do
           {:ok, hhea} ->
@@ -1357,7 +1558,11 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
          strike: strike,
          average_width: average_width,
          typographic_height: typographic_height,
-         max_width: max_width
+         max_width: max_width,
+         x_height: aspect_metrics.x_height,
+         cap_height: aspect_metrics.cap_height,
+         subscript: script_metrics.subscript,
+         superscript: script_metrics.superscript
        }}
     end
   end
@@ -1377,8 +1582,8 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     prepare_text_ink_geometry(box, :rectangle)
   end
 
-  # Both callers use the same glyph and outline authority. The existing vertical
-  # measurement avoids allocating advances when horizontal geometry is not needed.
+  # Measurement and painting consume the same visual glyph plan. Explicit
+  # Math/selected glyphs already have their positions and must not be reshaped.
   defp prepare_text_ink_geometry(box, geometry) do
     with_budget(fn ->
       case box do
@@ -1390,124 +1595,131 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         }
         when is_binary(text) and is_integer(units) and units > 0 and is_map(cmap) and
                is_number(size) and size >= 0 and is_number(baseline) ->
-          check(:max_rendered_text_bytes, byte_size(text))
-          reserve(:max_font_math_work, byte_size(text))
+          check(:max_output_bytes, byte_size(text))
+          reserve(:max_work, byte_size(text))
 
           with true <- String.valid?(text),
                {:ok, bounds} <- prepare_glyph_bounds(font) do
-            selected_text =
-              if Map.has_key?(box, :glyph_ids),
-                do: text,
-                else:
-                  NativeElixirPdfUtilities.HtmlToPdf.Font.shape_ligatures(
-                    text,
-                    font,
-                    Map.get(box, :letter_spacing, 0.0)
-                  )
-
-            ids =
-              Map.get(
-                box,
-                :glyph_ids,
-                Enum.map(String.to_charlist(selected_text), &Map.get(cmap, &1, 0))
-              )
+            explicit? = Map.has_key?(box, :glyph_ids)
+            ids = Map.get(box, :glyph_ids, [])
 
             selected? =
-              valid_text_glyph_selection?(
-                ids,
-                tuple_size(bounds),
-                length(String.codepoints(selected_text))
-              )
+              not explicit? or
+                valid_text_glyph_selection?(
+                  ids,
+                  tuple_size(bounds),
+                  length(String.codepoints(text))
+                )
 
             widths =
-              if geometry == :rectangle and selected? and ids != [] and
-                   is_list(Map.get(font, :widths)),
+              if explicit? and selected? and ids != [] and is_list(Map.get(font, :widths)) and
+                   font.widths != [],
                  do: NativeElixirPdfUtilities.HtmlToPdf.Font.glyph_widths(font, Enum.max(ids)),
                  else: {}
 
             valid? =
               selected? and
-                (geometry != :rectangle or
-                   Enum.all?(ids, &(&1 < tuple_size(widths)))) and
-                size <= Limits.get(:max_css_numeric_magnitude) and
-                abs(baseline) <= Limits.get(:max_pdf_numeric_magnitude) and
+                (not explicit? or Enum.all?(ids, &(&1 < tuple_size(widths)))) and
+                (geometry != :rectangle or (is_list(Map.get(font, :widths)) and font.widths != [])) and
+                size <= Limits.get(:max_numeric_magnitude) and
+                abs(baseline) <= Limits.get(:max_numeric_magnitude) and
                 (geometry == :vertical or
                    (is_number(Map.get(box, :x)) and
-                      abs(box.x) <= Limits.get(:max_pdf_numeric_magnitude) and
-                      is_number(Map.get(box, :letter_spacing, 0.0)) and
-                      abs(Map.get(box, :letter_spacing, 0.0)) <=
-                        Limits.get(:max_css_numeric_magnitude)))
+                      abs(box.x) <= Limits.get(:max_numeric_magnitude))) and
+                match?(
+                  {:ok, _},
+                  NativeElixirPdfUtilities.Validators.HtmlValidator.normalize_geometry_number(
+                    Map.get(box, :letter_spacing, 0.0)
+                  )
+                ) and
+                NativeElixirPdfUtilities.Validators.TextBidiValidator.valid_paint?(box) and
+                NativeElixirPdfUtilities.Validators.CssTextSpacingValidator.valid_paint?(box) and
+                NativeElixirPdfUtilities.Validators.CssWritingModeValidator.valid_paint?(box)
 
             if valid? do
-              ink = ids |> Enum.map(&elem(bounds, &1)) |> Enum.reject(&(&1 == {0, 0, 0, 0}))
+              points =
+                if explicit? do
+                  scale = NativeElixirPdfUtilities.HtmlToPdf.Font.used_size(font, size) / units
+                  offset = NativeElixirPdfUtilities.HtmlToPdf.Font.baseline_offset(font, size)
 
-              case ink do
-                [] ->
-                  {:ok, nil}
+                  {a, b, c, d} =
+                    NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry.glyph_basis(box)
 
-                _ ->
-                  minimum = Enum.min(Enum.map(ink, &elem(&1, 1))) * size / units + baseline
-                  maximum = Enum.max(Enum.map(ink, &elem(&1, 3))) * size / units + baseline
+                  {points, _cursor} =
+                    Enum.map_reduce(ids, 0.0, fn id, cursor ->
+                      reserve(:max_work, 1)
+                      outline = elem(bounds, id)
+                      {left, bottom, right, top} = outline
 
-                  case geometry do
-                    :vertical ->
-                      {:ok, {maximum, minimum}}
+                      points =
+                        if outline == {0, 0, 0, 0},
+                          do: [],
+                          else:
+                            Enum.map(
+                              [{left, bottom}, {right, bottom}, {right, top}, {left, top}],
+                              fn {x, y} ->
+                                {Map.get(box, :x, 0.0) + a * cursor + scale * (a * x + c * y),
+                                 baseline + offset + b * cursor + scale * (b * x + d * y)}
+                              end
+                            )
 
-                    :rectangle ->
-                      reserve(:max_font_math_work, 2 * length(ids))
+                      {points,
+                       cursor + elem(widths, id) * scale + Map.get(box, :letter_spacing, 0.0)}
+                    end)
 
-                      scale = size / units
-                      spacing = Map.get(box, :letter_spacing, 0.0)
-                      explicit? = Map.has_key?(box, :glyph_ids)
+                  {:ok, List.flatten(points)}
+                else
+                  piece = %{
+                    text: text,
+                    box: box,
+                    style: %{
+                      font_face: font,
+                      font_size: size,
+                      letter_spacing: Map.get(box, :letter_spacing, 0.0),
+                      word_spacing: Map.get(box, :word_spacing, 0.0)
+                    }
+                  }
 
-                      {_cursor, _previous, left, right} =
-                        Enum.reduce(ids, {box.x, nil, nil, nil}, fn id,
-                                                                    {cursor, previous, left,
-                                                                     right} ->
-                          adjustment =
-                            if explicit?,
-                              do: 0,
-                              else: Map.get(Map.get(font, :kerning, %{}), {previous, id}, 0)
+                  with {:ok, ink} <-
+                         NativeElixirPdfUtilities.HtmlToPdf.TextInk.measure([piece], false) do
+                    {a, b, c, d} = Map.get(box, :glyph_basis, {1, 0, 0, 1})
+                    offset = NativeElixirPdfUtilities.HtmlToPdf.Font.baseline_offset(font, size)
 
-                          cursor = cursor + adjustment * scale
-                          outline = elem(bounds, id)
-
-                          {left, right} =
-                            case outline do
-                              {0, 0, 0, 0} ->
-                                {left, right}
-
-                              {xmin, _ymin, xmax, _ymax} ->
-                                glyph_left = cursor + xmin * scale
-                                glyph_right = cursor + xmax * scale
-
-                                {if(left == nil, do: glyph_left, else: min(left, glyph_left)),
-                                 if(right == nil, do: glyph_right, else: max(right, glyph_right))}
-                            end
-
-                          # Canonical hmtx preparation expands the final advance
-                          # through glyph_count; selection validation above also
-                          # rejects incomplete caller metric descriptors.
-                          advance = elem(widths, id)
-                          {cursor + advance * scale + spacing, id, left, right}
-                        end)
-
-                      if Enum.all?(
-                           [left, minimum, right, maximum],
-                           &(abs(&1) <= Limits.get(:max_pdf_numeric_magnitude))
-                         ) do
-                        {:ok, {left, minimum, right, maximum}}
-                      else
-                        Diagnostics.error(
-                          :font,
-                          :resource_limit_exceeded,
-                          "text ink rectangle exceeds max_pdf_numeric_magnitude; reduce text size or spacing",
-                          operation: :measure_child,
-                          module: __MODULE__,
-                          source: text
-                        )
-                      end
+                    {:ok,
+                     Enum.map(ink.points, fn {x, y} ->
+                       {Map.get(box, :x, 0.0) + a * x + c * (y - offset),
+                        baseline + offset + b * x + d * (y - offset)}
+                     end)}
                   end
+                end
+
+              with {:ok, points} <- points do
+                case points do
+                  [] ->
+                    {:ok, nil}
+
+                  _ ->
+                    {left, bottom, right, top} =
+                      NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry.bounds([points])
+
+                    if Enum.all?(
+                         [left, bottom, right, top],
+                         &(abs(&1) <= Limits.get(:max_numeric_magnitude))
+                       ) do
+                      if geometry == :vertical,
+                        do: {:ok, {top, bottom}},
+                        else: {:ok, {left, bottom, right, top}}
+                    else
+                      Diagnostics.error(
+                        :font,
+                        :resource_limit_exceeded,
+                        "text ink rectangle exceeds max_numeric_magnitude; reduce text size or spacing",
+                        operation: :measure_child,
+                        module: __MODULE__,
+                        source: text
+                      )
+                    end
+                end
               end
             else
               Diagnostics.error(
@@ -1550,7 +1762,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
         remaining == 0
 
       [id | tail] ->
-        reserve(:max_font_math_work, 1)
+        reserve(:max_work, 1)
 
         is_integer(id) and id > 0 and id < glyph_count and remaining > 0 and
           valid_text_glyph_selection?(tail, glyph_count, remaining - 1)
@@ -1571,9 +1783,31 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
             loader = fn ->
               reserve_source(data)
 
-              NativeElixirPdfUtilities.Validators.TrueTypeSubsetValidator.prepare_glyph_bounds(
-                data
-              )
+              case data do
+                <<"OTTO", _::binary>> ->
+                  case prepare_ttf(data) do
+                    {:ok, %{cff: cff}} ->
+                      {:ok, cff.glyph_bounds}
+
+                    {:error, _} = error ->
+                      error
+
+                    _ ->
+                      Diagnostics.error(
+                        :font,
+                        :invalid_font,
+                        "CFF font is missing required OpenType metrics",
+                        operation: :glyph_bounds,
+                        module: __MODULE__,
+                        source: "OpenType CFF"
+                      )
+                  end
+
+                _ ->
+                  NativeElixirPdfUtilities.Validators.TrueTypeSubsetValidator.prepare_glyph_bounds(
+                    data
+                  )
+              end
             end
 
             {cached_data, result} = memo({:glyph_bounds, id}, fn -> {data, loader.()} end)
@@ -1585,7 +1819,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
             Diagnostics.error(
               :font,
               :invalid_document,
-              "glyph bounds require an embedded TrueType font",
+              "glyph bounds require an embedded outline font",
               module: __MODULE__,
               operation: :glyph_bounds
             )
@@ -1658,7 +1892,78 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     end
   end
 
-  @doc false
+  @doc "Instantiates supported variation sources before the common static sfnt admission."
+  @spec prepare_font_source(term()) :: {:ok, binary(), map()} | {:error, {atom(), map()}} | :error
+  def prepare_font_source(data) do
+    with {:ok, tables} <- table_directory(data),
+         {:ok, bytes, metadata} <-
+           (cond do
+              Map.has_key?(tables, "fvar") or Map.has_key?(tables, "CFF2") ->
+                NativeElixirPdfUtilities.Validators.FontVariationValidator.prepare(data)
+
+              not Map.has_key?(tables, "glyf") and not Map.has_key?(tables, "CFF ") and
+                  (Map.has_key?(tables, "sbix") or Map.has_key?(tables, "CBDT")) ->
+                with {:ok, bytes} <-
+                       NativeElixirPdfUtilities.Validators.BitmapFontValidator.prepare_source(
+                         data
+                       ),
+                     do: {:ok, bytes, %{bitmap_only?: true}}
+
+              true ->
+                {:ok, data, %{}}
+            end),
+         {:ok, parsed} <- prepare_ttf(bytes) do
+      {:ok, bytes, Map.merge(parsed, metadata)}
+    end
+  end
+
+  @doc "Prepares a selected variable instance while retaining the source face's configuration and identity."
+  @spec prepare_font_instance(term(), term(), term()) :: {:ok, map()} | {:error, {atom(), map()}}
+  def prepare_font_instance(font, settings, named_instance) do
+    with_budget(fn ->
+      case font do
+        %{type: :embedded, data: data, family: family} when is_binary(data) ->
+          source = Map.get(font, :variation_source, data)
+
+          # Only physical instance data is shared. CSS faces using the same
+          # source can declare different Unicode ranges and metric overrides.
+          with {:ok, physical} <-
+                 memo({:selected_instance, source, settings, named_instance, family}, fn ->
+                   instance_attributes(source, settings, named_instance, family)
+                 end) do
+            {:ok, font |> Map.drop([:cff, :outline_format]) |> Map.merge(physical)}
+          end
+
+        _ ->
+          Diagnostics.error(
+            :font,
+            :invalid_font,
+            "font instance selection requires an embedded sfnt face",
+            module: __MODULE__,
+            operation: :instantiate_font
+          )
+      end
+    end)
+  end
+
+  defp instance_attributes(source, settings, named_instance, family) do
+    with {:ok, bytes, metadata} <-
+           NativeElixirPdfUtilities.Validators.FontVariationValidator.prepare(
+             source,
+             settings,
+             named_instance
+           ),
+         {:ok, parsed} <- prepare_ttf(bytes) do
+      hash = NativeElixirPdfUtilities.HtmlToPdf.FontCache.identity(family, bytes)
+
+      {:ok,
+       parsed
+       |> Map.merge(metadata)
+       |> Map.merge(%{data: bytes, id: hash, pdf_name: "Instance-" <> hash})}
+    end
+  end
+
+  @doc "Parses static TrueType and CFF OpenType metrics, character maps and embedding permissions."
   @spec prepare_ttf(term()) ::
           {:ok, map()} | :error | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_ttf(data) do
@@ -1684,7 +1989,9 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
                  glyph_count
                ),
              {:ok, embedding_flags} <- font_embedding_flags(data, tables),
-             {:ok, ligatures} <- prepare_latin_ligatures(data, tables, glyph_count, cmap) do
+             {:ok, ligatures} <- prepare_latin_ligatures(data, tables, glyph_count, cmap),
+             {:ok, outline} <-
+               prepare_outline_format(data, tables, maxp, glyph_count, units_per_em) do
           {:ok,
            %{
              units_per_em: units_per_em,
@@ -1699,11 +2006,50 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
              bbox: bbox,
              embedding_flags: embedding_flags,
              variable_font?: Map.has_key?(tables, "fvar")
-           }}
+           }
+           |> Map.merge(outline)
+           |> then(fn face ->
+             tags = Enum.filter(["sbix", "CBDT", "COLR", "SVG "], &Map.has_key?(tables, &1))
+             if tags == [], do: face, else: Map.put(face, :color_tables, tags)
+           end)}
         end
 
       _ ->
         :error
+    end
+  end
+
+  defp prepare_outline_format(data, tables, maxp, glyph_count, units) do
+    case data do
+      <<"OTTO", _::binary>> ->
+        with true <-
+               maxp == <<0x0000_5000::32, glyph_count::16>> and not Map.has_key?(tables, "glyf") and
+                 not Map.has_key?(tables, "loca"),
+             {:ok, cff} <- table(data, tables, "CFF "),
+             {:ok, face} <-
+               NativeElixirPdfUtilities.Validators.CffCharstringValidator.prepare_metrics(
+                 cff,
+                 glyph_count,
+                 units
+               ) do
+          {:ok, %{outline_format: :cff, cff: face}}
+        else
+          {:error, _} = error ->
+            error
+
+          _ ->
+            Diagnostics.error(
+              :font,
+              :invalid_font,
+              "CFF OpenType requires a CFF 1 table, maxp 0.5 and no TrueType outline tables",
+              module: __MODULE__,
+              operation: :prepare_cff_source,
+              source: "OpenType CFF"
+            )
+        end
+
+      _ ->
+        {:ok, %{}}
     end
   end
 
@@ -1748,14 +2094,14 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
     end
   end
 
-  @doc "Admits one standalone TrueType directory for loading, metrics and subsetting. This library requires unique tags and validates every range, including opaque custom tables."
+  @doc "Admits one standalone TrueType or CFF OpenType directory for loading, metrics and subsetting. This library requires unique tags and validates every range, including opaque custom tables."
   @spec prepare_table_directory(term()) ::
           {:ok, non_neg_integer(), %{binary() => {non_neg_integer(), non_neg_integer()}}}
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_table_directory(data) do
     case data do
       <<scaler::32, count::16, _search::16, _selector::16, _shift::16, rest::binary>>
-      when scaler in [0x0001_0000, 0x7472_7565] and count > 0 and
+      when scaler in [0x0001_0000, 0x7472_7565, 0x4F54_544F] and count > 0 and
              byte_size(rest) >= count * 16 ->
         directory_bytes = 12 + count * 16
 
@@ -1910,6 +2256,105 @@ defmodule NativeElixirPdfUtilities.Validators.FontValidator do
 
       false ->
         :error
+    end
+  end
+
+  @doc "Admits selected embedded-font metrics and the work needed to validate their kerning records."
+  @spec validate_embedded_face(term()) ::
+          :ok | :error | {:error, {atom(), Diagnostics.diagnostic()}}
+  def validate_embedded_face(face) do
+    with_budget(fn ->
+      # Shaping and each form appearance can share one physical face while
+      # carrying different language or paint metadata. Reuse its admission
+      # only when every metric consumed by this validator remains identical.
+      metrics =
+        if is_map(face),
+          do:
+            Map.take(face, [
+              :data,
+              :pdf_name,
+              :units_per_em,
+              :widths,
+              :default_width,
+              :cmap,
+              :ascent,
+              :descent,
+              :bbox,
+              :kerning
+            ]),
+          else: face
+
+      validate = fn ->
+        kerning = if is_map(face), do: Map.get(face, :kerning, %{}), else: nil
+        work = if is_map(kerning), do: map_size(kerning), else: 0
+
+        with :ok <-
+               NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
+                 :max_work,
+                 work,
+                 :font,
+                 module: __MODULE__,
+                 operation: :validate_font
+               ) do
+          if valid_embedded_face?(face), do: :ok, else: :error
+        end
+      end
+
+      id = if is_map(face), do: Map.get(face, :id)
+      {previous, result} = memo({:embedded_face, id}, fn -> {metrics, validate.()} end)
+      if previous == metrics, do: result, else: validate.()
+    end)
+  end
+
+  defp valid_embedded_face?(face) do
+    case face do
+      %{
+        data: data,
+        pdf_name: pdf_name,
+        units_per_em: units_per_em,
+        widths: widths,
+        default_width: default_width,
+        cmap: cmap,
+        ascent: ascent,
+        descent: descent,
+        bbox: {x_min, y_min, x_max, y_max}
+      }
+      when is_binary(data) and is_binary(pdf_name) and is_integer(units_per_em) and
+             units_per_em > 0 and is_list(widths) and is_integer(default_width) and
+             default_width >= 0 and is_map(cmap) and is_integer(ascent) and
+             is_integer(descent) and is_integer(x_min) and is_integer(y_min) and
+             is_integer(x_max) and is_integer(y_max) ->
+        valid_kerning?(Map.get(face, :kerning, %{}), length(widths)) and
+          Regex.match?(~r/\A[A-Za-z0-9_.+-]+\z/, pdf_name) and
+          units_per_em <= 65_535 and default_width <= 65_535 and
+          Enum.all?([ascent, descent, x_min, y_min, x_max, y_max], &(&1 in -32_768..32_767)) and
+          length(widths) <= 65_535 and
+          Enum.all?(widths, &(is_integer(&1) and &1 in 0..65_535)) and
+          map_size(cmap) <= 65_535
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_kerning?(kerning, glyph_count) do
+    case kerning do
+      pairs when is_map(pairs) ->
+        Enum.all?(pairs, fn
+          {{left, right}, value} ->
+            # Legacy kern records are signed 16-bit adjustments and their
+            # table count is unsigned 16-bit. These format invariants bound
+            # every possible accumulated adjustment, independent of budgets.
+            is_integer(left) and left >= 0 and left < glyph_count and
+              is_integer(right) and right >= 0 and right < glyph_count and
+              is_integer(value) and value >= -32_768 * 65_535 and value <= 32_767 * 65_535
+
+          _ ->
+            false
+        end)
+
+      _ ->
+        false
     end
   end
 end

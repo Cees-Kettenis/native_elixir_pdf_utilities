@@ -5,18 +5,18 @@ Code.require_file(Paths.support("svg_public_workflow.ex"))
 Code.require_file(Paths.support("png_fixture.ex"))
 
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPositionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.{Limits}
   alias NativeElixirPdfUtilities.HtmlToPdf.{HtmlParser, Style, SvgScene}
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator}
 
+  alias NativeElixirPdfUtilities.Validators.HtmlValidator
+
   setup do
     limits = Limits.effective()
-    on_exit(fn -> Limits.install(limits) end)
+
     %{limits: limits, data: File.read!("priv/fonts/dejavu/DejaVuSans.ttf")}
   end
-
-  alias NativeElixirPdfUtilities.Validators.HtmlValidator
 
   test "honest host preparation binds identical attributes to their distinct inherited font contexts" do
     html =
@@ -57,6 +57,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPositionTest do
     assert {:error, {:no_extractable_text, _}} =
              NativeElixirPdfUtilities.Text.extract(pdf, layout: false)
   end
+end
+
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPositionGlobalStateTest do
+  use ExUnit.Case, async: false
+  alias NativeElixirPdfUtilities.{Limits}
+
+  setup do
+    limits = Limits.effective()
+    on_exit(fn -> Limits.install(limits) end)
+    %{limits: limits, data: File.read!("priv/fonts/dejavu/DejaVuSans.ttf")}
+  end
 
   test(
     "position preparation preserves vector-only surface admission and rejects actual raster requests",
@@ -65,7 +76,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPositionTest do
     source =
       "<svg width='200' height='100'><text x='5 35 65' y='25' font-family='NativeSvgFont0'>AΩé</text></svg>"
 
-    Limits.install(Map.put(limits, :max_aggregate_svg_surface_pixels, 1))
+    Limits.install(Map.put(limits, :max_raster_pixels, 1))
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              NativeElixirPdfUtilities.TestSupport.SvgPublicWorkflow.png(source, [], %{
@@ -73,13 +84,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgTextPositionTest do
                fonts: [%{data: data}]
              })
 
-    assert diagnostic.message =~ "max_aggregate_svg_surface_pixels"
+    assert diagnostic.message =~ "max_raster_pixels"
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
              NativeElixirPdfUtilities.HtmlToPdf.render(
                "<svg width=200 height=100><text x='5 35 65' y=25>AΩé</text></svg>"
              )
 
-    assert diagnostic.message =~ "max_aggregate_svg_surface_pixels"
+    assert diagnostic.message =~ "max_raster_pixels"
   end
 end

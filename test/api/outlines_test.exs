@@ -1,12 +1,11 @@
 defmodule NativeElixirPdfUtilities.OutlinesTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.HtmlToPdf
   alias NativeElixirPdfUtilities.HtmlToPdf.HtmlParser
   alias NativeElixirPdfUtilities.HtmlToPdf.Layout
   alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
-  alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Merge
   alias NativeElixirPdfUtilities.Outlines
   alias NativeElixirPdfUtilities.Pdf.OutlineBuilder
@@ -16,111 +15,8 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Split
   alias NativeElixirPdfUtilities.Transform
-  alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
   alias NativeElixirPdfUtilities.Validators.WriterValidator
-
-  setup do
-    original_limits = Limits.effective()
-    on_exit(fn -> Limits.install(original_limits) end)
-    :ok
-  end
-
-  test "puts, gets, replaces, and removes nested outlines" do
-    pdf = two_page_pdf()
-
-    items = [
-      %{
-        title: "Résumé",
-        page: 1,
-        view: {:xyz, nil, 90, nil},
-        open: false,
-        children: [
-          {"Fit", 1},
-          %{title: "Horizontal", page: 2, view: {:fit_h, nil}},
-          %{title: "Vertical", page: 2, view: {:fit_v, 12}},
-          %{title: "Bounded H", page: 1, view: {:fit_bh, 80}},
-          %{title: "Bounded V", page: 1, view: {:fit_bv, nil}},
-          %{title: "Rectangle", page: 2, view: {:fit_r, 0, 0, 50, 80}},
-          %{title: "Bounding box", page: 2, view: :fit_b}
-        ]
-      },
-      %{title: "Group only", page: nil, children: []}
-    ]
-
-    assert {:ok, updated} = Outlines.put(pdf, items)
-    assert {:ok, [root, group]} = Outlines.get(updated)
-    assert root.title == "Résumé"
-    assert root.open == false
-
-    assert Enum.map(root.children, & &1.view) == [
-             :fit,
-             {:fit_h, nil},
-             {:fit_v, 12},
-             {:fit_bh, 80},
-             {:fit_bv, nil},
-             {:fit_r, 0, 0, 50, 80},
-             :fit_b
-           ]
-
-    assert group.page == nil
-    assert updated =~ "/Outlines"
-
-    assert {:ok, replaced} = Outlines.put(updated, [{"Only", 2}])
-    assert {:ok, [%{title: "Only", page: 2}]} = Outlines.get(replaced)
-
-    assert {:ok, removed} = Outlines.put(replaced, [])
-    assert {:ok, []} = Outlines.get(removed)
-  end
-
-  test "normalizes a closed leaf to its only representable open state" do
-    leaf = %{title: "Leaf", page: 1, open: false, children: []}
-
-    assert {:ok, [%{open: true}]} = OutlineValidator.normalize([leaf], 1)
-    assert {:ok, updated} = Outlines.put(two_page_pdf(), [leaf])
-    assert {:ok, [%{title: "Leaf", open: true, children: []}]} = Outlines.get(updated)
-  end
-
-  test "round trips outlines at the configured maximum depth" do
-    pdf = two_page_pdf()
-    original = Limits.effective()
-
-    for max_depth <- [1, original.max_pdf_outline_depth] do
-      Limits.install(%{original | max_pdf_outline_depth: max_depth})
-
-      items =
-        Enum.reduce(max_depth..1//-1, [], fn depth, children ->
-          [%{title: "Level #{depth}", page: 1, children: children}]
-        end)
-
-      assert {:ok, expected} = OutlineValidator.normalize(items, 2)
-      assert {:ok, updated} = Outlines.put(pdf, items)
-      assert {:ok, ^expected} = Outlines.get(updated)
-    end
-  end
-
-  test "preserves the permanent trailer identifier and updates its revision identifier" do
-    first = "00112233445566778899AABBCCDDEEFF"
-    second = "FFEEDDCCBBAA99887766554433221100"
-
-    original =
-      pdf(
-        [
-          {1, "<< /Type /Catalog /Pages 2 0 R >>"},
-          {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
-          {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"}
-        ],
-        "/ID [<#{first}> <#{second}>]"
-      )
-
-    assert {:ok, updated} = Outlines.put(original, [{"One", 1}])
-    assert {:ok, document} = Reader.read(updated)
-
-    assert [{:hex, decoded_first}, {:hex, decoded_second}] = document.trailer["ID"]
-    assert Base.encode16(decoded_first) == first
-    refute Base.encode16(decoded_second) == second
-    assert byte_size(decoded_second) == 16
-  end
 
   test "creates semantic outlines from HTML headings" do
     html = """
@@ -144,6 +40,108 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
 
     assert {:ok, none} = HtmlToPdf.render("<h1>Ignored</h1>", outlines: false)
     assert {:ok, []} = Outlines.get(none)
+  end
+
+  for {kind, bookmark_rules, options} <- [
+        {"semantic headings", "", [outlines: :headings]},
+        {"CSS bookmarks", "h1{bookmark-level:1} h2{bookmark-level:2}", []}
+      ] do
+    @bookmark_rules bookmark_rules
+    @render_options options
+    test "#{kind} retain their page and reading position after print rotation" do
+      render = fn rules ->
+        html = """
+        <style>@page{size:220pt 280pt;margin:20pt}#{rules}#{@bookmark_rules}
+        body,h1,h2{margin:0} .next{break-before:page}</style>
+        <h1>Alpha</h1><h2>Beta</h2><h2 hidden>Hidden</h2><h2 class=next>Gamma</h2>
+        """
+
+        assert {:ok, pdf} = HtmlToPdf.render(html, @render_options)
+        assert {:ok, [root]} = Outlines.get(pdf)
+        assert %{title: "Alpha", page: 1, children: [first, second]} = root
+        assert %{title: "Beta", page: 1, children: []} = first
+        assert %{title: "Gamma", page: 2, children: []} = second
+        Enum.map([root, first, second], & &1.view)
+      end
+
+      assert [{:fit_h, alpha}, {:fit_h, beta}, {:fit_h, gamma}] = render.("")
+      assert alpha > beta
+
+      assert [{:fit_v, l1}, {:fit_v, l2}, {:fit_v, l3}] =
+               render.("@page{page-orientation:rotate-left}")
+
+      for {x, y} <- [{l1, alpha}, {l2, beta}, {l3, gamma}], do: assert_in_delta(x, 280 - y, 0.001)
+
+      assert [{:fit_v, ^alpha}, {:fit_v, ^beta}, {:fit_v, ^gamma}] =
+               render.("@page{page-orientation:rotate-right}")
+
+      assert [{:fit_v, ^l1}, {:fit_v, ^l2}, {:fit_h, ^gamma}] =
+               render.("@page:first{page-orientation:rotate-left}")
+    end
+  end
+
+  test "explicit outlines retain their requested destination on a CSS-rotated page" do
+    html = "<style>@page{page-orientation:rotate-right}h1{bookmark-level:1}</style><h1>CSS</h1>"
+
+    assert {:ok, pdf} =
+             HtmlToPdf.render(html, outlines: [%{title: "Manual", page: 1, view: {:fit_h, 42}}])
+
+    assert {:ok, [%{title: "Manual", view: {:fit_h, 42}}]} = Outlines.get(pdf)
+  end
+
+  test "headings in an embedded document stay out of the parent bookmark tree" do
+    html = "<h1>Parent</h1><iframe srcdoc='<h2>Child</h2>'></iframe>"
+    assert {:ok, pdf} = HtmlToPdf.render(html, outlines: :headings)
+    assert {:ok, [%{title: "Parent", children: []}]} = Outlines.get(pdf)
+  end
+
+  test "heading bookmarks follow text visibility across descendants and page breaks" do
+    html = """
+    <h1>Alpha<span style="visibility:hidden">Secret</span> <em>Beta</em></h1>
+    <h2 style="visibility:hidden">Omit</h2>
+    <h2 style="visibility:collapse">Collapsed</h2>
+    <h2 style="visibility:force-hidden"><span style="visibility:visible">Forced</span></h2>
+    <h2 style="break-before:page;visibility:hidden">Hidden <span style="visibility:visible">Public <b>section</b></span></h2>
+    <h3>Details</h3>
+    """
+
+    assert {:ok, pdf} = HtmlToPdf.render(html, outlines: :headings)
+
+    assert {:ok,
+            [
+              %{
+                title: "Alpha Beta",
+                page: 1,
+                children: [
+                  %{title: "Public section", page: 2, children: [%{title: "Details", page: 2}]}
+                ]
+              }
+            ]} = Outlines.get(pdf)
+
+    assert {:ok, text} = NativeElixirPdfUtilities.Text.extract(pdf)
+    assert String.split(text) == ~w(Alpha Beta Public section Details)
+  end
+
+  test "boxless headings anchor their outline to visible text after pagination" do
+    html = """
+    <p>Cover</p><h1 style="display:contents"><span style="visibility:hidden">Secret</span>
+    <span style="display:block;break-before:page">Chapter <em>one</em></span></h1>
+    <h2>Details</h2><h1 style="display:contents"><span hidden>Omit</span></h1>
+    <h1 style="display:contents">Chapter<br><em>one</em></h1>
+    """
+
+    assert {:ok, pdf} = HtmlToPdf.render(html, outlines: :headings)
+
+    assert {:ok,
+            [
+              %{title: "Chapter one", page: 2, children: [%{title: "Details", page: 2}]},
+              %{title: "Chapter one", page: 2, children: []}
+            ]} = Outlines.get(pdf)
+
+    assert {:ok, text} = NativeElixirPdfUtilities.Text.extract(pdf)
+
+    assert Enum.map(String.split(text, "\f"), &String.split/1) ==
+             [~w(Cover), ~w(Chapter one Details Chapter one)]
   end
 
   test "preserves heading line breaks in semantic outline titles" do
@@ -233,28 +231,6 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
              Outlines.detect(plain)
   end
 
-  test "rejects a detected proposal that exceeds the configured outline limit" do
-    assert {:ok, pdf} =
-             HtmlToPdf.render("""
-             <h1>First detected heading</h1>
-             <p>Enough ordinary body text to establish the common body size.</p>
-             <h1>Second detected heading</h1>
-             <p>More ordinary body text follows this heading.</p>
-             """)
-
-    Limits.install(%{Limits.effective() | max_pdf_outline_items: 1})
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :limits, operation: :detect_outlines, module: Outlines}}} =
-             Outlines.detect(pdf)
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{stage: :limits, operation: :automatic_outlines, module: Outlines}}} =
-             Outlines.automatic(pdf)
-  end
-
   test "preserves and remaps outlines through merge, transform, and split" do
     assert {:ok, first} = HtmlToPdf.render("<h1>First</h1>", outlines: :headings)
     assert {:ok, second} = HtmlToPdf.render("<h1>Second</h1>", outlines: :headings)
@@ -271,43 +247,399 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
     assert {:ok, [%{title: "Second", page: 1}]} = Outlines.get(second_page)
   end
 
-  test "merge enforces aggregate outline item and title byte limits" do
+  test "covers detector, HTML option, writer, and assembly edge cases" do
+    page = %{
+      size: {200.0, 100.0},
+      boxes: [
+        text_box("A long body line establishes the ordinary body size", 10, 10, 10),
+        text_box("Big", 10, 70, 20),
+        text_box("Title", 70, 70, 20)
+      ]
+    }
+
+    assert {:ok, visual_pdf} = PdfWriter.render([page])
+    assert {:ok, [%{title: "Big Title"}]} = OutlineDetector.detect(visual_pdf)
+
+    assert {:ok, empty_pdf} = PdfWriter.render([%{size: {100.0, 100.0}, boxes: []}])
+    assert {:error, {:no_outline_source, _diagnostic}} = OutlineDetector.detect(empty_pdf)
+
+    headings =
+      OutlineDetector.from_paginated_headings([
+        %{
+          size: {100.0, 100.0},
+          boxes: [
+            %{y: 10.0, height: 5.0, outline_anchor: %{title: "Height", level: 1}},
+            %{y: 20.0, line_height: 6.0, outline_anchor: %{title: "Line", level: 1}},
+            %{y: 30.0, outline_anchor: %{title: "Y", level: 1}},
+            %{outline_anchor: %{title: "Default", level: 1}}
+          ]
+        }
+      ])
+
+    assert Enum.map(headings, & &1.view) == [
+             {:fit_h, 15.0},
+             {:fit_h, 26.0},
+             {:fit_h, 30.0},
+             {:fit_h, 0.0}
+           ]
+
+    assert {:error, {:invalid_options, %{stage: :options}}} =
+             HtmlToPdf.render("<p>Body</p>", outlines: :invalid)
+
+    assert {:error, {:invalid_outlines, _diagnostic}} =
+             WriterValidator.prepare([%{size: {10, 10}, boxes: []}], outlines: :invalid)
+
+    assert {:ok, %{outlines: []}} =
+             WriterValidator.prepare([%{size: {10, 10}, boxes: []}], outlines: false)
+
+    assert {:ok, empty_assembly} = AssemblyWriter.write([])
+    assert String.starts_with?(empty_assembly, "%PDF-")
+
+    assert {:ok, dom} = HtmlParser.parse("<h1>Title</h1>")
+    assert {:ok, styled} = Style.compute(dom)
+    [heading] = styled.children
+
+    hidden_heading = put_in(heading, [:style, :display], :none)
+    assert {:ok, %{boxes: []}} = Layout.layout(%{styled | children: [hidden_heading]})
+
+    ignored_child = %{type: :element, style: %{display: :none}}
+    heading = Map.update!(heading, :children, &(&1 ++ [ignored_child]))
+    assert {:ok, %{boxes: [_first | _rest]}} = Layout.layout(%{styled | children: [heading]})
+  end
+
+  test "outline writer reports invalid prepared object and trailer values" do
+    base = %{
+      catalog: %{},
+      catalog_ref: {1, 0},
+      pages: [],
+      document: %{
+        binary: "%PDF-1.7",
+        xref_revisions: 1,
+        trailer: %{"Size" => 2, "Root" => {:ref, {1, 0}}, "Info" => {:ref, {2, 0}}},
+        xref_offset: 0
+      }
+    }
+
+    assert {:ok, increment} = OutlineWriter.write(base, [])
+    assert increment =~ "/Info 2 0 R"
+
+    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
+             OutlineWriter.write(%{base | catalog: %{"Invalid" => :atom}}, [])
+
+    invalid_trailer = put_in(base, [:document, :trailer, "Root"], :atom)
+
+    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
+             OutlineWriter.write(invalid_trailer, [])
+
+    for identifier <- [[:malformed], [{:string, "one"}, {:name, "two"}]] do
+      invalid_identifier = put_in(base, [:document, :trailer, "ID"], identifier)
+
+      assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
+               OutlineWriter.write(invalid_identifier, [])
+    end
+  end
+
+  test "wide outline trees retain ordered sibling links with linear work" do
+    build = fn count ->
+      items =
+        for index <- 1..count do
+          %{title: "Item #{index}", page: index, view: :fit, open: true, children: []}
+        end
+
+      :erlang.garbage_collect()
+      {:reductions, before_work} = Process.info(self(), :reductions)
+      built = OutlineBuilder.build(items, fn page -> {page + 10_000, 0} end, 1)
+      {:reductions, after_work} = Process.info(self(), :reductions)
+      {built, after_work - before_work}
+    end
+
+    build.(10)
+    {small, small_work} = build.(2_000)
+    {large, large_work} = build.(4_000)
+    assert large_work < small_work * 2.7
+
+    for {built, count} <- [{small, 2_000}, {large, 4_000}] do
+      assert built.next_id == count + 2
+      [{1, 0, root} | objects] = built.objects
+      assert root["Count"] == count
+      assert root["First"] == {:ref, {2, 0}}
+      assert root["Last"] == {:ref, {count + 1, 0}}
+
+      for {{id, 0, dictionary}, index} <- Enum.with_index(objects, 1) do
+        assert id == index + 1
+        assert dictionary["Parent"] == {:ref, {1, 0}}
+        assert dictionary["Dest"] == [{:ref, {index + 10_000, 0}}, {:name, "Fit"}]
+        assert dictionary["Prev"] == if(index == 1, do: nil, else: {:ref, {id - 1, 0}})
+        assert dictionary["Next"] == if(index == count, do: nil, else: {:ref, {id + 1, 0}})
+      end
+    end
+  end
+
+  test "internal outline components reject malformed prepared data" do
+    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
+             OutlineWriter.write(%{}, [])
+
+    assert OutlineBuilder.build([], fn _page -> {1, 0} end, 4) == %{
+             root_ref: nil,
+             objects: [],
+             next_id: 4
+           }
+
+    assert OutlineDetector.from_paginated_headings([
+             %{size: {100.0, 100.0}, boxes: [%{y: 20.0}]}
+           ]) == []
+
+    assert {:error, {:invalid_outlines, _diagnostic}} = OutlineValidator.normalize([], :bad)
+  end
+
+  defp text_box(text, x, y, font_size) do
+    %{
+      type: :text,
+      text: text,
+      x: x,
+      y: y,
+      font: "Helvetica",
+      font_face: %{type: :built_in, family: "Helvetica", pdf_name: "Helvetica"},
+      font_size: font_size,
+      color: {0, 0, 0}
+    }
+  end
+end
+
+defmodule NativeElixirPdfUtilities.OutlinesGlobalStateTest do
+  use ExUnit.Case, async: false
+
+  alias NativeElixirPdfUtilities.HtmlToPdf
+  alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Merge
+  alias NativeElixirPdfUtilities.Outlines
+  alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.Validators.MergeValidator
+  alias NativeElixirPdfUtilities.Validators.OutlineValidator
+
+  setup do
+    original_limits = Limits.effective()
+    on_exit(fn -> Limits.install(original_limits) end)
+    :ok
+  end
+
+  test "outline detection and writing share one admitted input document" do
+    assert {:ok, pdf} = HtmlToPdf.render("<h1>Chapter</h1><p>Body text for this chapter</p>")
+    assert {:ok, [%{title: "Chapter"}] = expected} = Outlines.detect(pdf)
+    assert {:ok, updated} = Outlines.put(pdf, expected)
+    limits = Limits.effective()
+    Limits.install(%{limits | max_input_bytes: byte_size(pdf) - 1})
+    assert {:error, {:resource_limit_exceeded, _}} = Outlines.detect(pdf)
+    Limits.install(%{limits | max_input_bytes: byte_size(pdf)})
+    assert {:ok, ^expected} = Outlines.detect(pdf)
+    Limits.install(%{limits | max_input_bytes: byte_size(updated)})
+    assert {:ok, ^updated} = Outlines.automatic(pdf)
+    assert {:ok, ^expected} = Outlines.detect(updated)
+  end
+
+  test "puts, gets, replaces, and removes nested outlines" do
+    pdf = two_page_pdf()
+
+    items = [
+      %{
+        title: "Résumé",
+        page: 1,
+        view: {:xyz, nil, 90, nil},
+        open: false,
+        children: [
+          {"Fit", 1},
+          %{title: "Horizontal", page: 2, view: {:fit_h, nil}},
+          %{title: "Vertical", page: 2, view: {:fit_v, 12}},
+          %{title: "Bounded H", page: 1, view: {:fit_bh, 80}},
+          %{title: "Bounded V", page: 1, view: {:fit_bv, nil}},
+          %{title: "Rectangle", page: 2, view: {:fit_r, 0, 0, 50, 80}},
+          %{title: "Bounding box", page: 2, view: :fit_b}
+        ]
+      },
+      %{title: "Group only", page: nil, children: []}
+    ]
+
+    assert {:ok, updated} = Outlines.put(pdf, items)
+    assert {:ok, [root, group]} = Outlines.get(updated)
+    assert root.title == "Résumé"
+    assert root.open == false
+
+    assert Enum.map(root.children, & &1.view) == [
+             :fit,
+             {:fit_h, nil},
+             {:fit_v, 12},
+             {:fit_bh, 80},
+             {:fit_bv, nil},
+             {:fit_r, 0, 0, 50, 80},
+             :fit_b
+           ]
+
+    assert group.page == nil
+    assert updated =~ "/Outlines"
+
+    assert {:ok, replaced} = Outlines.put(updated, [{"Only", 2}])
+    assert {:ok, [%{title: "Only", page: 2}]} = Outlines.get(replaced)
+
+    assert {:ok, removed} = Outlines.put(replaced, [])
+    assert {:ok, []} = Outlines.get(removed)
+  end
+
+  test "normalizes a closed leaf to its only representable open state" do
+    leaf = %{title: "Leaf", page: 1, open: false, children: []}
+
+    assert {:ok, [%{open: true}]} = OutlineValidator.normalize([leaf], 1)
+    assert {:ok, updated} = Outlines.put(two_page_pdf(), [leaf])
+    assert {:ok, [%{title: "Leaf", open: true, children: []}]} = Outlines.get(updated)
+  end
+
+  test "round trips outlines at the configured maximum depth" do
+    pdf = two_page_pdf()
+    original = Limits.effective()
+
+    for max_depth <- [1, original.max_depth] do
+      Limits.install(%{original | max_depth: max_depth})
+
+      items =
+        Enum.reduce(max_depth..1//-1, [], fn depth, children ->
+          [%{title: "Level #{depth}", page: 1, children: children}]
+        end)
+
+      assert {:ok, expected} = OutlineValidator.normalize(items, 2)
+      Limits.install(original)
+      assert {:ok, updated} = Outlines.put(pdf, items)
+      assert {:ok, ^expected} = Outlines.get(updated)
+    end
+  end
+
+  test "preserves the permanent trailer identifier and updates its revision identifier" do
+    first = "00112233445566778899AABBCCDDEEFF"
+    second = "FFEEDDCCBBAA99887766554433221100"
+
+    original =
+      pdf(
+        [
+          {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+          {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+          {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"}
+        ],
+        "/ID [<#{first}> <#{second}>]"
+      )
+
+    assert {:ok, updated} = Outlines.put(original, [{"One", 1}])
+    assert {:ok, document} = Reader.read(updated)
+
+    assert [{:hex, decoded_first}, {:hex, decoded_second}] = document.trailer["ID"]
+    assert Base.encode16(decoded_first) == first
+    refute Base.encode16(decoded_second) == second
+    assert byte_size(decoded_second) == 16
+  end
+
+  test "rejects a detected proposal that exceeds the configured outline limit" do
+    assert {:ok, pdf} =
+             HtmlToPdf.render("""
+             <h1>First detected heading</h1>
+             <p>Enough ordinary body text to establish the common body size.</p>
+             <h1>Second detected heading</h1>
+             <p>More ordinary body text follows this heading.</p>
+             """)
+
+    Limits.install(%{Limits.effective() | max_entries: 1})
+
+    assert {:error,
+            {:resource_limit_exceeded,
+             %{stage: :limits, operation: :detect_outlines, module: Outlines}}} =
+             Outlines.detect(pdf)
+
+    assert {:error,
+            {:resource_limit_exceeded,
+             %{stage: :limits, operation: :automatic_outlines, module: Outlines}}} =
+             Outlines.automatic(pdf)
+  end
+
+  test "nested outline preparation shares the item count and depth ceilings" do
+    original = Limits.effective()
+    Limits.install(%{original | max_entries: 2})
+    input = [{"Parent", 1, [{"Child", 1}]}, {"Sibling", 1}]
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = OutlineValidator.normalize(input, 1)
+    assert diagnostic.stage == :limits and diagnostic.message =~ "outline item count"
+    Limits.install(%{original | max_depth: 1})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             OutlineValidator.normalize(Enum.take(input, 1), 1)
+
+    assert diagnostic.stage == :limits and diagnostic.message =~ "nesting depth"
+  end
+
+  test "decoded outline titles share the reader allowance with xref streams and siblings" do
+    alias NativeElixirPdfUtilities.TestSupport.Paths
+
+    titles = ["A", "😀"]
+    items = Enum.map(titles, &{&1, 1})
+    original = Limits.effective()
+
+    # The stream fixture has seven 7-byte xref entries. The classic table
+    # consumes no decoded stream bytes. The titles consume five UTF-8 bytes.
+    for {fixture, index_bytes} <- [{"classic-xref.pdf", 0}, {"xref-stream.pdf", 49}] do
+      Limits.install(original)
+      source = File.read!(Paths.fixture("pdf_reader/#{fixture}"))
+      assert {:ok, pdf} = Outlines.put(source, items)
+      assert {:ok, merged} = Merge.merge([pdf])
+      assert {:ok, merged_items} = Outlines.get(merged)
+      assert Enum.map(merged_items, & &1.title) == titles
+
+      Limits.install(%{original | max_decoded_bytes: index_bytes + 4})
+
+      assert {:error, {:resource_limit_exceeded, diagnostic}} = Outlines.get(pdf)
+      assert diagnostic.stage == :limits and diagnostic.operation == :get_outlines
+      assert diagnostic.module == Outlines
+
+      assert diagnostic.message =~ "max_decoded_bytes"
+
+      Limits.install(%{original | max_decoded_bytes: index_bytes + 5})
+      assert {:ok, bookmarks} = Outlines.get(pdf)
+      assert Enum.map(bookmarks, & &1.title) == titles
+    end
+  end
+
+  test "merged outlines share item and decoded-title allowances" do
     pdfs =
       Enum.map(["aa", "bb", "cc"], fn title ->
         assert {:ok, pdf} = HtmlToPdf.render("<p>#{title}</p>", outlines: [{title, 1}])
         pdf
       end)
 
+    assert {:ok, combined} = Merge.merge(pdfs)
+    assert {:ok, items} = Outlines.get(combined)
+    assert Enum.map(items, & &1.title) == ["aa", "bb", "cc"]
+
+    prepared =
+      Enum.map(pdfs, fn pdf ->
+        assert {:ok, context} = Reader.read_validated(pdf)
+        assert {:ok, input} = MergeValidator.prepare(context)
+        input
+      end)
+
     original = Limits.effective()
-    Limits.install(%{original | max_pdf_outline_items: 2})
+    Limits.install(%{original | max_entries: 2})
+    assert {:ok, _} = OutlineValidator.normalize(Enum.take(items, 2), 3)
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = OutlineValidator.normalize(items, 3)
+    assert diagnostic.message =~ "outline item count"
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Merge.merge(pdfs)
+    assert diagnostic.operation == :merge and diagnostic.module == Merge
+    assert diagnostic.message =~ "merge input count"
+    Limits.install(%{original | max_decoded_bytes: 4})
+    assert {:ok, _} = OutlineValidator.normalize(Enum.take(items, 2), 3)
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = OutlineValidator.normalize(items, 3)
+    assert diagnostic.message =~ "aggregate outline title bytes"
 
-    assert {:ok, at_item_limit} = Merge.merge(Enum.take(pdfs, 2))
-    assert {:ok, item_limit_outlines} = Outlines.get(at_item_limit)
-    assert Enum.map(item_limit_outlines, & &1.title) == ["aa", "bb"]
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             MergeValidator.prepare_remapping(prepared, 3)
 
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               operation: :merge,
-               module: Merge,
-               message: "outline item count exceeds the limit"
-             }}} = Merge.merge(pdfs)
+    assert diagnostic.operation == :merge and diagnostic.module == MergeValidator
+    assert diagnostic.message =~ "aggregate outline title bytes"
 
-    Limits.install(%{original | max_pdf_outline_total_title_bytes: 4})
-
-    assert {:ok, at_title_limit} = Merge.merge(Enum.take(pdfs, 2))
-    assert {:ok, title_limit_outlines} = Outlines.get(at_title_limit)
-    assert Enum.map(title_limit_outlines, & &1.title) == ["aa", "bb"]
-
-    assert {:error,
-            {:resource_limit_exceeded,
-             %{
-               stage: :limits,
-               operation: :merge,
-               module: Merge,
-               message: "aggregate outline title bytes exceed the limit"
-             }}} = Merge.merge(pdfs)
+    assert {:error, {:resource_limit_exceeded, diagnostic}} = Merge.merge(pdfs)
+    assert diagnostic.operation == :merge and diagnostic.module == Merge
   end
 
   test "resolves legacy and name-tree destinations" do
@@ -355,26 +687,25 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
              Outlines.automatic("bad")
 
     original = Limits.effective()
-    Limits.install(%{original | max_pdf_outline_items: 1})
+    Limits.install(%{original | max_entries: 1})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              Outlines.put(pdf, [{"One", 1}, {"Two", 2}])
 
-    Limits.install(%{original | max_pdf_outline_title_bytes: 3})
+    Limits.install(%{original | max_decoded_bytes: 3})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              Outlines.put(pdf, [{"Long", 1}])
 
     Limits.install(%{
       original
-      | max_pdf_outline_title_bytes: 10,
-        max_pdf_outline_total_title_bytes: 3
+      | max_decoded_bytes: 3
     })
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              Outlines.put(pdf, [{"ab", 1, [{"cd", 1}]}])
 
-    Limits.install(%{original | max_pdf_outline_depth: 1})
+    Limits.install(%{original | max_depth: 1})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              Outlines.put(pdf, [{"Parent", 1, [{"Child", 1}]}])
@@ -500,13 +831,12 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
         extras: [{10, "<< /Kids [11 0 R] >>"}, {11, "<< /Names [] >>"}]
       })
 
-    Limits.install(%{original | max_pdf_name_tree_nodes: 1})
+    Limits.install(%{original | max_entries: 1})
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} = Outlines.get(node_limited)
   end
 
   test "limits named destinations across legacy dictionaries and complete name trees" do
     original = Limits.effective()
-    Limits.install(%{original | max_pdf_named_destinations: 2})
 
     at_limit =
       outlined_pdf(%{
@@ -516,6 +846,14 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
       })
 
     assert {:ok, [%{page: 1}]} = Outlines.get(at_limit)
+    assert {:ok, context} = Reader.read_validated(at_limit)
+    Limits.install(%{original | max_entries: 2})
+
+    assert {:ok, destinations} =
+             OutlineValidator.named_destinations(context.document, context.catalog)
+
+    assert map_size(destinations) == 2
+    Limits.install(original)
 
     wide_tree =
       outlined_pdf(%{
@@ -552,10 +890,19 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
       })
 
     for pdf <- [wide_tree, narrow_tree, legacy, combined] do
-      assert {:error,
-              {:resource_limit_exceeded,
-               %{stage: :limits, message: "named destination count exceeds the limit"}}} =
-               Outlines.get(pdf)
+      Limits.install(original)
+      assert {:ok, context} = Reader.read_validated(pdf)
+      Limits.install(%{original | max_entries: 2})
+
+      assert {:error, {:resource_limit_exceeded, diagnostic}} =
+               OutlineValidator.named_destinations(context.document, context.catalog)
+
+      assert diagnostic.stage == :limits
+
+      assert diagnostic.message in [
+               "named destination count exceeds the limit",
+               "destination name tree node count exceeds the limit"
+             ]
     end
   end
 
@@ -569,7 +916,7 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
         extras: [{7, "<< /Title (Child) /Parent 6 0 R /Dest [3 0 R /Fit] >>"}]
       })
 
-    Limits.install(%{original | max_pdf_outline_depth: 1})
+    Limits.install(%{original | max_depth: 1})
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} = Outlines.get(nested)
 
     siblings =
@@ -579,13 +926,13 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
         extras: [{7, "<< /Title (Two) /Parent 5 0 R /Prev 6 0 R /Dest [3 0 R /Fit] >>"}]
       })
 
-    Limits.install(%{original | max_pdf_outline_items: 1})
+    Limits.install(%{original | max_entries: 1})
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} = Outlines.get(siblings)
 
     Limits.install(original)
     assert {:ok, context} = Reader.read_validated(two_page_pdf())
     size = context.document.trailer["Size"]
-    Limits.install(%{original | max_pdf_objects: size - 1})
+    Limits.install(%{original | max_entries: size - 1})
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              OutlineValidator.validate_incremental_capacity(context, [
@@ -596,101 +943,9 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
              OutlineValidator.validate_incremental_capacity(%{}, [])
   end
 
-  test "covers detector, HTML option, writer, and assembly edge cases" do
-    page = %{
-      size: {200.0, 100.0},
-      boxes: [
-        text_box("A long body line establishes the ordinary body size", 10, 10, 10),
-        text_box("Big", 10, 70, 20),
-        text_box("Title", 70, 70, 20)
-      ]
-    }
-
-    assert {:ok, visual_pdf} = PdfWriter.render([page])
-    assert {:ok, [%{title: "Big Title"}]} = OutlineDetector.detect(visual_pdf)
-
-    assert {:ok, empty_pdf} = PdfWriter.render([%{size: {100.0, 100.0}, boxes: []}])
-    assert {:error, {:no_outline_source, _diagnostic}} = OutlineDetector.detect(empty_pdf)
-
-    headings =
-      OutlineDetector.from_paginated_headings([
-        %{
-          size: {100.0, 100.0},
-          boxes: [
-            %{y: 10.0, height: 5.0, outline_anchor: %{title: "Height", level: 1}},
-            %{y: 20.0, line_height: 6.0, outline_anchor: %{title: "Line", level: 1}},
-            %{y: 30.0, outline_anchor: %{title: "Y", level: 1}},
-            %{outline_anchor: %{title: "Default", level: 1}}
-          ]
-        }
-      ])
-
-    assert Enum.map(headings, & &1.view) == [
-             {:fit_h, 15.0},
-             {:fit_h, 26.0},
-             {:fit_h, 30.0},
-             {:fit_h, 0.0}
-           ]
-
-    assert {:error, {:invalid_options, %{stage: :options}}} =
-             HtmlToPdf.render("<p>Body</p>", outlines: :invalid)
-
-    assert {:error, {:invalid_outlines, _diagnostic}} =
-             WriterValidator.prepare([%{size: {10, 10}, boxes: []}], outlines: :invalid)
-
-    assert {:ok, %{outlines: []}} =
-             WriterValidator.prepare([%{size: {10, 10}, boxes: []}], outlines: false)
-
-    assert {:ok, empty_assembly} = AssemblyWriter.write([])
-    assert String.starts_with?(empty_assembly, "%PDF-")
-
-    assert {:ok, dom} = HtmlParser.parse("<h1>Title</h1>")
-    assert {:ok, styled} = Style.compute(dom)
-    [heading] = styled.children
-
-    hidden_heading = put_in(heading, [:style, :display], :none)
-    assert {:ok, %{boxes: []}} = Layout.layout(%{styled | children: [hidden_heading]})
-
-    ignored_child = %{type: :element, style: %{display: :none}}
-    heading = Map.update!(heading, :children, &(&1 ++ [ignored_child]))
-    assert {:ok, %{boxes: [_first | _rest]}} = Layout.layout(%{styled | children: [heading]})
-  end
-
-  test "outline writer reports invalid prepared object and trailer values" do
-    base = %{
-      catalog: %{},
-      catalog_ref: {1, 0},
-      pages: [],
-      document: %{
-        binary: "%PDF-1.7",
-        xref_revisions: 1,
-        trailer: %{"Size" => 2, "Root" => {:ref, {1, 0}}, "Info" => {:ref, {2, 0}}},
-        xref_offset: 0
-      }
-    }
-
-    assert {:ok, increment} = OutlineWriter.write(base, [])
-    assert increment =~ "/Info 2 0 R"
-
-    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
-             OutlineWriter.write(%{base | catalog: %{"Invalid" => :atom}}, [])
-
-    invalid_trailer = put_in(base, [:document, :trailer, "Root"], :atom)
-
-    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
-             OutlineWriter.write(invalid_trailer, [])
-
-    for identifier <- [[:malformed], [{:string, "one"}, {:name, "two"}]] do
-      invalid_identifier = put_in(base, [:document, :trailer, "ID"], identifier)
-
-      assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
-               OutlineWriter.write(invalid_identifier, [])
-    end
-  end
-
   test "merge remapping reserves capacity for generated outline objects" do
     original = Limits.effective()
-    Limits.install(%{original | max_pdf_objects: 4, max_merged_objects: 4})
+    Limits.install(%{original | max_entries: 4})
 
     input = %{
       objects: [],
@@ -701,59 +956,6 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              MergeValidator.prepare_remapping([input], 3)
-  end
-
-  test "wide outline trees retain ordered sibling links with linear work" do
-    build = fn count ->
-      items =
-        for index <- 1..count do
-          %{title: "Item #{index}", page: index, view: :fit, open: true, children: []}
-        end
-
-      :erlang.garbage_collect()
-      {:reductions, before_work} = Process.info(self(), :reductions)
-      built = OutlineBuilder.build(items, fn page -> {page + 10_000, 0} end, 1)
-      {:reductions, after_work} = Process.info(self(), :reductions)
-      {built, after_work - before_work}
-    end
-
-    build.(10)
-    {small, small_work} = build.(2_000)
-    {large, large_work} = build.(4_000)
-    assert large_work < small_work * 2.7
-
-    for {built, count} <- [{small, 2_000}, {large, 4_000}] do
-      assert built.next_id == count + 2
-      [{1, 0, root} | objects] = built.objects
-      assert root["Count"] == count
-      assert root["First"] == {:ref, {2, 0}}
-      assert root["Last"] == {:ref, {count + 1, 0}}
-
-      for {{id, 0, dictionary}, index} <- Enum.with_index(objects, 1) do
-        assert id == index + 1
-        assert dictionary["Parent"] == {:ref, {1, 0}}
-        assert dictionary["Dest"] == [{:ref, {index + 10_000, 0}}, {:name, "Fit"}]
-        assert dictionary["Prev"] == if(index == 1, do: nil, else: {:ref, {id - 1, 0}})
-        assert dictionary["Next"] == if(index == count, do: nil, else: {:ref, {id + 1, 0}})
-      end
-    end
-  end
-
-  test "internal outline components reject malformed prepared data" do
-    assert {:error, {:invalid_pdf_input, %{stage: :incremental_write}}} =
-             OutlineWriter.write(%{}, [])
-
-    assert OutlineBuilder.build([], fn _page -> {1, 0} end, 4) == %{
-             root_ref: nil,
-             objects: [],
-             next_id: 4
-           }
-
-    assert OutlineDetector.from_paginated_headings([
-             %{size: {100.0, 100.0}, boxes: [%{y: 20.0}]}
-           ]) == []
-
-    assert {:error, {:invalid_outlines, _diagnostic}} = OutlineValidator.normalize([], :bad)
   end
 
   defp two_page_pdf do
@@ -786,19 +988,6 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
      ] ++ options.extras)
     |> Enum.sort_by(&elem(&1, 0))
     |> pdf()
-  end
-
-  defp text_box(text, x, y, font_size) do
-    %{
-      type: :text,
-      text: text,
-      x: x,
-      y: y,
-      font: "Helvetica",
-      font_face: %{type: :built_in, family: "Helvetica", pdf_name: "Helvetica"},
-      font_size: font_size,
-      color: {0, 0, 0}
-    }
   end
 
   defp pdf(objects, trailer_extra \\ "") do
