@@ -1,8 +1,7 @@
 # HTML and CSS support
 
 Render static reports, invoices, forms and labels. Start with the
-[examples](html-to-pdf-examples.md). Rendering skips invalid CSS selector rules.
-An invalid value for a supported property can return a [diagnostic](diagnostics.md).
+[examples](html-to-pdf-examples.md) for a complete template.
 
 ## HTML support
 
@@ -19,7 +18,8 @@ An invalid value for a supported property can return a [diagnostic](diagnostics.
 
 HTML must be UTF-8. Close nonvoid elements by default; `html_recovery: true`
 accepts supported omitted closing tags and nonvoid trailing slashes. JavaScript,
-event handlers and linked stylesheets are excluded. Supply CSS through `:stylesheets`.
+event handlers and linked stylesheets are excluded. Put CSS in a `<style>` block,
+use a `style` attribute on one element, or pass a CSS file through `:stylesheets`.
 
 Rendering checks the supported subset, not complete HTML validity.
 
@@ -55,7 +55,7 @@ or page furniture. Unsupported widget transforms return diagnostics.
 | Styles | Cascade, inheritance, CSS-wide keywords, `all`, `!important`, layers, nesting, `@scope`, `@container`, custom properties, `@property`, `var()` and `currentColor` |
 | Layout | Block, inline, inline-block/table, flex, grid, flow-root, contents, logical box axes, sizing, margins, padding and gaps |
 | Text | Fonts, alignment, spacing, wrapping, whitespace, list markers, text decorations, shadows and emphasis |
-| Boxes | Colors, borders, rounded corners and background images |
+| Boxes | Colors, borders, rounded corners, [layered backgrounds and gradients](#images-and-backgrounds), [filters and masks](#compositing-effects-and-static-transforms) |
 | Generated content | `::before`, `::after`, `::marker`, replacement content, images, quotes, attribute fallbacks, nested counters and visual `@counter-style` definitions |
 | Printing | Print media queries, static `@supports`, named pages, margin boxes, cross-references, footnotes and page/column floats |
 
@@ -65,9 +65,11 @@ lacks static paint support.
 
 Shadow styles support `:host()`, `:host-context()`, `::slotted()` and explicit
 `::part()` exports. Matching uses authored tree relationships across slot composition.
-Malformed declarations and invalid selector rules are discarded; unknown at-rules
-and `@import` are ignored. Valid declarations still receive strict value and resource
-checks. Direction selectors resolve initial HTML direction. Bidirectional
+The renderer skips rules with an invalid selector list. Within a valid rule, it
+skips malformed declarations such as `color:` and keeps the rest. An invalid
+value for a supported property can stop rendering with a [diagnostic](diagnostics.md).
+The renderer ignores unknown at-rules and `@import`.
+Direction selectors resolve initial HTML direction. Bidirectional
 layout and painting follow the rules in [Fonts and text](#fonts-and-text).
 Some pseudo-elements, including `::first-line` and unimplemented control
 parts, return `:not_implemented` when selected.
@@ -107,9 +109,9 @@ Missing variables, cycles and invalid substituted values use CSS defaulting for
 the affected property. Resource permissions and rendering limits still apply.
 Registered `@property` declarations support typed scalars, alternatives and lists,
 with their declared defaults and inheritance. Relative values use the declaring
-element's metrics. Invalid registrations are ignored. Registered gradient images
-require the CSS image implementation and return `:not_implemented`; source-only
-contexts cannot invent missing font or viewport metrics.
+element's metrics. Invalid registrations are ignored. Use gradients directly in
+`background-image`. A gradient used as the value of a registered `<image>` property
+returns `:not_implemented`.
 
 ### Containment and container queries
 
@@ -300,8 +302,13 @@ fragment links for destinations within the document.
 | `@page` | Named pages, `:first`, `:left`, `:right` and `:blank` selectors, page-specific geometry and decoration |
 | Print output | `page-orientation` rotation, crop and cross marks, bleed, and PDF trim and bleed boxes |
 
-Explicit `:page_size` and `:margin` options take priority over authored geometry.
-The default print viewport still comes from the initial page geometry.
+Explicit `:page_size` and `:margin` options override CSS page sizes and margins.
+Stylesheet media queries use the requested page size, including margins, before
+CSS `@page` rules apply. Set `:print_viewport` to choose a different size for queries.
+
+When upgrading from v1.1.0, check templates that already set `page-orientation`,
+`marks` or `bleed`. A quarter turn swaps the finished page's width and height.
+Print marks and bleed can make the PDF sheet larger than the trimmed page.
 
 ### Paged publishing
 

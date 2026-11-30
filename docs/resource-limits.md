@@ -1,9 +1,8 @@
 # Resource limits
 
-The library uses twenty-one shared settings, including three rendering precision
-options. Features and loops reuse the same budgets instead of introducing their own configuration keys. A reached budget
-returns an actionable [diagnostic](diagnostics.md), usually with reason
-`:resource_limit_exceeded`.
+Use these settings to limit the size of a document and the work the library can
+do in one operation. When an operation exceeds a limit, it usually returns a
+[diagnostic](diagnostics.md) with reason `:resource_limit_exceeded`.
 
 ## Configuration
 
@@ -168,24 +167,16 @@ native allocations or rendering work.
 
 ## Migrating feature-specific settings
 
-Earlier feature-specific keys have been removed. They produce a warning and are
-ignored, so existing configuration does not prevent startup. They are not
-automatically translated into overrides of the shared settings. Replace them
-with the shared setting for the resource they controlled. Font, table, grid, CSS-variable and
-line-processing work use `max_work`; their collection counts use `max_entries`.
-All nesting controls use `max_depth`. Font/discovery/cache byte ceilings use
-`max_cache_bytes`; input and decoded byte ceilings use their corresponding shared
-settings. Dictionary preparation uses the same source, entry and work allowances
-as other text processing.
+When upgrading from v1.1.0, replace retired keys in your configuration. The
+application warns about each retired key and starts without applying its value.
+For example, replace `max_pdf_input_bytes` with `max_input_bytes`. The new
+setting applies to other inputs too.
 
-The consolidation changes defaults as well as names. Review application overrides
-and the diagnostic for a rejected document when migrating. The current accepted
-keys and defaults are available through `NativeElixirPdfUtilities.Limits.defaults/0`.
+Use `max_work` for processing steps, `max_entries` for collection sizes,
+`max_depth` for nesting and `max_cache_bytes` for cached data. The tables above
+list the current defaults, which can differ from the old ones.
 
-Code that read `Limits.effective().max_pdf_input_bytes` in v1.1.0 should read
-`Limits.effective().max_input_bytes` for the shared input allowance. Both
-`Limits.defaults()` and `Limits.effective()` contain only active settings.
-For a setting name that may be missing, use `Limits.fetch(name)` or
-`Limits.fetch(Limits.defaults(), name)`. Both return `{:ok, value}` on success
-and `{:error, {:setting_not_found, diagnostic}}` with the message
-`setting could not be found` for a missing key.
+`Limits.defaults()` lists active keys and their defaults. `Limits.effective()`
+includes your overrides. To look up a key that might have been retired, use
+`Limits.fetch(name)`. It returns `{:ok, value}` or
+`{:error, {:setting_not_found, diagnostic}}`.
