@@ -9222,85 +9222,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       borders = Map.get(style, :border_widths, edges(0.0))
       padding = Map.get(style, :padding, edges(0.0))
 
-      count = max(table_column_count(rows), length(columns))
-      row_count = length(rows)
-
-      boundary = %{
-        top: for(column <- 0..max(count - 1, 0), do: {:horizontal, 0, column}),
-        bottom: for(column <- 0..max(count - 1, 0), do: {:horizontal, row_count, column}),
-        left: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, 0}),
-        right: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, count})
-      }
-
-      outer =
-        if collapsed? do
-          Map.new(boundary, fn {side, keys} ->
-            width =
-              Enum.map(keys, &Map.get(shared_edges, &1, %{width: 0.0}).width)
-              |> Enum.max()
-
-            {side, width}
-          end)
-        else
-          borders
-        end
-
-      outline_sides =
-        Map.new(boundary, fn {side, keys} ->
-          candidates = Enum.map(keys, &Map.get(shared_edges, &1)) |> Enum.reject(&is_nil/1)
-
-          {side,
-           collapsed? and Map.get(borders, side, 0.0) > 0 and
-             candidates != [] and Enum.all?(candidates, &(&1.style != :hidden))}
-        end)
-
-      shared_edges =
-        Enum.reduce(boundary, shared_edges, fn {side, keys}, edges ->
-          if Map.fetch!(outline_sides, side) do
-            keys
-            |> Enum.filter(&Map.has_key?(edges, &1))
-            |> Enum.reduce(edges, fn key, acc ->
-              Map.update!(acc, key, fn candidate ->
-                if elem(candidate.rank, 3) == 0,
-                  do: Map.put(candidate, :outline, true),
-                  else: candidate
-              end)
-            end)
-          else
-            edges
-          end
-        end)
-
-      style =
-        if collapsed? do
-          outline_widths =
-            Map.new(outline_sides, fn {side, paint?} ->
-              {side, if(paint?, do: Map.fetch!(borders, side), else: 0.0)}
-            end)
-
-          outline_styles =
-            Map.new(Map.get(style, :border_styles, edges(:none)), fn {side, border_style} ->
-              paint_style =
-                case border_style do
-                  :inset -> :ridge
-                  :outset -> :groove
-                  value -> value
-                end
-
-              {side, paint_style}
-            end)
-
-          style
-          |> Map.put(:border_widths, outline_widths)
-          |> Map.put(:border_styles, outline_styles)
-        else
-          style
-        end
-
-      insets =
+      {style, insets, shared_edges} =
         if collapsed?,
-          do: Map.new(outer, fn {edge, value} -> {edge, value / 2} end),
-          else: borders
+          do: collapsed_table_geometry(rows, columns, style, borders, shared_edges),
+          else: {style, borders, shared_edges}
 
       content_x = box_x + insets.left + padding.left
 
@@ -9483,6 +9408,77 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
       end
     end
+  end
+
+  defp collapsed_table_geometry(rows, columns, style, borders, shared_edges) do
+    count = max(table_column_count(rows), length(columns))
+    row_count = length(rows)
+
+    boundary = %{
+      top: for(column <- 0..max(count - 1, 0), do: {:horizontal, 0, column}),
+      bottom: for(column <- 0..max(count - 1, 0), do: {:horizontal, row_count, column}),
+      left: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, 0}),
+      right: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, count})
+    }
+
+    insets =
+      Map.new(boundary, fn {side, keys} ->
+        width =
+          Enum.map(keys, &Map.get(shared_edges, &1, %{width: 0.0}).width)
+          |> Enum.max()
+
+        {side, width / 2}
+      end)
+
+    outline_sides =
+      Map.new(boundary, fn {side, keys} ->
+        candidates = Enum.map(keys, &Map.get(shared_edges, &1)) |> Enum.reject(&is_nil/1)
+
+        {side,
+         Map.get(borders, side, 0.0) > 0 and
+           candidates != [] and Enum.all?(candidates, &(&1.style != :hidden))}
+      end)
+
+    shared_edges =
+      Enum.reduce(boundary, shared_edges, fn {side, keys}, edges ->
+        if Map.fetch!(outline_sides, side) do
+          keys
+          |> Enum.filter(&Map.has_key?(edges, &1))
+          |> Enum.reduce(edges, fn key, acc ->
+            Map.update!(acc, key, fn candidate ->
+              if elem(candidate.rank, 3) == 0,
+                do: Map.put(candidate, :outline, true),
+                else: candidate
+            end)
+          end)
+        else
+          edges
+        end
+      end)
+
+    outline_widths =
+      Map.new(outline_sides, fn {side, paint?} ->
+        {side, if(paint?, do: Map.fetch!(borders, side), else: 0.0)}
+      end)
+
+    outline_styles =
+      Map.new(Map.get(style, :border_styles, edges(:none)), fn {side, border_style} ->
+        paint_style =
+          case border_style do
+            :inset -> :ridge
+            :outset -> :groove
+            value -> value
+          end
+
+        {side, paint_style}
+      end)
+
+    style =
+      style
+      |> Map.put(:border_widths, outline_widths)
+      |> Map.put(:border_styles, outline_styles)
+
+    {style, insets, shared_edges}
   end
 
   # A table exports its row baselines, excluding caption and cell line markers.
