@@ -11,6 +11,7 @@ defmodule NativeElixirPdfUtilities.Info do
   alias NativeElixirPdfUtilities.Pdf.InfoWriter
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.InfoValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @typedoc "Common fields from the active PDF information dictionary."
   @type info :: InfoValidator.info()
@@ -41,6 +42,17 @@ defmodule NativeElixirPdfUtilities.Info do
       with {:ok, context} <- read_context(pdf, :get_info),
            {:ok, info} <- InfoValidator.prepare_info(context) |> own_error(:get_info) do
         {:ok, info}
+      end
+    end)
+  end
+
+  @doc "Returns the effective version declared by the PDF header and active catalog."
+  @spec version(binary()) ::
+          {:ok, String.t()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def version(pdf) do
+    NativeElixirPdfUtilities.Operation.run(__MODULE__, :version, fn ->
+      with {:ok, context} <- read_context(pdf, :version) do
+        {:ok, PdfVersionValidator.format(context.declaration.version)}
       end
     end)
   end

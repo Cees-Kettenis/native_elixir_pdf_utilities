@@ -44,8 +44,9 @@ Each `document.pages` entry has `:ref`, `:resources`, `:media_box`, and
 use [Info.page_sizes/1](pdf-information.md#page-count-and-geometry).
 
 `read_validated/1` returns a richer context with `:document`, `:catalog`,
-`:catalog_ref`, `:page_tree_ref`, and `:pages`. Its page entries also expose the
-page dictionary, CropBox, and inherited values.
+`:catalog_ref`, `:declaration`, `:page_tree_ref`, and `:pages`. The declaration
+records the effective version and well-formed extensions. Its page entries
+also expose the page dictionary, CropBox, and inherited values.
 
 ## Streams
 
@@ -66,6 +67,11 @@ another document operation shares that operation's allowance.
 The reader supports classic cross-reference tables, cross-reference streams,
 object streams, hybrid files, and incremental revisions. It reads the active
 revision, not the full edit history. Encrypted documents are rejected.
+
+An unknown cross-reference stream entry resolves to `nil` and shadows any
+older entry for the same object. If a required object resolves to `nil`, the
+reader reports the missing structure. Operations that cannot preserve an
+unknown extension's effect return `:unsupported_pdf_feature`.
 
 Object zero must be a free entry with generation 65535. A qpdf 12.4.2
 object-stream export can use generation zero when there are no deleted objects.

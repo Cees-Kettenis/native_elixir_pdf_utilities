@@ -50,6 +50,7 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
           {:free, non_neg_integer(), non_neg_integer()}
           | {:uncompressed, non_neg_integer(), non_neg_integer()}
           | {:compressed, pos_integer(), non_neg_integer()}
+          | :unavailable
   @type probe_context :: PdfValidator.probe_context()
   @type error_reason ::
           :operation_worker_failed
@@ -776,7 +777,9 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
         {:ok, {:compressed, field, generation}}
 
       _ ->
-        error(:xref, :unsupported_pdf_feature, "xref stream entry type is unsupported")
+        # ISO 32000-1, 7.5.8.3: unknown types resolve to null. Keep the entry
+        # through revision merging so it shadows older definitions.
+        {:ok, :unavailable}
     end
   end
 

@@ -11,6 +11,7 @@ defmodule PdfReaderFixtureGenerator do
     {classic, classic_xref} = classic_pdf(base_objects(), "/Root 1 0 R")
     File.write!(Path.join(@output, "classic-xref.pdf"), classic)
     File.write!(Path.join(@output, "xref-stream.pdf"), xref_stream_pdf())
+    File.write!(Path.join(@output, "unknown-xref-stream-entry.pdf"), unknown_xref_entry_pdf())
     File.write!(Path.join(@output, "xref-zero-generation-zero.pdf"), xref_stream_pdf(0))
     File.write!(Path.join(@output, "xref-zero-generation-65535.pdf"), xref_stream_pdf(65_535))
     File.write!(Path.join(@output, "object-stream.pdf"), object_stream_pdf())
@@ -46,6 +47,27 @@ defmodule PdfReaderFixtureGenerator do
       {4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"},
       {5, stream(@content)}
     ]
+  end
+
+  # Retain the boundary audit's original bytes, including its unused type-23 row.
+  defp unknown_xref_entry_pdf do
+    {body, offsets} =
+      render_objects([
+        {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+        {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+        {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>"},
+        {4, "(previous object)"}
+      ])
+
+    offset = byte_size(body)
+    live = for object <- 1..4, into: <<>>, do: <<1, Map.fetch!(offsets, object)::32, 0::16>>
+    data = <<0, 0::32, 65_535::16>> <> live <> <<23, 0::32, 0::16, 1, offset::32, 0::16>>
+
+    value =
+      "<< /Type /XRef /Size 7 /W [1 4 2] /Root 1 0 R /Length #{byte_size(data)} >>\nstream\n" <>
+        data <> "\nendstream"
+
+    body <> indirect_object(6, value) <> "startxref\n#{offset}\n%%EOF\n"
   end
 
   defp xref_stream_pdf(zero_generation \\ 65_535) do

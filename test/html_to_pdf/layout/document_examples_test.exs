@@ -236,7 +236,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.DocumentExamplesTest do
   end
 
   defp assert_valid_pdf(pdf) do
-    assert String.starts_with?(pdf, "%PDF-1.4")
+    assert String.starts_with?(pdf, "%PDF-1.7")
     assert pdf =~ "/Type /Catalog"
     assert pdf =~ "/Type /Page"
     assert pdf =~ "xref"

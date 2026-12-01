@@ -2891,7 +2891,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdfTest do
   test "render converts a simple paragraph to a valid PDF binary" do
     assert {:ok, pdf} = HtmlToPdf.render("<p>Hello</p>")
 
-    assert String.starts_with?(pdf, "%PDF-1.4")
+    assert String.starts_with?(pdf, "%PDF-1.7")
     assert pdf =~ "/Type /Catalog"
     assert pdf =~ "/Type /Page"
     assert_pdf_text(pdf, "Hello")

@@ -114,6 +114,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
     :hyphenation_dictionaries,
     :metadata,
     :outlines,
+    :pdf_version,
     :page_furniture,
     :unsupported_glyphs,
     :compress_streams,
@@ -7239,7 +7240,9 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
 
         case unknown do
           [] ->
-            with {:ok, _mode} <-
+            with {:ok, _target} <-
+                   NativeElixirPdfUtilities.Validators.PdfVersionValidator.target(opts),
+                 {:ok, _mode} <-
                    NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_mode(
                      Keyword.get(opts, :forms, :interactive),
                      :options

@@ -1,7 +1,7 @@
 # PDF information and metadata
 
 Use `NativeElixirPdfUtilities.Info` to read metadata, count pages, check page
-sizes, or update a document's title and other information.
+sizes, inspect the declared PDF version, or update document information.
 
 ```elixir
 alias NativeElixirPdfUtilities.Info
@@ -10,6 +10,14 @@ alias NativeElixirPdfUtilities.Info
 {:ok, information} = Info.get(pdf)
 {:ok, page_count} = Info.page_count(pdf)
 ```
+
+## Read the declared PDF version
+
+`Info.version(pdf)` returns the effective declaration as `{:ok, "1.7"}` or
+another supported version. A valid higher `/Version` in the active catalog
+takes precedence over the header. Malformed declarations return
+`:invalid_pdf_input` and identify the catalog key. Inspecting the declaration
+does not certify that every document feature conforms to that version.
 
 ## Read metadata
 

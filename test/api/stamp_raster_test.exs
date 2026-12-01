@@ -114,6 +114,13 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
     [hidden, visible] = layers
     assert {:ok, revised} = Stamp.overlay(blank, hidden)
     assert {:ok, revised_context} = Reader.read_validated(revised)
+    assert revised_context.declaration.version == {1, 7}
+    assert revised_context.catalog["Version"] == nil
+
+    # The HTML writer now starts at 1.7. Preserve the legacy-catalog upgrade case.
+    <<"%PDF-1.7", tail::binary>> = blank
+    assert {:ok, revised} = Stamp.overlay("%PDF-1.4" <> tail, hidden)
+    assert {:ok, revised_context} = Reader.read_validated(revised)
     assert revised_context.catalog["Version"] == {:name, "1.7"}
 
     assert {:ok, newer} =

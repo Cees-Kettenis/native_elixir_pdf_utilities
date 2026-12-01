@@ -43,6 +43,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   @doc """
   Renders paginated drawing instructions to a PDF binary.
 
+  Omit `pdf_version:` or pass integer `1` to write PDF 1.7.
+  Pass integer `2` to write PDF 2.0.
+
   Embedded-font text boxes may supply `:glyph_ids`, one positive glyph ID for
   each Unicode scalar in `:text`. These explicit runs paint selected glyphs
   without Latin ligature shaping or automatic kerning, and retain their original
@@ -170,16 +173,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
              {font_resources, next_object_id} <- font_resources(pages, 3),
              {:ok, font_resources} <-
                subset_font_resources(font_resources, context.subset_fonts) do
-          pdf =
-            pages_to_pdf(
-              pages,
-              context.metadata,
-              context.outlines,
-              context.compress_streams,
-              font_resources,
-              next_object_id,
-              context.pdf_forms
-            )
+          pdf = pages_to_pdf(pages, context, font_resources, next_object_id)
 
           case controls do
             [] ->
@@ -215,16 +209,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           {:ok, [NativeElixirPdfUtilities.Pdf.IncrementalWriter.object_entry()],
            [NativeElixirPdfUtilities.Pdf.Reader.value()], pos_integer()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def appearance_objects(frames, first_object_id) do
+  @spec appearance_objects(term(), term(), keyword()) ::
+          {:ok, [NativeElixirPdfUtilities.Pdf.IncrementalWriter.object_entry()],
+           [NativeElixirPdfUtilities.Pdf.Reader.value()], pos_integer()}
+          | {:error, {atom(), Diagnostics.diagnostic()}}
+  def appearance_objects(frames, first_object_id, opts \\ []) do
     Font.with_measurement_cache(fn ->
       HtmlValidator.with_render_budget(fn ->
-        with {:ok, context} <- WriterValidator.prepare_appearances(frames, first_object_id),
+        with {:ok, context} <- WriterValidator.prepare_appearances(frames, first_object_id, opts),
              {:ok, context} <-
                NativeElixirPdfUtilities.Validators.ColorFontValidator.prepare(context, []),
              {fonts, next} <- font_resources(context.pages, first_object_id),
              {:ok, fonts} <- subset_font_resources(fonts, context.subset_fonts) do
           frames = prepare_images(context.pages)
-          images = image_resources(frames, next, context.pdf_forms)
+          images = image_resources(frames, next, context)
           states_start = next + image_object_count(images)
           states = graphics_state_resources(frames, states_start)
           first_form_id = states_start + map_size(states)
@@ -279,18 +277,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     end)
   end
 
-  defp pages_to_pdf(
-         pages,
-         metadata,
-         outlines,
-         compress_streams?,
-         font_resources,
-         next_object_id,
-         pdf_forms
-       ) do
+  defp pages_to_pdf(pages, context, font_resources, next_object_id) do
+    %{metadata: metadata, outlines: outlines, compress_streams: compress_streams?} = context
+    trailer = WriterValidator.prepare_trailer(context.pdf_version)
     pages = prepare_images(pages)
 
-    image_resources = image_resources(pages, next_object_id, pdf_forms)
+    image_resources = image_resources(pages, next_object_id, context)
     graphics_state_object_id = next_object_id + image_object_count(image_resources)
     graphics_state_resources = graphics_state_resources(pages, graphics_state_object_id)
     first_page_object_id = graphics_state_object_id + map_size(graphics_state_resources)
@@ -303,7 +295,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         font_resources,
         image_resources,
         graphics_state_resources,
-        first_page_object_id
+        first_page_object_id,
+        context.pdf_version
       )
 
     page_object_ids = Enum.map(page_entries, & &1.page_object_id)
@@ -363,10 +356,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
     case map_size(metadata) do
       0 ->
-        objects_to_pdf(objects, nil)
+        objects_to_pdf(objects, nil, trailer)
 
       _ ->
-        objects_to_pdf(objects ++ [{next_object_id, metadata_object(metadata)}], next_object_id)
+        objects_to_pdf(
+          objects ++ [{next_object_id, metadata_object(metadata)}],
+          next_object_id,
+          trailer
+        )
     end
   end
 
@@ -526,13 +523,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          font_resources,
          image_resources,
          graphics_state_resources,
-         first_page_object_id
+         first_page_object_id,
+         pdf_version
        ) do
     multiple_pages? = length(pages) > 1
 
     {entries, next_object_id} =
       Enum.reduce(pages, {[], first_page_object_id}, fn page, {entries, next_object_id} ->
-        annotations = link_annotations(page)
+        annotations = WriterValidator.prepare_link_annotations(page, pdf_version)
         WriterValidator.reserve_container_entries(length(annotations))
 
         annotation_objects =
@@ -891,96 +889,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     end
   end
 
-  defp link_annotations(page) do
-    {page_width, page_height} = page.size
-
-    page.boxes
-    |> Enum.filter(fn box ->
-      (is_map_key(box, :link_url) or is_map_key(box, :link_destination)) and
-        box.type in [:text, :image, :link_region] and
-        (is_binary(:maps.get(:link_url, box, nil)) or
-           :maps.get(:link_destination, box, nil) != nil)
-    end)
-    |> Enum.flat_map(fn box ->
-      {width, height} =
-        case box.type do
-          :text ->
-            {Map.get(box, :annotation_width, Map.get(box, :width)),
-             Map.get(box, :line_height, box.font_size * 1.2)}
-
-          type when type in [:image, :link_region] ->
-            {box.width, box.height}
-        end
-
-      {region, clip} =
-        case Map.get(box, :link_rect) do
-          nil ->
-            {%{x: box.x, y: box.y, width: width, height: height}, Map.get(box, :clip)}
-
-          region ->
-            clip = Map.get(box, :clip)
-
-            content_clip =
-              if is_map(clip) and
-                   (Map.has_key?(clip, :inner_clip) or
-                      (Map.has_key?(clip, :border_radius) or Map.has_key?(clip, :border_radii))),
-                 do: clip,
-                 else: nil
-
-            {region, content_clip}
-        end
-
-      {left, bottom, right, top} =
-        case Map.fetch(box, :drawing_annotation_rect) do
-          {:ok, prepared} ->
-            prepared
-
-          :error ->
-            DrawingGeometry.intersect_clip(
-              {region.x, region.y, region.x + region.width, region.y + region.height},
-              DrawingGeometry.box_clip_bounds(clip)
-            )
-        end
-
-      {left, bottom, right, top} =
-        if Map.has_key?(box, :drawing_link_quad_points) do
-          {left, bottom, right, top}
-        else
-          {max(0, left), max(0, bottom), min(page_width, right), min(page_height, top)}
-        end
-
-      if right > left and top > bottom do
-        quads =
-          case Map.get(box, :link_quads) do
-            nil ->
-              nil
-
-            quads ->
-              NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry.clip_quads(
-                quads,
-                {left, bottom, right, top}
-              )
-          end
-
-        if quads == [] do
-          []
-        else
-          [
-            %{
-              destination: Map.get(box, :link_destination) || {:uri, box.link_url},
-              rect: {left, bottom, right, top},
-              quads: quads,
-              quad_points:
-                Map.get(box, :drawing_link_quad_points, Map.get(box, :link_quad_points))
-            }
-          ]
-        end
-      else
-        []
-      end
-    end)
-  end
-
   defp annotation_objects(annotation_objects, page_refs) do
     Enum.map(annotation_objects, fn {object_id, annotation} ->
       {object_id, annotation_object(annotation, page_refs)}
@@ -1028,16 +936,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   end
 
   defp quad_points(annotation) do
-    case {Map.get(annotation, :quad_points), Map.get(annotation, :quads)} do
-      {points, _} when is_list(points) ->
-        " /QuadPoints [#{Enum.map_join(points, " ", &format_number/1)}]"
-
-      {nil, nil} ->
-        ""
-
-      {nil, quads} ->
-        numbers = for quad <- quads, {x, y} <- quad, number <- [x, y], do: format_number(number)
-        " /QuadPoints [" <> Enum.join(numbers, " ") <> "]"
+    case annotation.quad_points do
+      nil -> ""
+      points -> " /QuadPoints [#{Enum.map_join(points, " ", &format_number(&1, 7))}]"
     end
   end
 
@@ -3527,7 +3428,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     end
   end
 
-  defp image_resources(pages, first_object_id, pdf_forms) do
+  defp image_resources(pages, first_object_id, context) do
     # Image and transparency resources share these candidates. Plain text boxes
     # do not need three separate resource collection passes.
     pages =
@@ -3551,7 +3452,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       resource =
         case image.format do
           :pdf_form ->
-            form = Map.fetch!(pdf_forms, image.data)
+            form = Map.fetch!(context.pdf_forms, image.data)
+            WriterValidator.validate_retained_pdf_form!(form, context.pdf_version)
 
             %{
               name: "Im#{index}",
@@ -4087,8 +3989,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     |> String.upcase()
   end
 
-  defp objects_to_pdf(objects, info_object_id) do
-    header = "%PDF-1.4\n%\xFF\xFF\xFF\xFF\n"
+  defp objects_to_pdf(objects, info_object_id, trailer) do
+    header = "%PDF-#{trailer.version}\n%\xFF\xFF\xFF\xFF\n"
 
     {body, offsets, position} =
       Enum.reduce(objects, {[], [], byte_size(header)}, fn {id, content},
@@ -4118,12 +4020,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
     info_reference = if is_integer(info_object_id), do: " /Info #{info_object_id} 0 R", else: ""
 
+    id_entry = if trailer.id == nil, do: [], else: [" /ID ", serialized_value(trailer.id)]
+
     output = [
       header,
       body,
       "xref\n0 #{size}\n0000000000 65535 f \n",
       xref_entries,
-      "trailer\n<< /Size #{size} /Root 1 0 R#{info_reference} >>\nstartxref\n#{xref_position}\n%%EOF\n"
+      "trailer\n<< /Size #{size} /Root 1 0 R#{info_reference}",
+      id_entry,
+      " >>\nstartxref\n#{xref_position}\n%%EOF\n"
     ]
 
     bytes = IO.iodata_length(output)

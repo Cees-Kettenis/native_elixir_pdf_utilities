@@ -16,8 +16,12 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
   alias NativeElixirPdfUtilities.Validators.InfoValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
   alias NativeElixirPdfUtilities.Validators.PdfFormValidator
+  alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Validators.PdfImageValidator
+  alias NativeElixirPdfUtilities.Validators.PdfAnnotationValidator
 
   @doc "Admits a generated PDF collection before allocating its entries."
   @spec reserve_container_entries(non_neg_integer()) :: :ok
@@ -141,6 +145,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           required(:pdf_forms) => %{binary() => map()},
           required(:metadata) => map(),
           required(:outlines) => [OutlineValidator.item()],
+          required(:pdf_version) => PdfVersionValidator.target(),
           required(:compress_streams) => boolean(),
           required(:subset_fonts) => boolean()
         }
@@ -321,7 +326,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
 
       {result, forms} =
         PdfFormValidator.with_prepared_sources(fn ->
-          prepare_artwork(changed_pages, :effect_pages)
+          prepare_artwork(changed_pages, :effect_pages, source.pdf_version)
         end)
 
       with {:ok, changed} <- result do
@@ -698,13 +703,15 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
   @doc false
   @spec prepare_appearances(term(), term()) ::
           {:ok, context()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_appearances(frames, first_object_id) do
+  @spec prepare_appearances(term(), term(), keyword()) ::
+          {:ok, context()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_appearances(frames, first_object_id, opts \\ []) do
     with_writer_preparation(fn ->
       case first_object_id do
         id when is_integer(id) and id > 0 ->
           HtmlValidator.check_render_resource(:max_entries, id, :writer)
 
-          prepare(frames, [], :appearances)
+          prepare(frames, opts, :appearances)
 
         _ ->
           Diagnostics.error(
@@ -716,6 +723,19 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           )
       end
     end)
+  end
+
+  @doc "Validates the objects an imported Form will copy into the selected output."
+  @spec validate_retained_pdf_form!(map(), PdfVersionValidator.target()) :: :ok
+  def validate_retained_pdf_form!(form, target) do
+    case PdfColorValidator.validate_import(form, target,
+           operation: :write_pdf,
+           module: NativeElixirPdfUtilities.HtmlToPdf.PdfWriter,
+           source: "imported PDF Form XObject"
+         ) do
+      :ok -> :ok
+      {:error, _} = error -> throw({:render_resource_limit, error})
+    end
   end
 
   defp with_writer_preparation(fun) do
@@ -781,6 +801,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
         case Keyword.keyword?(opts) do
           true ->
             with :ok <- HtmlValidator.validate_pdf_output_options(opts),
+                 {:ok, pdf_version} <- PdfVersionValidator.target(opts),
                  :ok <-
                    if(kind != :appearances,
                      do:
@@ -797,11 +818,12 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
                        normalized_outline_input(Keyword.get(opts, :outlines)),
                        length(pages)
                      ),
-                   {:ok, artwork} <- prepare_artwork(pages, kind) do
+                   {:ok, artwork} <- prepare_artwork(pages, kind, pdf_version) do
                 {:ok,
                  Map.merge(artwork, %{
                    metadata: metadata,
                    outlines: outlines,
+                   pdf_version: pdf_version,
                    compress_streams: Keyword.get(opts, :compress_streams, true),
                    subset_fonts: Keyword.get(opts, :subset_fonts, true)
                  })}
@@ -841,7 +863,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
     end
   end
 
-  defp prepare_artwork(pages, kind) do
+  defp prepare_artwork(pages, kind, pdf_version) do
     validity =
       Enum.reduce_while(pages, :ok, fn page, validity ->
         case valid_page?(page, kind) do
@@ -878,30 +900,39 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
             %{
               page
               | boxes:
-                  Enum.map(page.boxes, fn box ->
-                    styles =
-                      case Map.get(box, :border_styles) do
-                        styles when is_map(styles) -> Map.values(styles)
-                        _ -> []
+                  Enum.map(page.boxes, fn
+                    %{type: :image, image: %{bits_per_component: depth} = image} = box ->
+                      mask_depth = if is_binary(Map.get(image, :alpha_data)), do: depth
+
+                      case PdfImageValidator.validate_version(depth, mask_depth, pdf_version) do
+                        :ok -> box
+                        {:error, _} = error -> throw({:render_resource_limit, error})
                       end
 
-                    if Map.get(box, :type) == :rect and
-                         Map.get(box, :shape, :rectangle) == :rectangle and
-                         Map.get(box, :snap_to_css_pixel_grid, false) and
-                         Map.get(box, :border_radius, 0) > 0 and
-                         (is_nil(Map.get(box, :form_owner)) or
-                            Map.get(box, :role) in [
-                              :temporal_host,
-                              :css_control_host
-                            ]) and
-                         Enum.any?(styles, &(&1 in [:dotted, :dashed])) do
-                      Map.put(box, :css_border_surface, %{
-                        alpha: 1.0,
-                        clip: Map.take(box, [:x, :y, :width, :height, :border_radius])
-                      })
-                    else
-                      box
-                    end
+                    box ->
+                      styles =
+                        case Map.get(box, :border_styles) do
+                          styles when is_map(styles) -> Map.values(styles)
+                          _ -> []
+                        end
+
+                      if Map.get(box, :type) == :rect and
+                           Map.get(box, :shape, :rectangle) == :rectangle and
+                           Map.get(box, :snap_to_css_pixel_grid, false) and
+                           Map.get(box, :border_radius, 0) > 0 and
+                           (is_nil(Map.get(box, :form_owner)) or
+                              Map.get(box, :role) in [
+                                :temporal_host,
+                                :css_control_host
+                              ]) and
+                           Enum.any?(styles, &(&1 in [:dotted, :dashed])) do
+                        Map.put(box, :css_border_surface, %{
+                          alpha: 1.0,
+                          clip: Map.take(box, [:x, :y, :width, :height, :border_radius])
+                        })
+                      else
+                        box
+                      end
                   end)
             }
           end)
@@ -992,6 +1023,120 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           module: __MODULE__
         )
     end
+  end
+
+  @doc "Prepares final link annotations from the rendered page's link boxes."
+  @spec prepare_link_annotations(map(), PdfVersionValidator.version()) :: [map()]
+  def prepare_link_annotations(page, target) do
+    {page_width, page_height} = page.size
+
+    page.boxes
+    |> Enum.filter(fn box ->
+      (is_map_key(box, :link_url) or is_map_key(box, :link_destination)) and
+        box.type in [:text, :image, :link_region] and
+        (is_binary(:maps.get(:link_url, box, nil)) or
+           :maps.get(:link_destination, box, nil) != nil)
+    end)
+    |> Enum.flat_map(fn box ->
+      {width, height} =
+        case box.type do
+          :text ->
+            {Map.get(box, :annotation_width, Map.get(box, :width)),
+             Map.get(box, :line_height, box.font_size * 1.2)}
+
+          type when type in [:image, :link_region] ->
+            {box.width, box.height}
+        end
+
+      {region, clip} =
+        case Map.get(box, :link_rect) do
+          nil ->
+            {%{x: box.x, y: box.y, width: width, height: height}, Map.get(box, :clip)}
+
+          region ->
+            clip = Map.get(box, :clip)
+
+            content_clip =
+              if is_map(clip) and
+                   (Map.has_key?(clip, :inner_clip) or
+                      (Map.has_key?(clip, :border_radius) or Map.has_key?(clip, :border_radii))),
+                 do: clip,
+                 else: nil
+
+            {region, content_clip}
+        end
+
+      {left, bottom, right, top} =
+        case Map.fetch(box, :drawing_annotation_rect) do
+          {:ok, prepared} ->
+            prepared
+
+          :error ->
+            DrawingGeometry.intersect_clip(
+              {region.x, region.y, region.x + region.width, region.y + region.height},
+              DrawingGeometry.box_clip_bounds(clip)
+            )
+        end
+
+      {left, bottom, right, top} =
+        if Map.has_key?(box, :drawing_link_quad_points) do
+          {left, bottom, right, top}
+        else
+          {max(0, left), max(0, bottom), min(page_width, right), min(page_height, top)}
+        end
+
+      if right > left and top > bottom do
+        rect = {left, bottom, right, top}
+
+        polygons =
+          case {Map.get(box, :drawing_link_quad_points, Map.get(box, :link_quad_points)),
+                Map.get(box, :link_quads)} do
+            {points, _} when is_list(points) ->
+              for [x1, y1, x2, y2, x3, y3, x4, y4] <- Enum.chunk_every(points, 8) do
+                [{x1, y1}, {x2, y2}, {x4, y4}, {x3, y3}]
+              end
+
+            {nil, quads} when is_list(quads) ->
+              NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry.clip_quads(quads, rect)
+
+            {nil, nil} ->
+              nil
+          end
+
+        result =
+          if polygons == nil,
+            do: {:ok, nil},
+            else: PdfAnnotationValidator.prepare_link_quads(polygons, rect, target)
+
+        case result do
+          {:ok, []} ->
+            []
+
+          {:ok, points} ->
+            [
+              %{
+                destination: Map.get(box, :link_destination) || {:uri, box.link_url},
+                rect: rect,
+                quad_points: points
+              }
+            ]
+
+          {:error, _} = error ->
+            throw({:render_resource_limit, error})
+        end
+      else
+        []
+      end
+    end)
+  end
+
+  @doc "Prepares the selected version and file identifier for a new HTML PDF trailer."
+  @spec prepare_trailer(PdfVersionValidator.target()) :: %{version: String.t(), id: list() | nil}
+  def prepare_trailer(version) do
+    %{
+      version: PdfVersionValidator.format(version),
+      id: PdfValidator.fresh_file_identifier(version)
+    }
   end
 
   defp normalized_outline_input(outlines) do
@@ -2439,7 +2584,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
             throw({:render_resource_limit, error})
 
           {:error, {_reason, %{stage: stage}}} = error
-          when stage in [:geometry, :optional_content] ->
+          when stage in [:geometry, :optional_content, :version] ->
             throw({:render_resource_limit, error})
 
           {:error, _diagnostic} ->

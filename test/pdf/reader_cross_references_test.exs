@@ -14,6 +14,15 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderCrossReferencesTest do
     assert Reader.decoded_stream(document, {:ref, {3, 0}}) == {:ok, stream}
   end
 
+  test "treats an unused unknown xref stream entry as null" do
+    # Original boundary-audit bytes. Object 5 has xref type 23.
+    source = File.read!(Paths.fixture("pdf_reader/unknown-xref-stream-entry.pdf"))
+    assert {:ok, document} = Reader.read(source)
+    assert document.xref[5] == :unavailable
+    refute Map.has_key?(document.objects, {5, 0})
+    assert {:ok, nil} = Reader.resolve(document, {:ref, {5, 0}})
+  end
+
   defp compressed_length_pdf(stream) do
     header = "%PDF-1.7\n"
 
@@ -329,6 +338,41 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderCrossReferencesGlobalStateTest do
     assert_error(Reader.resolve(document, {:ref, {3, 7}}), :invalid_pdf_input, :resolution)
   end
 
+  test "an unknown xref entry shadows an object from a previous revision" do
+    base =
+      classic_pdf([
+        {1, 0, "<< /Type /Catalog /Pages 2 0 R >>"},
+        {2, 0, "<< /Type /Pages /Kids [] /Count 0 >>"},
+        {3, 0, "(older object)"}
+      ])
+
+    assert {:ok, old} = Reader.read(base.pdf)
+    assert {:ok, {:string, "older object"}} = Reader.resolve(old, {:ref, {3, 0}})
+    offset = byte_size(base.pdf)
+
+    updated =
+      base.pdf <>
+        "4 0 obj\n<< /Type /XRef /Size 5 /Index [3 2] /W [1 4 2] " <>
+        "/Root 1 0 R /Prev #{base.xref} /Length 14 >>\nstream\n" <>
+        <<23, 0::32, 0::16, 1, offset::32, 0::16>> <>
+        "\nendstream\nendobj\nstartxref\n#{offset}\n%%EOF\n"
+
+    assert {:ok, document} = Reader.read(updated)
+    assert document.xref[3] == :unavailable
+    refute Map.has_key?(document.objects, {3, 0})
+    assert {:ok, nil} = Reader.resolve(document, {:ref, {3, 0}})
+
+    # A known row with an out-of-bounds offset still produces a diagnostic.
+    assert {:error, {:invalid_pdf_input, %{stage: :xref}}} =
+             Reader.read(
+               :binary.replace(updated, <<23, 0::32, 0::16>>, <<1, 999_999::32, 0::16>>)
+             )
+
+    # A catalog required to be a dictionary cannot resolve to an unknown row.
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} =
+             Reader.read(:binary.replace(updated, "/Root 1 0 R", "/Root 3 0 R", [:global]))
+  end
+
   test "does not scan inactive indirect-length streams past a live object's endobj" do
     generated =
       classic_pdf([
@@ -457,7 +501,6 @@ defmodule NativeElixirPdfUtilities.Pdf.ReaderCrossReferencesGlobalStateTest do
       xref_stream_pdf(index: [0, 2, 1, 2]),
       xref_stream_pdf(index: [0, 5]),
       xref_stream_pdf(index: [0]),
-      xref_stream_pdf(entry_type: 3),
       xref_stream_pdf(widths: [1, 4, 3], generation: 65_536),
       xref_stream_pdf(data_suffix: <<0>>),
       xref_stream_pdf(type: "NotXRef")

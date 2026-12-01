@@ -658,7 +658,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriterTest do
     ]
 
     assert {:ok, pdf} = PdfWriter.render(pages)
-    assert String.starts_with?(pdf, "%PDF-1.4")
+    assert String.starts_with?(pdf, "%PDF-1.7")
     assert pdf =~ "/MediaBox [0 0 595.28 841.89]"
     assert pdf =~ "BT /F1 12 Tf 0 0 0 rg 56.69 773.2 Td (Hello) Tj ET"
     assert pdf =~ "startxref"

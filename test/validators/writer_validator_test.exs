@@ -4,6 +4,66 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidatorTest do
   alias NativeElixirPdfUtilities.Validators.WriterValidator
   alias NativeElixirPdfUtilities.HtmlToPdf.{Font, PdfWriter}
 
+  test "replacement image and link artwork retain their minimum PDF versions" do
+    image = %{
+      type: :image,
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      image: %{
+        format: :png,
+        data: <<0x1234::16>>,
+        width_px: 1,
+        height_px: 1,
+        color_space: :device_gray,
+        bits_per_component: 16
+      }
+    }
+
+    assert {:ok, source} =
+             WriterValidator.prepare_effect_source([%{size: {20, 20}, boxes: []}], [])
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: image_error}}} =
+             WriterValidator.prepare_effect_output(%{source | pdf_version: {1, 4}}, [[image]])
+
+    assert image_error =~ "16-bit image samples"
+
+    region = %{
+      type: :link_region,
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      link_quad_points: [0, 10, 10, 10, 0, 0, 10, 0],
+      link_url: "https://example.test/quad"
+    }
+
+    assert {:ok, %{pages: [page]}} =
+             WriterValidator.prepare([%{size: {20, 20}, boxes: [region]}], [])
+
+    assert {:render_resource_limit,
+            {:error, {:unsupported_pdf_feature, %{stage: :version, message: link_error}}}} =
+             catch_throw(WriterValidator.prepare_link_annotations(page, {1, 5}))
+
+    assert link_error =~ "/QuadPoints"
+  end
+
+  test "a link quad clipped entirely off the page leaves no rectangular annotation" do
+    region = %{
+      type: :link_region,
+      x: -10,
+      y: 0,
+      width: 20,
+      height: 10,
+      link_quads: [[{-10, 0}, {-1, 0}, {-1, 10}, {-10, 10}]],
+      link_url: "https://example.test/off-page"
+    }
+
+    assert {:ok, pdf} = PdfWriter.render([%{size: {20, 20}, boxes: [region]}])
+    refute pdf =~ "/Subtype /Link"
+  end
+
   test "drawing group accessible text must be valid UTF-8" do
     drawing = %{
       type: :drawing_group,
@@ -253,13 +313,13 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidatorTest do
         area =
           Enum.chunk_every(points, 8)
           |> Enum.reduce(0.0, fn [a, b, c, d, e, f, g, h], total ->
-            ring = [{a, b}, {c, d}, {g, h}, {e, f}]
+            ring = [{a, b}, {c, d}, {e, f}, {g, h}]
 
             signed =
               Enum.zip(ring, tl(ring) ++ [hd(ring)])
               |> Enum.reduce(0.0, fn {{x, y}, {u, v}}, sum -> sum + x * v - u * y end)
 
-            total + abs(signed) / 2
+            total + signed / 2
           end)
 
         assert_in_delta area, 120.0, 0.001

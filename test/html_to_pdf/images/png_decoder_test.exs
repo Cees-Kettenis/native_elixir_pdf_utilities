@@ -14,6 +14,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoderTest do
     assert FlateValidator.chunk({:need_dictionary, 1, ["partial"]}) == :invalid_data
   end
 
+  test "preserves the exact 16-bit image and soft-mask samples in both write targets" do
+    alias NativeElixirPdfUtilities.Info
+    alias NativeElixirPdfUtilities.Pdf.Reader
+
+    image = PNG.build(2, 1, 6, 16, 0, fn x, _ -> [0x1234 + x, 0x2345, 0x3456, 0x1234 + x] end)
+
+    for {version, options} <- [{"1.7", []}, {"1.7", [pdf_version: 1]}, {"2.0", [pdf_version: 2]}] do
+      assert {:ok, pdf} =
+               HtmlToPdf.render(
+                 ~s(<img src="rgba16">),
+                 Keyword.put(options, :assets, %{"rgba16" => {:bytes, image}})
+               )
+
+      assert {:ok, ^version} = Info.version(pdf)
+      assert {:ok, document} = Reader.read(pdf)
+
+      [{ref, mask_ref}] =
+        for {ref, %{value: %{"Subtype" => {:name, "Image"}, "SMask" => mask_ref}}} <-
+              document.objects,
+            do: {{:ref, ref}, mask_ref}
+
+      assert {:ok, %{"BitsPerComponent" => 16}} = Reader.dictionary(document, ref)
+      assert {:ok, %{"BitsPerComponent" => 16}} = Reader.dictionary(document, mask_ref)
+
+      assert {:ok, <<0x1234::16, 0x2345::16, 0x3456::16, 0x1235::16, 0x2345::16, 0x3456::16>>} =
+               Reader.decoded_stream(document, ref)
+
+      assert {:ok, <<0x1234::16, 0x1235::16>>} = Reader.decoded_stream(document, mask_ref)
+    end
+  end
+
   test "images with identical samples but different geometry have distinct PDF resources" do
     a = PNG.build(2, 1, 0, 8, 0, fn _, _ -> [128] end)
     b = PNG.build(1, 2, 0, 8, 0, fn _, _ -> [128] end)

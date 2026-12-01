@@ -550,8 +550,10 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
         end
 
       _ ->
+        version = if context.declaration.version == {2, 0}, do: [pdf_version: 2], else: []
+
         with {:ok, objects, appearances, next} <-
-               PdfWriter.appearance_objects(pages, context.document.trailer["Size"]),
+               PdfWriter.appearance_objects(pages, context.document.trailer["Size"], version),
              :ok <- FormValidator.capacity(context, length(objects) + extra_objects) do
           {:ok, objects, appearances, next}
         end

@@ -283,6 +283,7 @@ Pass options to `HtmlToPdf.render/2` or `render_file/3`.
 | `:compress_streams` | `true` | Compress eligible PDF streams |
 | `:subset_fonts` | `true` | Embed only needed TrueType or CFF outlines when permitted |
 | `:forms` | `:interactive` | Editable fields or `:static` artwork |
+| `:pdf_version` | `1` | Integer `1` writes PDF 1.7. Integer `2` writes PDF 2.0 |
 | `:metadata` | HTML title | Document information such as title and author |
 | `:outlines` | CSS-authored bookmarks | Omit or pass `nil` to use CSS. Pass `false` to disable bookmarks, `:headings` for visible headings, or a list for explicit bookmarks |
 | `:page_furniture` | Disabled | Header/footer templates and page-number tokens |

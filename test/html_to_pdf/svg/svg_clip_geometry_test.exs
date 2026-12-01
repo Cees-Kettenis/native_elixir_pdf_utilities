@@ -26,7 +26,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgClipGeometryTest do
     }
 
     assert {:ok, pdf} = PdfWriter.render([%{size: {100, 100}, boxes: [region]}])
-    assert pdf =~ "/QuadPoints [0 20 0 20 0 0 20 0]"
+    assert {:ok, pdf_document} = NativeElixirPdfUtilities.Pdf.Reader.read(pdf)
+
+    [points] =
+      for %{value: %{"Subtype" => {:name, "Link"}, "QuadPoints" => points}} <-
+            Map.values(pdf_document.objects),
+          do: points
+
+    # The triangular hit area is tiled with three nondegenerate quads.
+    assert length(points) == 3 * 8
+
+    for quad <- Enum.chunk_every(points, 8) do
+      vertices = Enum.chunk_every(quad, 2)
+      assert length(Enum.uniq(vertices)) == 4
+      assert Enum.all?(vertices, fn [x, y] -> x >= 0 and y >= 0 and x + y <= 20 end)
+    end
 
     rectangle = %{
       type: :rect,
@@ -163,7 +177,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgClipGeometryGlobalStateTest do
     }
 
     assert {:ok, pdf} = PdfWriter.render([%{size: {100, 100}, boxes: [group]}])
-    assert pdf =~ "/QuadPoints [20 40 40 40 20 20 40 20]"
+    assert pdf =~ "/QuadPoints [20 20 40 20 40 40 20 40]"
     Limits.install(Map.put(limits, :max_work, 10))
 
     assert {:error, {:resource_limit_exceeded, %{message: message}}} =

@@ -119,6 +119,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:hyphenation_dictionaries, %{optional(String.t()) => hyphenation_dictionary()}}
           | {:metadata, pdf_metadata()}
           | {:outlines, outlines()}
+          | {:pdf_version, 1 | 2}
           | {:page_furniture, page_furniture() | false | nil}
           | {:unsupported_glyphs, unsupported_glyphs()}
           | {:compress_streams, boolean()}
@@ -146,12 +147,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | :unsupported_font
           | :unsupported_glyph
           | :unsupported_html
+          | :unsupported_pdf_feature
           | File.posix()
   @type error_detail :: Diagnostics.diagnostic()
   @type detailed_error_reason :: {error_reason(), error_detail()}
 
   @doc """
   Renders an HTML document to a PDF binary.
+
+  Omit `pdf_version:` or pass integer `1` to write PDF 1.7.
+  Pass integer `2` to write PDF 2.0.
 
   Authored nonvoid HTML elements require closing tags by default. Set `html_recovery: true`
   for optional end tags, unclosed HTML elements at end of input, and browser
