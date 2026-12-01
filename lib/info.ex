@@ -9,8 +9,10 @@ defmodule NativeElixirPdfUtilities.Info do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.InfoWriter
+  alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.InfoValidator
+  alias NativeElixirPdfUtilities.Validators.IncrementalValidator
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @typedoc "Common fields from the active PDF information dictionary."
@@ -26,6 +28,7 @@ defmodule NativeElixirPdfUtilities.Info do
 
   @type error_reason ::
           :operation_worker_failed
+          | :invalid_options
           | Reader.error_reason()
 
   @doc """
@@ -64,17 +67,22 @@ defmodule NativeElixirPdfUtilities.Info do
   be valid UTF-8. Dates accept `Date`, `NaiveDateTime`, `DateTime`, ISO 8601
   strings, and valid PDF date strings. Dates must be representable with a
   four-digit year from 0000 to 9999; negative years return a diagnostic.
+
+  Set `pdf_version: 2` to write at effective PDF 2.0. Ordinary edits default to
+  1.7, also selected by `pdf_version: 1`. An empty patch with an explicit
+  target can update the version or supply missing PDF 2.0 file identifiers.
   """
-  @spec put(binary(), map() | keyword()) ::
+  @spec put(binary(), map() | keyword(), keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def put(pdf, fields) do
+  def put(pdf, fields, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_info, fn ->
-      with {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
+      with {:ok, target} <- IncrementalValidator.target(opts) |> own_error(:put_info),
+           {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
            {:ok, context} <- read_context(pdf, :put_info),
            {:ok, prepared} <- InfoValidator.prepare_write(context, patch) |> own_error(:put_info) do
         case map_size(patch) do
-          0 -> {:ok, pdf}
-          _ -> InfoWriter.write(context, prepared.dictionary) |> own_error(:put_info)
+          0 -> IncrementalWriter.write(context, [], target) |> own_error(:put_info)
+          _ -> InfoWriter.write(context, prepared.dictionary, target) |> own_error(:put_info)
         end
       end
     end)

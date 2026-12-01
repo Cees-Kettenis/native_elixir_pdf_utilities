@@ -14,6 +14,7 @@ defmodule NativeElixirPdfUtilities.Validators.OutlineValidator do
   alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.InfoValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
 
   @item_keys [:title, :page, :view, :open, :children]
@@ -126,6 +127,52 @@ defmodule NativeElixirPdfUtilities.Validators.OutlineValidator do
 
       _ ->
         error(:invalid_pdf_input, "shared PDF validation context is malformed")
+    end
+  end
+
+  @doc "Checks retained bookmark titles before upgrading their text encoding rules."
+  @spec validate_pdf20_upgrade(PdfValidator.document(), map()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_pdf20_upgrade(document, catalog) do
+    PdfValidator.with_reference_resolution([missing_reference: :null], fn opts ->
+      with {:ok, root} <- PdfValidator.optional_entry(document, catalog, "Outlines", %{}, opts),
+           {:ok, root} <- PdfValidator.dictionary(document, root, opts) do
+        # Traverse only title-bearing nodes. Destinations and actions remain opaque to the edit.
+        validate_retained_titles(document, [{root["First"], 1}], %{}, opts)
+      end
+    end)
+  end
+
+  defp validate_retained_titles(document, pending, seen, opts) do
+    case pending do
+      [] ->
+        :ok
+
+      [{nil, _depth} | rest] ->
+        validate_retained_titles(document, rest, seen, opts)
+
+      [{entry, depth} | rest] ->
+        cond do
+          depth > Limits.get(:max_depth) or map_size(seen) >= Limits.get(:max_entries) ->
+            limit_error("retained outline exceeds traversal limits")
+
+          Map.has_key?(seen, entry) ->
+            error(:invalid_pdf_input, "retained outline contains a cycle or repeated item")
+
+          true ->
+            with {:ok, item} <- PdfValidator.resolve(document, entry, opts),
+                 {:ok, item} <- PdfValidator.dictionary(document, item || %{}, opts),
+                 :ok <-
+                   PdfVersionValidator.validate_legacy_text(
+                     document,
+                     item["Title"],
+                     "/Outlines /Title",
+                     opts
+                   ) do
+              next = [{item["First"], depth + 1}, {item["Next"], depth} | rest]
+              validate_retained_titles(document, next, Map.put(seen, entry, true), opts)
+            end
+        end
     end
   end
 

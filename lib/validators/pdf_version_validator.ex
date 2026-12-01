@@ -74,6 +74,27 @@ defmodule NativeElixirPdfUtilities.Validators.PdfVersionValidator do
     end
   end
 
+  @doc "Diagnoses a retained legacy text string whose meaning would change in PDF 2.0."
+  @spec validate_legacy_text(PdfValidator.document(), PdfValidator.value(), binary(), keyword()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_legacy_text(document, value, field, opts) do
+    # ISO 32000-2, 7.9.2.2 adds a UTF-8 BOM that was PDFDocEncoding in 1.x.
+    case PdfValidator.resolve(document, value, opts) do
+      {:ok, {kind, <<0xEF, 0xBB, 0xBF, _::binary>>}} when kind in [:hex, :string] ->
+        Diagnostics.error(
+          :version,
+          :unsupported_pdf_feature,
+          "retained #{field} begins with PDFDocEncoding bytes that PDF 2.0 interprets as a UTF-8 marker"
+        )
+
+      {:ok, _} ->
+        :ok
+
+      {:error, _} = failure ->
+        failure
+    end
+  end
+
   @doc "Reports the source extensions that an artwork import cannot retain."
   @spec unsupported_extension_import(declaration()) :: {:error, Diagnostics.detailed_error()}
   def unsupported_extension_import(%{extensions: extensions, version: version}) do

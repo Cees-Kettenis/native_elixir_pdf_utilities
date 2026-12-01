@@ -63,6 +63,44 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
     end
   end
 
+  @doc "Checks that the target pages supply the output intents required by imported artwork."
+  @spec validate_overlay_intents(map(), map(), [{map(), map()}], PdfVersionValidator.target()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_overlay_intents(source, destination, pairs, target) do
+    source_pages = overlay_intent_pages(pairs, 0)
+
+    with {:ok, source_intents} <- prepare_output_intents(source, source_pages, target, []),
+         true <- map_size(source_intents.pages) > 0,
+         {:ok, destination_intents} <-
+           prepare_output_intents(destination, overlay_intent_pages(pairs, 1), target, []) do
+      validate_each(pairs, fn {source_page, target_page} ->
+        source = Map.fetch!(source_intents.pages, source_page.ref).effective
+
+        destination =
+          Map.get(destination_intents.pages, target_page.ref, %{effective: []}).effective
+
+        if intent_signatures(source) -- intent_signatures(destination) == [] do
+          :ok
+        else
+          intent_error(
+            "overlay page #{source_page.page_number} /OutputIntents cannot be preserved on target page #{target_page.page_number}",
+            []
+          )
+        end
+      end)
+    else
+      false -> :ok
+      {:error, _} = failure -> failure
+    end
+  end
+
+  defp overlay_intent_pages(pairs, index) do
+    pairs
+    |> Stream.map(&elem(&1, index))
+    |> Enum.uniq_by(& &1.ref)
+    |> Enum.map(&{&1.ref, &1.page_number, &1.dictionary})
+  end
+
   @doc "Returns original indirect objects needed by the effective retained output intents."
   @spec output_intent_references(intents()) :: [PdfValidator.ref()]
   def output_intent_references(intents) do

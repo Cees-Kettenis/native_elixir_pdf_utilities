@@ -27,9 +27,11 @@ Each input map requires binary `:bytes` and a UTF-8 `:filename`. Optional
 `..`, or contain path separators or NUL. Unknown metadata keys and duplicate
 names are rejected, including collisions with existing attachments.
 
-`embed/3` currently accepts only an empty options list. Existing attachments
-and unrelated catalog name trees are preserved. Empty input returns the
-original PDF. Writes are incremental and reject signed documents.
+Existing attachments and unrelated catalog name trees are preserved. Writes
+are incremental, reject signed documents, and default to effective PDF 1.7.
+Pass `pdf_version: 2` to embed into a PDF 2.0 revision. Filenames and
+descriptions use Unicode text strings in the selected version. Empty input
+follows the [incremental version rules](pdf-information.md#updating-information).
 
 The complete output, including the original PDF and attachment metadata, must
 fit both `max_output_bytes` and `max_input_bytes`. See

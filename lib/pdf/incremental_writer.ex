@@ -13,20 +13,18 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
 
   @type object_body :: {:value, PdfValidator.value()} | {:stream, map(), binary()}
   @type object_entry :: {non_neg_integer(), non_neg_integer(), object_body()}
+  @type target :: IncrementalValidator.request() | :preserve
 
   @doc false
-  @spec write(PdfValidator.context(), [object_entry()]) ::
+  @spec write(PdfValidator.context(), [object_entry()], target()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def write(context, objects) do
-    with {:ok, output} <- prepare(context, objects) do
+  def write(context, objects, target \\ :preserve) do
+    with {:ok, output} <- prepare(context, objects, target) do
       {:ok, IO.iodata_to_binary(output)}
     end
   end
 
-  @doc false
-  @spec prepare(PdfValidator.context(), [object_entry()]) ::
-          {:ok, iodata()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare(context, objects) do
+  defp prepare(context, objects, target) do
     case context do
       %{
         document: %{
@@ -37,13 +35,29 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
       }
       when is_binary(pdf) and is_map(trailer) and is_integer(previous_xref_offset) and
              is_list(objects) ->
-        with :ok <- IncrementalValidator.validate_revision_capacity(context),
-             :ok <- IncrementalValidator.validate_root(trailer) do
-          write_increment(pdf, trailer, previous_xref_offset, objects)
+        case prepare_revision(context, objects, target) do
+          {:ok, :unchanged} ->
+            {:ok, pdf}
+
+          {:ok, {trailer, objects}} ->
+            with :ok <- IncrementalValidator.validate_revision_capacity(context),
+                 :ok <- IncrementalValidator.validate_root(trailer) do
+              write_increment(pdf, trailer, previous_xref_offset, objects)
+            end
+
+          error ->
+            error
         end
 
       _ ->
         error("prepared incremental write context is malformed")
+    end
+  end
+
+  defp prepare_revision(context, objects, target) do
+    case target do
+      :preserve -> {:ok, {context.document.trailer, objects}}
+      target -> IncrementalValidator.prepare_revision(context, objects, target)
     end
   end
 

@@ -7,7 +7,7 @@ defmodule NativeElixirPdfUtilities.Attachments do
   No files are fetched, executed, extracted to disk, or automatically launched.
   """
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Pdf.{AttachmentWriter, Reader}
+  alias NativeElixirPdfUtilities.Pdf.{AttachmentWriter, IncrementalWriter, Reader}
   alias NativeElixirPdfUtilities.Validators.AttachmentValidator
 
   @doc "Lists embedded filenames, descriptions, MIME types and declared byte sizes without extracting files."
@@ -31,20 +31,21 @@ defmodule NativeElixirPdfUtilities.Attachments do
   Optional `:description` and `:mime_type` describe the file. Recognized magic
   bytes take precedence over extension inference; clear conflicts return a
   diagnostic. Unknown types use `application/octet-stream`. Duplicate filenames
-  are rejected. Options currently must be empty.
+  are rejected. Revisions default to effective PDF 1.7. Pass `pdf_version: 2`
+  to select PDF 2.0.
   """
   @spec embed(binary(), [map()], keyword()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def embed(pdf, attachments, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :embed, fn ->
       result =
-        with {:ok, attachments} <- AttachmentValidator.prepare(attachments, opts, pdf),
+        with {:ok, attachments, target} <- AttachmentValidator.prepare(attachments, opts, pdf),
              {:ok, context} <- Reader.read_admitted(pdf),
              {:ok, existing} <- AttachmentValidator.inspect_document(context),
              :ok <- AttachmentValidator.prepare_write(context, existing, attachments) do
           case attachments do
-            [] -> {:ok, pdf}
-            _ -> AttachmentWriter.write(context, existing, attachments)
+            [] -> IncrementalWriter.write(context, [], target)
+            _ -> AttachmentWriter.write(context, existing, attachments, target)
           end
         end
 

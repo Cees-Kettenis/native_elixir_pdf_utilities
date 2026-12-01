@@ -13,6 +13,7 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
   alias NativeElixirPdfUtilities.Validators.PdfDateValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.CollectionValidator
 
   alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
@@ -167,6 +168,24 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
       false -> error(:input, "prepared information patch is malformed")
       {:error, _} = write_error -> write_error
     end
+  end
+
+  @doc "Checks the resulting information dictionary for text affected by a PDF 2.0 upgrade."
+  @spec validate_pdf20_upgrade(PdfValidator.document()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_pdf20_upgrade(document) do
+    PdfValidator.with_reference_resolution([missing_reference: :null], fn opts ->
+      with {:ok, value} <-
+             PdfValidator.optional_entry(document, document.trailer, "Info", %{}, opts),
+           {:ok, dictionary} <- PdfValidator.dictionary(document, value, opts) do
+        Enum.reduce_while(dictionary, :ok, fn {key, value}, :ok ->
+          case PdfVersionValidator.validate_legacy_text(document, value, "/Info /#{key}", opts) do
+            :ok -> {:cont, :ok}
+            {:error, _} = failure -> {:halt, failure}
+          end
+        end)
+      end
+    end)
   end
 
   @doc false

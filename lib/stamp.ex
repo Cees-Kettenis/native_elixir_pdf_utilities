@@ -9,6 +9,7 @@ defmodule NativeElixirPdfUtilities.Stamp do
 
   Successful operations append an incremental revision. Existing document
   bytes, metadata, outlines, forms, and unselected page objects remain intact.
+  Revisions default to effective PDF 1.7. Use `pdf_version: 2` for PDF 2.0.
   PDF overlays import page artwork only; annotations, outlines, metadata, and
   interactive forms from the overlay PDF are not copied.
   """
@@ -44,11 +45,13 @@ defmodule NativeElixirPdfUtilities.Stamp do
           | {:opacity, number()}
           | {:rotation, number()}
           | {:system_font_discovery, boolean()}
+          | {:pdf_version, 1 | 2}
   @type overlay_option ::
           {:pages, :all | [page_selector()]}
           | {:overlay_pages, :match | {:repeat, pos_integer()}}
           | {:fit, :exact | :contain | :cover | :stretch}
           | {:opacity, number()}
+          | {:pdf_version, 1 | 2}
   @type error_reason ::
           :operation_worker_failed
           | :encrypted_pdf

@@ -5,6 +5,7 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
   alias NativeElixirPdfUtilities.Pdf.TextEncoding
   alias NativeElixirPdfUtilities.Validators.PdfDateValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @type pdf_date :: PdfDateValidator.pdf_date()
 
@@ -82,6 +83,16 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
           _ ->
             {:hex, <<0xFE, 0xFF>> <> :unicode.characters_to_binary(text, :utf8, {:utf16, :big})}
         end
+    end
+  end
+
+  @doc "Encodes a text string for the selected output version."
+  @spec encode_text(String.t(), PdfVersionValidator.target()) ::
+          {:string, binary()} | {:hex, binary()}
+  def encode_text(text, version) do
+    case version do
+      {1, 7} -> encode_text(text)
+      {2, 0} -> {:hex, <<0xEF, 0xBB, 0xBF, text::binary>>}
     end
   end
 

@@ -3,7 +3,144 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
 
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
+
+  alias NativeElixirPdfUtilities.Validators.{
+    AttachmentValidator,
+    InfoValidator,
+    OutlineValidator,
+    PdfAnnotationValidator,
+    PdfValidator,
+    PdfVersionValidator
+  }
+
+  @type request :: PdfVersionValidator.target() | nil
+  @identifier_bytes 16
+
+  @doc "Validates version-only options and distinguishes omission from an explicit target."
+  @spec target(term()) :: {:ok, request()} | {:error, Diagnostics.detailed_error()}
+  def target(options) do
+    case options do
+      [] -> {:ok, nil}
+      [pdf_version: _] -> PdfVersionValidator.target(options)
+      _ -> Diagnostics.error(:options, :invalid_options, "expected only the pdf_version option")
+    end
+  end
+
+  @doc "Prepares the catalog and trailer for a versioned incremental edit."
+  @spec prepare_revision(PdfValidator.context(), [IncrementalWriter.object_entry()], request()) ::
+          {:ok, :unchanged | {map(), [IncrementalWriter.object_entry()]}}
+          | {:error, Diagnostics.detailed_error()}
+  def prepare_revision(context, objects, requested) do
+    if objects == [] and is_nil(requested) do
+      {:ok, :unchanged}
+    else
+      target = requested || {1, 7}
+      source = context.declaration.version
+
+      with :ok <-
+             PdfVersionValidator.require_version(target, source, "incremental edit of source PDF"),
+           :ok <- validate_extensions(context.declaration, target),
+           {:ok, identifier} <- resolve_identifier(context.document),
+           :ok <- validate_identifier_size(identifier, source, target),
+           :ok <- validate_revision_features(context, objects, target) do
+        repair_identifier? = target == {2, 0} and is_nil(identifier)
+
+        if objects == [] and source == target and not repair_identifier? do
+          {:ok, :unchanged}
+        else
+          identifier = identifier || PdfValidator.fresh_file_identifier(target)
+          trailer = Map.put(context.document.trailer, "ID", identifier)
+          {:ok, {trailer, revise_catalog(context, objects, target)}}
+        end
+      end
+    end
+  end
+
+  defp validate_extensions(declaration, target) do
+    if target > declaration.version and map_size(declaration.extensions) > 0 do
+      Diagnostics.error(
+        :version,
+        :unsupported_pdf_feature,
+        "cannot upgrade to PDF #{PdfVersionValidator.format(target)} while preserving unknown /Extensions"
+      )
+    else
+      :ok
+    end
+  end
+
+  defp revise_catalog(context, objects, target) do
+    {id, generation} = context.catalog_ref
+
+    cond do
+      target > context.declaration.version ->
+        version = {:name, PdfVersionValidator.format(target)}
+
+        case List.keytake(objects, id, 0) do
+          {{^id, ^generation, {:value, catalog}}, remaining} ->
+            [{id, generation, {:value, Map.put(catalog, "Version", version)}} | remaining]
+
+          nil ->
+            [{id, generation, {:value, Map.put(context.catalog, "Version", version)}} | objects]
+        end
+
+      objects == [] ->
+        # A trailer-only change still needs a cross-reference subsection.
+        [{id, generation, {:value, context.catalog}}]
+
+      true ->
+        objects
+    end
+  end
+
+  defp validate_revision_features(context, objects, target) do
+    if target == {2, 0} do
+      changes =
+        Map.new(objects, fn {id, generation, body} ->
+          object =
+            case body do
+              {:value, value} ->
+                %{value: value, stream: nil}
+
+              {:stream, value, stream} ->
+                %{value: Map.put(value, "Length", byte_size(stream)), stream: stream}
+            end
+
+          {{id, generation}, object}
+        end)
+
+      document = %{context.document | objects: Map.merge(context.document.objects, changes)}
+
+      pages =
+        Enum.with_index(context.pages, fn page, index ->
+          dictionary = Map.get(changes, page.ref, %{value: page.dictionary}).value
+          {page.ref, index + 1, dictionary}
+        end)
+
+      source = context.declaration.version
+
+      with :ok <- validate_upgrade_text(context, document, changes) do
+        PdfAnnotationValidator.validate_for_target(document, pages, source, target, [])
+      end
+    else
+      :ok
+    end
+  end
+
+  defp validate_upgrade_text(context, document, changes) do
+    if context.declaration.version < {2, 0} do
+      catalog = Map.get(changes, context.catalog_ref, %{value: context.catalog}).value
+
+      with :ok <- InfoValidator.validate_pdf20_upgrade(document),
+           :ok <- OutlineValidator.validate_pdf20_upgrade(document, catalog) do
+        # Attachment writes retain the existing file specifications when they
+        # rebuild the name tree. Newly authored file text uses the target encoding.
+        AttachmentValidator.validate_pdf20_upgrade(context.document, context.catalog)
+      end
+    else
+      :ok
+    end
+  end
 
   @doc "Admits new objects against the active xref, retaining object zero and sparse ID bounds."
   @spec validate_object_capacity(term(), non_neg_integer()) ::
@@ -78,15 +215,76 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
       [first, second] ->
         case {pdf_string_value?(first), pdf_string_value?(second)} do
           {true, true} ->
-            digest = :crypto.hash(:sha256, revision_content) |> binary_part(0, 16)
+            digest = :crypto.hash(:sha256, revision_content) |> binary_part(0, @identifier_bytes)
             {:ok, [first, {:hex, digest}]}
 
           _ ->
-            error("active trailer ID is malformed")
+            error("active trailer /ID is malformed")
         end
 
       _ ->
-        error("active trailer ID is malformed")
+        error("active trailer /ID is malformed")
+    end
+  end
+
+  defp resolve_identifier(document) do
+    PdfValidator.with_reference_resolution([], fn opts ->
+      # ISO 32000-2, 7.3.9. Null is equivalent to an absent dictionary entry.
+      # The two members of a present pair must still resolve to byte strings.
+      case PdfValidator.resolve(
+             document,
+             document.trailer["ID"],
+             [missing_reference: :null] ++ opts
+           ) do
+        {:ok, nil} ->
+          {:ok, nil}
+
+        {:ok, [first, second]} ->
+          with {:ok, first} <- PdfValidator.resolve(document, first, opts),
+               {:ok, second} <- PdfValidator.resolve(document, second, opts),
+               true <- pdf_string_value?(first) and pdf_string_value?(second) do
+            {:ok, [first, second]}
+          else
+            failure -> identifier_error(failure)
+          end
+
+        failure ->
+          identifier_error(failure)
+      end
+    end)
+  end
+
+  defp identifier_error(failure) do
+    case failure do
+      {:error, {:resource_limit_exceeded, _}} -> failure
+      _ -> error("active trailer /ID is malformed")
+    end
+  end
+
+  defp validate_identifier_size(identifier, source, target) do
+    # ISO 32000-2, Table 15. A legacy revision ID is replaced on upgrade.
+    case identifier do
+      [{_, first}, {_, second}] when target == {2, 0} ->
+        cond do
+          source == {2, 0} and
+              (byte_size(first) < @identifier_bytes or byte_size(second) < @identifier_bytes) ->
+            error(
+              "active PDF 2.0 trailer /ID requires at least #{@identifier_bytes} bytes per identifier"
+            )
+
+          byte_size(first) < @identifier_bytes ->
+            Diagnostics.error(
+              :version,
+              :unsupported_pdf_feature,
+              "cannot upgrade to PDF 2.0 while preserving a permanent /ID shorter than #{@identifier_bytes} bytes"
+            )
+
+          true ->
+            :ok
+        end
+
+      _ ->
+        :ok
     end
   end
 

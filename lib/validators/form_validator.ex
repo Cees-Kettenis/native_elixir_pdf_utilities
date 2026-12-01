@@ -93,10 +93,21 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   end
 
   @doc false
-  @spec options(term(), :fill | :flatten) :: {:ok, map()} | {:error, {atom(), map()}}
+  @spec options(term(), :fill | :flatten) ::
+          {:ok, map(), IncrementalValidator.request()} | {:error, {atom(), map()}}
   def options(opts, operation) do
-    allowed = if operation == :fill, do: [:flatten, :appearance], else: [:fields]
+    allowed =
+      if operation == :fill,
+        do: [:flatten, :appearance, :pdf_version],
+        else: [:fields, :pdf_version]
 
+    with :ok <- validate_options(opts, operation, allowed),
+         {:ok, target} <- IncrementalValidator.target(Keyword.take(opts, [:pdf_version])) do
+      {:ok, Map.new(opts), target}
+    end
+  end
+
+  defp validate_options(opts, operation, allowed) do
     cond do
       not Keyword.keyword?(opts) ->
         error(:invalid_options, "form options must be a keyword list")
@@ -116,7 +127,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                CollectionValidator.bounded_length(opts[:fields], Limits.get(:max_entries)),
              true <- Enum.all?(opts[:fields], &is_binary/1),
              true <- length(Enum.uniq(opts[:fields])) == count do
-          {:ok, Map.new(opts)}
+          :ok
         else
           :limit_exceeded ->
             error(:resource_limit_exceeded, "field selection exceeds max_entries")
@@ -126,7 +137,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
         end
 
       true ->
-        {:ok, Map.new(opts)}
+        :ok
     end
   end
 

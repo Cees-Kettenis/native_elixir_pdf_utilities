@@ -4,7 +4,6 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
   alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
-  alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
   @doc false
   @spec write(map()) :: {:ok, binary()} | {:error, {atom(), map()}}
@@ -14,12 +13,13 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
         target_context: target_context,
         placements: placements,
         copied_objects: copied_objects,
-        opacity: opacity
+        opacity: opacity,
+        target_version: target_version
       }
       when is_list(placements) and is_list(copied_objects) and is_number(opacity) ->
         with {:ok, objects} <-
                build_objects(target_context, placements, copied_objects, opacity, plan) do
-          IncrementalWriter.write(target_context, objects)
+          IncrementalWriter.write(target_context, objects, target_version)
         end
 
       _ ->
@@ -124,23 +124,9 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
         source = ObjectMapping.remap(layers, reference_map)
 
         with {:ok, properties} <-
-               OptionalContentValidator.combine(List.wrap(plan.target_layers) ++ [source]),
-             {:ok, version} <-
-               PdfValidator.resolve(target_context.document, target_context.catalog["Version"]) do
+               OptionalContentValidator.combine(List.wrap(plan.target_layers) ++ [source]) do
           {id, gen} = target_context.catalog_ref
           catalog = Map.put(target_context.catalog, "OCProperties", properties)
-          # An incremental revision must announce newer features in the catalog
-          # since the target's original PDF header remains in place.
-          catalog =
-            case target_context.document.binary do
-              <<"%PDF-1.", minor, _::binary>>
-              when minor < ?7 and version not in [{:name, "1.7"}, {:name, "2.0"}] ->
-                Map.put(catalog, "Version", {:name, "1.7"})
-
-              _ ->
-                catalog
-            end
-
           {:ok, [{id, gen, {:value, catalog}} | objects]}
         end
     end

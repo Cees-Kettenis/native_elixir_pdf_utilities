@@ -1262,7 +1262,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
   Resolves an optional dictionary entry, applying its default after resolving PDF null.
   Null operands inside arrays and required values retain their original semantics.
   """
-  @spec optional_entry(document(), map(), binary(), value(), [diagnostic_option()]) ::
+  @spec optional_entry(document(), map(), binary(), value(), [
+          diagnostic_option() | {:missing_reference, :null}
+        ]) ::
           {:ok, value()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def optional_entry(document, dictionary, key, default, opts \\ []) do
     with {:ok, value} <- resolve(document, Map.get(dictionary, key), opts) do

@@ -52,10 +52,25 @@ ISO 8601 strings, or valid PDF date strings. Dates must fit the supported PDF
 representation with a four-digit year from 0000 to 9999. Negative years return
 a diagnostic before any metadata is written.
 
-The update preserves page content and unrelated information. It appends a
-revision, so old metadata remains in the file's earlier bytes. This is not
-secure deletion and may affect existing signatures. XMP is not updated.
-An empty patch returns the original binary.
+The update preserves page content and unrelated information. Old metadata
+remains in earlier revisions, and an edit may affect existing signatures.
+`Info.put/3` edits the PDF information dictionary.
+
+Incremental edits default to effective PDF 1.7. Use `pdf_version: 1` to
+select 1.7 explicitly or `pdf_version: 2` to select 2.0. A revision that
+would lower the effective version returns a diagnostic. The original header
+stays in place and an upgrade is declared in the active catalog.
+
+An empty patch with the version option omitted returns the input bytes. An
+explicit matching target returns those bytes when the file meets the write
+requirements. A missing `/ID` on an otherwise supported PDF 2.0 input
+requires a minimal revision. A higher explicit target appends an upgrade
+revision even for an empty patch. A lower explicit target returns a diagnostic.
+
+Both identifiers in an existing PDF 2.0 `/ID` pair must be at least 16 bytes.
+An upgrade diagnoses a shorter permanent identifier. It also diagnoses retained
+information strings, bookmark titles, and attachment filenames or descriptions
+whose PDFDocEncoding bytes would be read as a UTF-8 marker in PDF 2.0.
 
 ## Page count and geometry
 

@@ -7,7 +7,9 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
   alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
+  alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.TransformValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
 
@@ -34,10 +36,11 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     :color,
     :opacity,
     :rotation,
-    :system_font_discovery
+    :system_font_discovery,
+    :pdf_version
   ]
   @page_number_option_keys @text_option_keys ++ [:format, :numbering]
-  @overlay_option_keys [:pages, :overlay_pages, :fit, :opacity]
+  @overlay_option_keys [:pages, :overlay_pages, :fit, :opacity, :pdf_version]
 
   @doc "Admits both source binaries against the same input allowance before either PDF is parsed."
   @spec admit_overlay_inputs(term(), term()) :: :ok | {:error, {atom(), Diagnostics.diagnostic()}}
@@ -85,6 +88,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
 
     with {:ok, text} <- validate_text(text),
          {:ok, options} <- normalize_options(options, @text_option_keys),
+         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
          {:ok, settings} <- text_settings(options, defaults),
          {:ok, target_pages} <- selected_target_pages(context, Map.get(options, :pages, :all)),
          :ok <-
@@ -100,7 +104,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              font_face,
              settings
            ) do
-      {:ok, %{target_pages: target_pages, appearances: appearances}}
+      {:ok, %{target_pages: target_pages, appearances: appearances, target_version: target}}
     end
   end
 
@@ -111,6 +115,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     defaults = %{position: :bottom_center, margin: 24.0, size: 9.0, opacity: 1.0, rotation: 0.0}
 
     with {:ok, options} <- normalize_options(options, @page_number_option_keys),
+         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
          {:ok, format} <-
            page_number_format(Map.get(options, :format, "Page {{page}} of {{pages}}")),
          {:ok, numbering} <- numbering_mode(Map.get(options, :numbering, :document)),
@@ -119,7 +124,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
          {:ok, texts} <- page_number_texts(target_pages, length(context.pages), format, numbering),
          {:ok, font_face} <- selected_font(options, texts),
          {:ok, appearances} <- text_appearances(target_pages, texts, font_face, settings) do
-      {:ok, %{target_pages: target_pages, appearances: appearances}}
+      {:ok, %{target_pages: target_pages, appearances: appearances, target_version: target}}
     end
   end
 
@@ -128,6 +133,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_overlay(target_context, overlay_context, options) do
     with {:ok, options} <- normalize_options(options, @overlay_option_keys),
+         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
          {:ok, fit} <- fit_mode(Map.get(options, :fit, :exact)),
          {:ok, opacity} <- opacity(Map.get(options, :opacity, 1.0)),
          {:ok, target_pages} <-
@@ -152,7 +158,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
         overlay_page_numbers,
         fit,
         opacity,
-        List.duplicate(nil, length(target_pages))
+        List.duplicate(nil, length(target_pages)),
+        target
       )
     end
   end
@@ -162,7 +169,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_generated_overlay(target_context, overlay_context, text_plan) do
     case text_plan do
-      %{target_pages: target_pages, appearances: appearances}
+      %{target_pages: target_pages, appearances: appearances, target_version: target}
       when is_list(target_pages) and is_list(appearances) and
              length(target_pages) == length(appearances) ->
         transforms =
@@ -177,7 +184,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           page_numbers(length(appearances)),
           :exact,
           1.0,
-          transforms
+          transforms,
+          target
         )
 
       _ ->
@@ -705,7 +713,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
          overlay_page_numbers,
          fit,
          opacity,
-         transforms
+         transforms,
+         target
        ) do
     with {:ok, source_pages} <- source_pages(overlay_context, overlay_page_numbers),
          :ok <- validate_fit(target_pages, source_pages, overlay_page_numbers, fit),
@@ -713,6 +722,17 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
          {:ok, target_layers} <-
            if(layers, do: OptionalContentValidator.prepare(target_context), else: {:ok, nil}),
          {:ok, copied_objects} <- copied_resource_objects(overlay_context, source_pages, layers),
+         page_pairs =
+           Enum.zip_with(overlay_page_numbers, target_pages, &{Map.fetch!(source_pages, &1), &2}),
+         :ok <-
+           validate_overlay_colour(
+             target_context,
+             overlay_context,
+             page_pairs,
+             source_pages,
+             copied_objects,
+             target
+           ),
          :ok <-
            validate_object_capacity(
              target_context,
@@ -721,10 +741,8 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              target_pages,
              opacity
            ) do
-      Enum.zip([target_pages, overlay_page_numbers, transforms])
-      |> Enum.reduce_while({:ok, []}, fn {target, source_number, transform}, {:ok, placements} ->
-        source = Map.fetch!(source_pages, source_number)
-
+      Enum.zip(page_pairs, transforms)
+      |> Enum.reduce_while({:ok, []}, fn {{source, target}, transform}, {:ok, placements} ->
         case prepare_placement_matrix(source, target, fit, transform) do
           {:ok, matrix} ->
             placement = %{
@@ -751,6 +769,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              target_layers: target_layers,
              placements: Enum.reverse(placements),
              copied_objects: copied_objects,
+             target_version: target,
              opacity: opacity
            }}
 
@@ -758,6 +777,25 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           error
       end
     end
+  end
+
+  defp validate_overlay_colour(
+         destination,
+         source,
+         page_pairs,
+         source_pages,
+         objects,
+         target
+       ) do
+    page_values =
+      Stream.map(source_pages, fn {_, page} ->
+        %{"Resources" => page.resources, "Group" => page.group}
+      end)
+
+    values = Stream.concat(page_values, Stream.map(objects, fn {_, object} -> object.value end))
+
+    with :ok <- PdfColorValidator.validate_values_for_target(source.document, values, target, []),
+         do: PdfColorValidator.validate_overlay_intents(source, destination, page_pairs, target)
   end
 
   defp source_pages(context, requested_numbers) do

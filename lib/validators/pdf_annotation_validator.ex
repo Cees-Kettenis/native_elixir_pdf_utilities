@@ -2,6 +2,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.{Diagnostics, Limits}
+  alias NativeElixirPdfUtilities.Validators.AttachmentValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
@@ -97,6 +98,14 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
             captions = if is_map(mk), do: Map.take(mk, ~w(CA RC AC)), else: %{}
             validate_text_strings(document, captions, label <> " /MK", target, opts)
           end
+
+        {:name, "FileAttachment"} when target == {2, 0} ->
+          AttachmentValidator.validate_file_spec_text(
+            document,
+            annotation["FS"],
+            label <> " /FS",
+            opts
+          )
 
         _ ->
           :ok

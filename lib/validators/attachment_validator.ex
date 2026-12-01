@@ -5,14 +5,24 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
 
   alias NativeElixirPdfUtilities.Validators.{
     InfoValidator,
+    IncrementalValidator,
     MimeValidator,
     PdfValidator,
+    PdfVersionValidator,
     ResourceBudgetValidator
   }
 
   @doc false
-  @spec prepare(term(), term(), term()) :: {:ok, [map()]} | {:error, {atom(), map()}}
+  @spec prepare(term(), term(), term()) ::
+          {:ok, [map()], IncrementalValidator.request()} | {:error, {atom(), map()}}
   def prepare(attachments, opts, pdf \\ <<>>) do
+    with {:ok, target} <- IncrementalValidator.target(opts),
+         {:ok, files} <- prepare_input(attachments, pdf) do
+      {:ok, files, target}
+    end
+  end
+
+  defp prepare_input(attachments, pdf) do
     count =
       NativeElixirPdfUtilities.Validators.CollectionValidator.bounded_length(
         attachments,
@@ -20,9 +30,6 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
       )
 
     cond do
-      opts != [] ->
-        error("attachment options must be an empty keyword list")
-
       count == :invalid ->
         error("attachments must be a list of maps")
 
@@ -71,6 +78,46 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
   @spec inspect_document(PdfValidator.context()) :: {:ok, map()} | {:error, {atom(), map()}}
   def inspect_document(context) do
     ResourceBudgetValidator.with_budget(fn -> inspect_files(context) end)
+  end
+
+  @doc "Checks filenames and descriptions of existing embedded files before a PDF 2.0 upgrade."
+  @spec validate_pdf20_upgrade(PdfValidator.document(), map()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_pdf20_upgrade(document, catalog) do
+    PdfValidator.with_reference_resolution([missing_reference: :null], fn opts ->
+      with {:ok, names} <- PdfValidator.optional_entry(document, catalog, "Names", %{}, opts),
+           {:ok, names} <- PdfValidator.dictionary(document, names, opts),
+           {:ok, tree} <- PdfValidator.optional_entry(document, names, "EmbeddedFiles", nil, opts),
+           {:ok, entries} <- name_tree(document, tree) do
+        Enum.reduce_while(entries, :ok, fn {_name, spec}, :ok ->
+          case validate_file_spec_text(document, spec, "/Names /EmbeddedFiles", opts) do
+            :ok -> {:cont, :ok}
+            {:error, _} = failure -> {:halt, failure}
+          end
+        end)
+      end
+    end)
+  end
+
+  @doc "Checks a retained file specification's Unicode filename and description for a PDF 2.0 upgrade."
+  @spec validate_file_spec_text(
+          PdfValidator.document(),
+          PdfValidator.value(),
+          binary(),
+          keyword()
+        ) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def validate_file_spec_text(document, value, path, opts) do
+    with {:ok, spec} <- PdfValidator.dictionary(document, value, opts),
+         :ok <-
+           PdfVersionValidator.validate_legacy_text(
+             document,
+             spec["Desc"],
+             path <> " /Desc",
+             opts
+           ) do
+      PdfVersionValidator.validate_legacy_text(document, spec["UF"], path <> " /UF", opts)
+    end
   end
 
   defp inspect_files(context) do
@@ -213,8 +260,12 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
           state = %{state | nodes: state.nodes + 1, seen: seen}
 
           with {:ok, node} <- PdfValidator.dictionary(document, value),
-               {:ok, pairs} <- PdfValidator.resolve(document, Map.get(node, "Names", [])),
-               {:ok, kids} <- PdfValidator.resolve(document, Map.get(node, "Kids", [])) do
+               {:ok, pairs} <-
+                 PdfValidator.optional_entry(document, node, "Names", [],
+                   missing_reference: :null
+                 ),
+               {:ok, kids} <-
+                 PdfValidator.optional_entry(document, node, "Kids", [], missing_reference: :null) do
             case {pairs, kids} do
               {pairs, []} -> collect_pairs(pairs, state)
               {[], kids} -> collect_children(document, kids, depth + 1, state)
