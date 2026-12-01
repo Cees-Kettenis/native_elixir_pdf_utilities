@@ -7,7 +7,77 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Validators.LinkActionValidator
   alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
+  alias NativeElixirPdfUtilities.Validators.PdfAnnotationValidator
+  alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+
+  @doc "Validates the retained options and resolves the requested assembly target."
+  @spec target(term(), [atom()]) ::
+          {:ok, PdfVersionValidator.target()} | {:error, Diagnostics.detailed_error()}
+  def target(options, allowed \\ [:pdf_version]) do
+    if Keyword.keyword?(options) and
+         Enum.all?(Keyword.keys(options), &(&1 in allowed)) and
+         length(options) == length(Enum.uniq_by(options, &elem(&1, 0))) do
+      PdfVersionValidator.target(options)
+    else
+      Diagnostics.error(:options, :invalid_options, "expected unique options #{inspect(allowed)}")
+    end
+  end
+
+  @doc "Validates and remaps a complete rebuild, then prepares its header and trailer."
+  @spec prepare_output([MergeValidator.input_context()], PdfVersionValidator.target(), keyword()) ::
+          {:ok, {[MergeValidator.input_context()], map()}}
+          | {:error, Diagnostics.detailed_error()}
+  def prepare_output(inputs, target, opts \\ []) do
+    with {:ok, catalog, page_intents} <-
+           PdfColorValidator.plan_output_intents(inputs, target, opts),
+         inputs = Enum.zip_with(inputs, page_intents, &apply_page_intents/2),
+         {:ok, inputs} <- MergeValidator.prepare_remapping(inputs, 3) do
+      output_intents =
+        case catalog do
+          nil ->
+            nil
+
+          {index, intents} ->
+            input = Enum.at(inputs, index)
+            ObjectMapping.remap(intents, input.map)
+        end
+
+      {:ok,
+       {inputs,
+        %{
+          version: PdfVersionValidator.format(target),
+          id: PdfValidator.fresh_file_identifier(target),
+          output_intents: output_intents
+        }}}
+    end
+  end
+
+  @doc "Prepares the pages, objects and colour context retained by merge."
+  @spec prepare_merge(PdfValidator.context(), PdfVersionValidator.target(), keyword()) ::
+          {:ok, MergeValidator.input_context()} | {:error, Diagnostics.detailed_error()}
+  def prepare_merge(context, target, opts) do
+    with {:ok, input} <- MergeValidator.prepare(context),
+         pages = retained_pages(Enum.with_index(context.pages, 1), %{}),
+         {:ok, intents} <- prepare_page_features(context, pages, target, opts) do
+      resources = Map.new(context.pages, &{&1.ref, &1.resources})
+
+      case validate_colour_settings(context.document, input.objects, resources, target, opts) do
+        :ok ->
+          {:ok, Map.put(input, :output_intents, intents)}
+
+        {:error, {:unsupported_pdf_feature, %{stage: :version}}} ->
+          # Merge can copy unused objects. Omit them if their version would
+          # otherwise block a rebuild whose page dependencies fit the target.
+          source = selection_source(context, input)
+          prepare_selection(source, Enum.map(pages, &elem(&1, 1)), %{}, target, opts)
+
+        {:error, _} = error ->
+          error
+      end
+    end
+  end
 
   @doc false
   @spec validate_output_size(non_neg_integer()) ::
@@ -29,12 +99,17 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   end
 
   @doc false
-  @spec prepare(PdfValidator.context(), [pos_integer()], %{optional(pos_integer()) => integer()}) ::
+  @spec prepare(
+          PdfValidator.context(),
+          [pos_integer()],
+          %{optional(pos_integer()) => integer()},
+          PdfVersionValidator.target()
+        ) ::
           {:ok, MergeValidator.input_context()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare(context, page_numbers, rotations) do
+  def prepare(context, page_numbers, rotations, target) do
     with {:ok, source} <- prepare_source(context, page_numbers) do
-      prepare_selection(source, page_numbers, rotations)
+      prepare_selection(source, page_numbers, rotations, target)
     end
   end
 
@@ -45,44 +120,49 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_source(context, selection \\ :all) do
     with {:ok, input} <- MergeValidator.prepare(context, selection) do
-      object_values =
-        Map.new(input.objects, fn object ->
-          {{object.obj, object.gen}, Map.get(object, :value_override, object.value)}
-        end)
-
-      document = %{
-        context.document
-        | objects:
-            Map.new(context.document.objects, fn {ref, object} ->
-              {ref, %{object | value: Map.get(object_values, ref, object.value)}}
-            end)
-      }
-
-      {:ok,
-       %{
-         input: input,
-         document: document,
-         object_values: object_values,
-         objects: Map.new(input.objects, &{{&1.obj, &1.gen}, &1}),
-         object_order:
-           input.objects
-           |> Enum.with_index()
-           |> Map.new(fn {object, index} -> {{object.obj, object.gen}, index} end),
-         pages:
-           context.pages |> Enum.with_index(1) |> Map.new(fn {page, number} -> {number, page} end),
-         page_tree_refs: Map.new(document.pages, &{&1.ref, true}),
-         all_page_refs:
-           input.objects
-           |> Enum.filter(&page_object?(document, &1))
-           |> Map.new(&{{&1.obj, &1.gen}, true})
-       }}
+      {:ok, selection_source(context, input)}
     end
   end
 
+  defp selection_source(context, input) do
+    object_values =
+      Map.new(input.objects, fn object ->
+        {{object.obj, object.gen}, Map.get(object, :value_override, object.value)}
+      end)
+
+    document = %{
+      context.document
+      | objects:
+          Map.new(context.document.objects, fn {ref, object} ->
+            {ref, %{object | value: Map.get(object_values, ref, object.value)}}
+          end)
+    }
+
+    %{
+      input: input,
+      document: document,
+      catalog: context.catalog,
+      declaration: context.declaration,
+      object_values: object_values,
+      objects: Map.new(input.objects, &{{&1.obj, &1.gen}, &1}),
+      object_order:
+        input.objects
+        |> Enum.with_index()
+        |> Map.new(fn {object, index} -> {{object.obj, object.gen}, index} end),
+      pages:
+        context.pages |> Enum.with_index(1) |> Map.new(fn {page, number} -> {number, page} end),
+      page_tree_refs: Map.new(document.pages, &{&1.ref, true}),
+      all_page_refs:
+        input.objects
+        |> Enum.filter(&page_object?(document, &1))
+        |> Map.new(&{{&1.obj, &1.gen}, true})
+    }
+  end
+
   @doc false
-  @spec prepare_selection(map(), [pos_integer()], map()) ::
+  @spec prepare_selection(map(), [pos_integer()], map(), PdfVersionValidator.target(), keyword()) ::
           {:ok, MergeValidator.input_context()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_selection(source, page_numbers, rotations \\ %{}) do
+  def prepare_selection(source, page_numbers, rotations \\ %{}, target \\ {1, 7}, opts \\ []) do
     selected_pages = Enum.map(page_numbers, &Map.fetch!(source.pages, &1))
 
     with {:ok, overrides} <-
@@ -94,17 +174,79 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
              rotations,
              source.page_tree_refs
            ),
-         {:ok, objects} <- reachable_objects(source, overrides, selected_pages) do
+         pages = retained_pages(Enum.zip(selected_pages, page_numbers), overrides),
+         {:ok, intents} <- prepare_page_features(source, pages, target, opts),
+         {:ok, objects} <- reachable_objects(source, overrides, selected_pages, intents),
+         :ok <- validate_colour_settings(source.document, objects, %{}, target, opts) do
       selected_refs = Enum.map(selected_pages, & &1.ref)
 
       {:ok,
-       %{
-         source.input
-         | objects: objects,
-           pages: selected_refs,
-           inherited: Map.take(source.input.inherited, selected_refs),
-           outlines: OutlineValidator.remap_for_selection(source.input.outlines, page_numbers)
-       }}
+       Map.merge(source.input, %{
+         objects: objects,
+         pages: selected_refs,
+         inherited: Map.take(source.input.inherited, selected_refs),
+         outlines: OutlineValidator.remap_for_selection(source.input.outlines, page_numbers),
+         output_intents: intents
+       })}
+    end
+  end
+
+  defp retained_pages(pages, overrides) do
+    Enum.map(pages, fn {page, number} ->
+      {page.ref, number, Map.get(overrides, page.ref, page.dictionary)}
+    end)
+  end
+
+  defp prepare_page_features(source, pages, target, opts) do
+    with :ok <-
+           PdfAnnotationValidator.validate_for_target(
+             source.document,
+             pages,
+             source.declaration.version,
+             target,
+             opts
+           ) do
+      PdfColorValidator.prepare_output_intents(source, pages, target, opts)
+    end
+  end
+
+  defp validate_colour_settings(document, objects, resources, target, opts) do
+    values =
+      Stream.map(objects, fn object ->
+        value = Map.get(object, :value_override, object.value)
+
+        case Map.fetch(resources, {object.obj, object.gen}) do
+          {:ok, inherited} -> Map.put(value, "Resources", inherited)
+          :error -> value
+        end
+      end)
+
+    PdfColorValidator.validate_values_for_target(document, values, target, opts)
+  end
+
+  defp apply_page_intents(input, %{catalog: catalog, pages: pages}) do
+    if map_size(pages) == 0 do
+      input
+    else
+      objects =
+        Enum.map(input.objects, fn object ->
+          case Map.fetch(pages, {object.obj, object.gen}) do
+            {:ok, intents} ->
+              value =
+                object
+                |> Map.get(:value_override, object.value)
+                |> put_or_delete("OutputIntents", intents)
+
+              Map.put(object, :value_override, value)
+
+            :error ->
+              object
+          end
+        end)
+
+      input
+      |> Map.put(:objects, objects)
+      |> Map.put(:catalog_intents, catalog)
     end
   end
 
@@ -166,13 +308,16 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     end
   end
 
-  defp reachable_objects(source, overrides, selected_pages) do
+  defp reachable_objects(source, overrides, selected_pages, intents) do
     selected_refs = Map.new(selected_pages, &{&1.ref, true})
+    intent_refs = PdfColorValidator.output_intent_references(intents)
 
     with {:ok, bookmark_refs} <- bookmark_dependencies(source, selected_refs),
          {:ok, reachable} <-
            walk_references(
-             Enum.map(selected_pages, & &1.ref) ++ ObjectMapping.references(source.input.layers),
+             Enum.map(selected_pages, & &1.ref) ++
+               ObjectMapping.references(source.input.layers) ++
+               intent_refs,
              bookmark_refs,
              source.objects,
              overrides,

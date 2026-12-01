@@ -52,6 +52,12 @@ each output is independent. `by_page/1` returns `{:ok, []}` for a zero-page PDF.
 
 ## Rebuild behavior
 
+Every selection, deletion, rotation, and split accepts `pdf_version:` in its
+options. Omit it or pass `1` for PDF 1.7. Pass `2` for PDF 2.0.
+The retained pages and their dependencies determine whether the result fits
+the selected version. Each split result uses the same requested version.
+If any result cannot fit, the split returns a diagnostic identifying that result.
+
 | Preserved | Not preserved as document features |
 | --- | --- |
 | Selected page content, images, resources, and geometry | Metadata, page labels, viewer preferences, and form configuration |

@@ -2,6 +2,8 @@ defmodule NativeElixirPdfUtilities.Transform do
   @moduledoc """
   Rebuilds PDFs with selected, reordered, deleted, or rotated pages.
 
+  Set `:pdf_version` to `1` for PDF 1.7, the default, or `2` for PDF 2.0.
+
   Page numbers are one-based and follow the source document's page-tree order.
   Page ranges are inclusive, ascending, and must use a step of one. Transform
   selections reject duplicate pages, including duplicates produced by
@@ -40,11 +42,14 @@ defmodule NativeElixirPdfUtilities.Transform do
   """
   @spec pick_pages(binary(), [page_selector()]) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def pick_pages(pdf, selection) do
+  @spec pick_pages(binary(), [page_selector()], pdf_version: 1 | 2) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def pick_pages(pdf, selection, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :pick_pages, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, input} <- TransformValidator.prepare_pick(context, selection),
-           {:ok, output} <- AssemblyWriter.write([input]) do
+           {:ok, {inputs, version}} <-
+             TransformValidator.prepare_pick(context, selection, options),
+           {:ok, output} <- AssemblyWriter.write(inputs, version) do
         {:ok, output}
       else
         {:error, error} -> owned_error(error, :pick_pages)
@@ -62,11 +67,14 @@ defmodule NativeElixirPdfUtilities.Transform do
   """
   @spec delete_pages(binary(), [page_selector()]) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def delete_pages(pdf, selection) do
+  @spec delete_pages(binary(), [page_selector()], pdf_version: 1 | 2) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def delete_pages(pdf, selection, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :delete_pages, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, input} <- TransformValidator.prepare_delete(context, selection),
-           {:ok, output} <- AssemblyWriter.write([input]) do
+           {:ok, {inputs, version}} <-
+             TransformValidator.prepare_delete(context, selection, options),
+           {:ok, output} <- AssemblyWriter.write(inputs, version) do
         {:ok, output}
       else
         {:error, error} -> owned_error(error, :delete_pages)
@@ -82,13 +90,14 @@ defmodule NativeElixirPdfUtilities.Transform do
   is the default, or a list of page numbers and inclusive, ascending, unit-step
   ranges.
   """
-  @spec rotate_pages(binary(), integer(), pages: :all | [page_selector()]) ::
+  @spec rotate_pages(binary(), integer(), pages: :all | [page_selector()], pdf_version: 1 | 2) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def rotate_pages(pdf, degrees, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :rotate_pages, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, input} <- TransformValidator.prepare_rotation(context, degrees, options),
-           {:ok, output} <- AssemblyWriter.write([input]) do
+           {:ok, {inputs, version}} <-
+             TransformValidator.prepare_rotation(context, degrees, options),
+           {:ok, output} <- AssemblyWriter.write(inputs, version) do
         {:ok, output}
       else
         {:error, error} -> owned_error(error, :rotate_pages)

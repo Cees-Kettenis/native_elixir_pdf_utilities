@@ -36,7 +36,10 @@ defmodule NativeElixirPdfUtilities.Pdf.ObjectMapping do
   def remap(value, reference_map) do
     case value do
       {:ref, reference} ->
-        {:ref, {Map.fetch!(reference_map, reference), elem(reference, 1)}}
+        case Map.fetch!(reference_map, reference) do
+          {_object, _generation} = mapped -> {:ref, mapped}
+          object -> {:ref, {object, elem(reference, 1)}}
+        end
 
       values when is_list(values) ->
         Enum.map(values, &remap(&1, reference_map))

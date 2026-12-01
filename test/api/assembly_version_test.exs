@@ -1,0 +1,755 @@
+defmodule NativeElixirPdfUtilities.AssemblyVersionTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.{Info, Limits, Merge, Split, Transform}
+  alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.TestSupport.Paths
+  alias NativeElixirPdfUtilities.Validators.{PdfAnnotationValidator, ResourceBudgetValidator}
+
+  test "reuses the complete source identity and writes only generation zero" do
+    source = File.read!(Paths.fixture("pdf_reader/reused-object-generation.pdf"))
+    assert {:ok, %{objects: %{{4, 1} => _}}} = Reader.read(source)
+    assert {:ok, output} = Merge.merge([source, source])
+    assert {:ok, %{document: document, pages: [first, second]}} = Reader.read_validated(output)
+    assert {:ref, {id, 0}} = first.dictionary["AuditProbe"]
+    assert {:ref, {other_id, 0}} = second.dictionary["AuditProbe"]
+    assert id != other_id
+
+    for page <- [first, second] do
+      assert {:ok, {:string, "reused object"}} =
+               Reader.resolve(document, page.dictionary["AuditProbe"])
+    end
+
+    assert Enum.all?(document.objects, fn {{_, generation}, _} -> generation == 0 end)
+
+    assert Enum.all?(Map.delete(document.xref, 0), fn {_, row} ->
+             match?({:uncompressed, _, 0}, row)
+           end)
+  end
+
+  test "rebuilds a compatible PDF 2.0 at either target and gives PDF 2.0 a fresh ID" do
+    source = pdf(["", ""])
+    assert {:ok, "2.0"} = Info.version(source)
+    assert {:ok, legacy} = Merge.merge([source])
+    assert {:ok, ^legacy} = Merge.merge([source], pdf_version: 1)
+    assert_version(legacy, "1.7")
+    assert {:ok, modern} = Merge.merge([source], pdf_version: 2)
+    assert_version(modern, "2.0")
+
+    assert {:ok, %{trailer: %{"ID" => [original, original]}}} = Reader.probe(source)
+    assert {:ok, %{trailer: %{"ID" => [id, id]}}} = Reader.probe(modern)
+    assert id != original
+  end
+
+  test "threads the requested version through each split and transform entry point" do
+    source = pdf(["", ""], tree: "/Rotate 90 /CropBox [10 10 90 90]")
+
+    assert {:ok, [first, second]} = Split.by_page(source, pdf_version: 2)
+    assert {:ok, [range]} = Split.by_ranges(source, [1..2], pdf_version: 2)
+    assert {:ok, {before, after_pdf}} = Split.after_page(source, 1, pdf_version: 2)
+    assert {:ok, picked} = Transform.pick_pages(source, [1], pdf_version: 2)
+    assert {:ok, deleted} = Transform.delete_pages(source, [1], pdf_version: 2)
+    assert {:ok, rotated} = Transform.rotate_pages(source, 90, pages: [2], pdf_version: 2)
+
+    for output <- [first, second, range, before, after_pdf, picked, deleted, rotated] do
+      assert_version(output, "2.0")
+      assert {:ok, %{pages: pages}} = Reader.read_validated(output)
+      assert Enum.all?(pages, &(&1.crop_box == [10, 10, 90, 90]))
+    end
+
+    assert {:ok, %{pages: [%{rotate: 90}, %{rotate: 180}]}} = Reader.read(rotated)
+
+    invalid_options = [
+      nil,
+      [pdf_version: "1.7"],
+      [pdf_version: 2, pdf_version: 1],
+      [unknown: true]
+    ]
+
+    for options <- invalid_options do
+      assert {:error, {:invalid_options, %{stage: :options}}} = Merge.merge([source], options)
+      assert {:error, {:invalid_options, %{stage: :options}}} = Split.by_page(source, options)
+
+      assert {:error, {:invalid_options, %{stage: :options}}} =
+               Transform.pick_pages(source, [1], options)
+    end
+  end
+
+  test "black-point compensation blocks only results with retained graphics states" do
+    source =
+      pdf(["", "/Resources 20 0 R"],
+        objects: [{20, "<< /ExtGState << /GS1 21 0 R >> >>"}, {21, "<< /UseBlackPtComp /ON >>"}]
+      )
+
+    assert {:ok, first} = Transform.pick_pages(source, [1])
+    assert_version(first, "1.7")
+    refute first =~ "UseBlackPtComp"
+
+    assert {:error,
+            {:unsupported_pdf_feature,
+             %{stage: :version, source: "split result 2", message: message}}} =
+             Split.by_page(source)
+
+    assert message =~ "/UseBlackPtComp"
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, source: "merge input 1"}}} =
+             Merge.merge([source], pdf_version: 1)
+
+    assert {:ok, [first, second]} = Split.by_page(source, pdf_version: 2)
+    assert_version(first, "2.0")
+    assert_version(second, "2.0")
+    refute first =~ "UseBlackPtComp"
+    assert second =~ "/UseBlackPtComp /ON"
+
+    assert {:ok, merged} = Merge.merge([source], pdf_version: 2)
+    assert merged =~ "/UseBlackPtComp /ON"
+
+    # The page's effective resources come from its parent, with an indirect
+    # shading pattern type in a shared retained resource.
+    shared =
+      pdf(["", ""],
+        tree: "/Resources << /Pattern << /Paint 20 0 R >> >>",
+        objects: [
+          {20, "<< /Type /Pattern /PatternType 21 0 R /ExtGState << /UseBlackPtComp /ON >> >>"},
+          {21, "2"}
+        ]
+      )
+
+    for page <- [1, 2] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+               Transform.pick_pages(shared, [page])
+
+      assert message =~ "/UseBlackPtComp"
+    end
+  end
+
+  test "merges to 1.7 when only an unused object needs PDF 2.0" do
+    unused = {20, "<< /Type /ExtGState /UseBlackPtComp /ON >>"}
+    source = pdf([""], objects: [unused])
+
+    assert {:ok, output} = Merge.merge([source])
+    assert_version(output, "1.7")
+    refute output =~ "/UseBlackPtComp"
+
+    assert {:ok, output} = Merge.merge([source], pdf_version: 2)
+    assert output =~ "/UseBlackPtComp /ON"
+
+    malformed =
+      pdf(["/Resources << /ExtGState << /GS1 20 0 R >> >>"],
+        objects: [{20, "<< /UseBlackPtComp 21 0 R >>"}]
+      )
+
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution, source: "merge input 1"}}} =
+             Merge.merge([malformed])
+  end
+
+  test "merges equivalent catalog intents and remaps independent ICC references" do
+    first =
+      pdf(["", ""],
+        catalog: "/OutputIntents [20 0 R]",
+        objects: [{20, output_intent("Shared", 21)}, {21, icc_stream("profile A")}]
+      )
+
+    second =
+      pdf([""],
+        catalog: "/OutputIntents 25 0 R",
+        objects: [
+          {25, "[26 0 R]"},
+          {26, output_intent("Shared", 27)},
+          {27, stream(:zlib.compress("profile A"), "/N 3 /Filter /FlateDecode")}
+        ]
+      )
+
+    for family <- [1, 2] do
+      assert {:ok, output} = Merge.merge([first, second], pdf_version: family)
+
+      assert {:ok, %{catalog: catalog, document: document, pages: pages}} =
+               Reader.read_validated(output)
+
+      assert intent(document, catalog) == {"Shared", "profile A"}
+      assert Enum.all?(pages, &is_nil(&1.dictionary["OutputIntents"]))
+    end
+  end
+
+  test "preserves the colour context across different catalog and page intent subtypes" do
+    pdf =
+      pdf(["/OutputIntents [21 0 R]", ""],
+        catalog: "/OutputIntents [20 0 R]",
+        objects: [
+          {20, "<< /S /GTS_PDFA1 /OutputConditionIdentifier (archive) >>"},
+          {21, "<< /S /GTS_PDFX /OutputConditionIdentifier (press) >>"}
+        ]
+      )
+
+    assert {:ok, output} = Transform.pick_pages(pdf, [1], pdf_version: 1)
+
+    assert {:ok, %{catalog: catalog, document: document, pages: [page]}} =
+             Reader.read_validated(output)
+
+    assert {:ok, entries} = Reader.resolve(document, catalog["OutputIntents"])
+
+    assert [
+             {:ok, %{"S" => {:name, "GTS_PDFX"}}},
+             {:ok, %{"S" => {:name, "GTS_PDFA1"}}}
+           ] = Enum.map(entries, &Reader.dictionary(document, &1))
+
+    refute Map.has_key?(page.dictionary, "OutputIntents")
+  end
+
+  test "accepts an empty intent array and reports malformed or unresolved intents" do
+    source = pdf(["", ""], catalog: "/OutputIntents []")
+    assert {:ok, output} = Merge.merge([source])
+    assert {:ok, %{catalog: catalog}} = Reader.read_validated(output)
+    refute Map.has_key?(catalog, "OutputIntents")
+
+    for {entry, objects, stage, message} <- [
+          {"/bad", [], :version, "/OutputIntents must be an array"},
+          {"[<< >>]", [], :version, "requires an /S name"},
+          {"[false]", [], :resolution, "dictionary"},
+          {"[<< /S /GTS_PDFX /Private [20 0 R] >>]", [{20, "20 0 R"}], :version,
+           "unresolvable /OutputIntents dependency"},
+          {"[<< /S /GTS_PDFX /DestOutputProfile 20 0 R >>]", [{20, "<< >>"}], :stream,
+           "not a stream"}
+        ] do
+      source = pdf([""], catalog: "/OutputIntents #{entry}", objects: objects)
+      assert {:error, {_reason, %{stage: ^stage, message: diagnostic}}} = Merge.merge([source])
+      assert diagnostic =~ message
+    end
+  end
+
+  test "retains opaque intent dependencies and defends the 1.7 version boundary" do
+    output_intent = """
+    << /S 21 0 R /OutputConditionIdentifier (Opaque) /DestOutputProfile 22 0 R
+       /MixingHints << /PrintingOrder [/Spot] >> /SpectralData << /Spot 23 0 R >> >>
+    """
+
+    source =
+      pdf(["/OutputIntents [20 0 R]"],
+        objects: [
+          {20, output_intent},
+          {21, "/GTS_PDFX"},
+          {22, stream("opaque profile", "/N 3 /Filter /DCTDecode")},
+          {23, stream("spectral data", "")}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [1])
+
+    assert message =~ "/MixingHints"
+
+    assert {:ok, output} = Transform.pick_pages(source, [1], pdf_version: 2)
+    assert {:ok, %{catalog: catalog, document: document}} = Reader.read_validated(output)
+    assert {:ok, [entry]} = Reader.resolve(document, catalog["OutputIntents"])
+
+    assert {:ok,
+            %{
+              "DestOutputProfile" => {:ref, profile},
+              "MixingHints" => %{"PrintingOrder" => [{:name, "Spot"}]},
+              "SpectralData" => %{"Spot" => spot}
+            }} =
+             Reader.dictionary(document, entry)
+
+    assert {:ok, "spectral data"} = Reader.decoded_stream(document, spot)
+    assert document.objects[profile].stream == "opaque profile"
+  end
+
+  test "keeps each effective intent and preserves pages with no intent" do
+    source = differently_profiled_pages()
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Merge.merge([source])
+
+    assert message =~ "/OutputIntents"
+
+    assert {:ok, output} = Merge.merge([source], pdf_version: 2)
+
+    assert {:ok, %{catalog: catalog, document: document, pages: [one, two]}} =
+             Reader.read_validated(output)
+
+    assert intent(document, catalog) == {"Press A", "profile A"}
+    assert is_nil(one.dictionary["OutputIntents"])
+    assert intent(document, two.dictionary) == {"Press B", "profile B"}
+
+    plain = pdf([""])
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} = Merge.merge([source, plain])
+    assert {:ok, mixed} = Merge.merge([source, plain], pdf_version: 2)
+
+    assert {:ok, %{catalog: catalog, document: document, pages: [one, two, three]}} =
+             Reader.read_validated(mixed)
+
+    assert is_nil(catalog["OutputIntents"])
+    assert intent(document, one.dictionary) == {"Press A", "profile A"}
+    assert intent(document, two.dictionary) == {"Press B", "profile B"}
+    assert is_nil(three.dictionary["OutputIntents"])
+  end
+
+  test "promotes an eligible page output intent after splitting" do
+    source = differently_profiled_pages()
+    assert {:ok, [first, second]} = Split.by_page(source)
+
+    for {output, expected} <- [
+          {first, {"Press A", "profile A"}},
+          {second, {"Press B", "profile B"}}
+        ] do
+      assert_version(output, "1.7")
+
+      assert {:ok, %{document: document, catalog: catalog, pages: [page]}} =
+               Reader.read_validated(output)
+
+      assert intent(document, catalog) == expected
+      refute Map.has_key?(page.dictionary, "OutputIntents")
+    end
+  end
+
+  test "diagnoses an output intent with a PDF 2.0-only entry under PDF 1.7" do
+    source =
+      pdf(["/OutputIntents [20 0 R]"],
+        objects: [
+          {20,
+           "<< /S /GTS_PDFX /OutputConditionIdentifier (Press) /DestOutputProfileRef << >> >>"}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [1])
+
+    assert message =~ "/DestOutputProfileRef"
+  end
+
+  test "keeps PDF 2.0 UTF-8 output intent text in a compatible output" do
+    entry = "<< /S /GTS_PDFX /OutputConditionIdentifier (Press) /Info <EFBBBFC3A9> >>"
+    source = pdf(["/OutputIntents [#{entry}]"])
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [1])
+
+    assert message =~ "/Info encoded as UTF-8"
+
+    assert {:ok, output} = Transform.pick_pages(source, [1], pdf_version: 2)
+
+    assert {:ok, %{catalog: %{"OutputIntents" => [%{"Info" => {:hex, info}}]}}} =
+             Reader.read_validated(output)
+
+    assert info == <<0xEF, 0xBB, 0xBF, 0xC3, 0xA9>>
+  end
+
+  test "diagnoses retained UTF-8 annotation text in PDF 1.7 rebuilds" do
+    utf8 = <<0xEF, 0xBB, 0xBF>> <> "Résumé 🔖"
+    contents = "<#{Base.encode16(utf8)}>"
+
+    objects = [
+      {20, "<< /Subtype /Text /Rect [1 1 5 5] /Contents 21 0 R /AP << /N 22 0 R >> >>"},
+      {21, contents},
+      {22, stream("0 0 4 4 re f", "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")}
+    ]
+
+    source =
+      pdf(["", "/Annots [20 0 R]"],
+        version: "1.7",
+        catalog: "/Version /2.0",
+        objects: objects
+      )
+
+    for result <- [Merge.merge([source]), Transform.pick_pages(source, [2])] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} = result
+      assert message =~ "source page 2 /Text annotation /Contents"
+      assert message =~ "UTF-8"
+    end
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, source: "split result 2"}}} =
+             Split.by_page(source)
+
+    assert {:ok, picked} = Transform.pick_pages(source, [1])
+    assert_version(picked, "1.7")
+
+    for result <- [
+          Merge.merge([source], pdf_version: 2),
+          Transform.pick_pages(source, [2], pdf_version: 2)
+        ] do
+      assert {:ok, modern} = result
+      assert_version(modern, "2.0")
+      assert {:ok, %{document: document, pages: pages}} = Reader.read_validated(modern)
+      [note] = List.last(pages).dictionary["Annots"]
+      assert {:ok, %{"Contents" => value}} = Reader.dictionary(document, note)
+      assert {:ok, {:hex, ^utf8}} = Reader.resolve(document, value)
+    end
+
+    legacy = pdf(["/Annots [20 0 R]"], version: "1.7", objects: objects)
+    assert {:ok, output} = Merge.merge([legacy])
+    assert_version(output, "1.7")
+    assert output =~ contents
+  end
+
+  test "checks widget caption strings without treating arbitrary annotation bytes as text" do
+    utf8 = "<EFBBBFC3A9>"
+    utf16 = "<FEFF00E9>"
+    annotation = "<< /Subtype /Widget /Rect [1 1 5 5] /Contents #{utf16} /Private #{utf8}"
+
+    source =
+      pdf(["/Annots [20 0 R 22 0 R]"],
+        objects: [
+          {20, annotation <> " >>"},
+          {22, "<< /Subtype /Text /Rect [1 1 5 5] /Contents (Plain annotation) >>"}
+        ]
+      )
+
+    assert {:ok, output} = Merge.merge([source])
+    assert output =~ "/Private #{utf8}"
+    assert output =~ "/Contents #{utf16}"
+    assert output =~ "/Contents (Plain annotation)"
+
+    source =
+      pdf(["/Annots [20 0 R]"],
+        objects: [{20, annotation <> " /MK 21 0 R >>"}, {21, "<< /CA #{utf8} >>"}]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [1])
+
+    assert message =~ "/Widget annotation /MK /CA"
+
+    missing = pdf(["/Annots [20 0 R]"], objects: [{20, "<< /Subtype /Text /Contents 21 0 R >>"}])
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} = Merge.merge([missing])
+  end
+
+  test "rejects upgrades that would reinterpret a PDFDocEncoding comment as UTF-8" do
+    source =
+      pdf(["/Annots [23 0 R]", "/Annots [20 0 R]"],
+        version: "1.7",
+        objects: [
+          {20, "<< /Subtype /Text /Rect [1 1 5 5] /Contents 21 0 R /AP << /N 22 0 R >> >>"},
+          {21, "(\\357\\273\\277Hello)"},
+          {22, stream("0 0 4 4 re f", "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")},
+          {23, "<< /Subtype /Text /Rect [1 1 5 5] /Contents (Plain note) /AP << /N 22 0 R >> >>"}
+        ]
+      )
+
+    assert {:ok, legacy} = Merge.merge([source])
+    assert {:ok, %{document: doc, pages: [_, page]}} = Reader.read_validated(legacy)
+    [ref] = page.dictionary["Annots"]
+    assert {:ok, %{"Contents" => contents}} = Reader.dictionary(doc, ref)
+    assert {:ok, {:string, <<0xEF, 0xBB, 0xBF, "Hello">>}} = Reader.resolve(doc, contents)
+
+    for result <- [
+          Merge.merge([source], pdf_version: 2),
+          Transform.pick_pages(source, [2], pdf_version: 2)
+        ] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} = result
+      assert message =~ "source page 2 /Text annotation /Contents"
+      assert message =~ "PDFDocEncoding"
+    end
+
+    assert {:ok, selected} = Transform.pick_pages(source, [1], pdf_version: 2)
+    assert_version(selected, "2.0")
+    assert selected =~ "/Contents (Plain note)"
+  end
+
+  test "requires the selected normal appearance state for PDF 2.0 annotations" do
+    for {field, state, other_state} <- [
+          {"/Subtype /Text", "", ""},
+          {"/Subtype /Text", "/AS /Missing", ""},
+          {"/Subtype /Text", "/AS /Off", ""},
+          {"/Subtype /Text", "/AS /Bad", "/Bad 22 0 R"},
+          {"/Subtype /Widget", "/AS /Off", ""},
+          {"/Subtype /Widget /FT /Btn /Ff 0", "/AS /Off", ""},
+          {"/Subtype /Widget /FT /Btn /Ff 98304", "/AS /Off", ""},
+          {"/Subtype /Widget /FT /Btn /Ff 32768", "/AS /Off", "/Off 22 0 R"}
+        ] do
+      source =
+        pdf(["/Annots [20 0 R]"],
+          objects: [
+            {20,
+             "<< #{field} /Rect [1 1 5 5] /AP << /N << /On 21 0 R #{other_state} >> >> #{state} >>"},
+            {21, stream("0 0 4 4 re f", "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")},
+            {22, stream("bad appearance", "")}
+          ]
+        )
+
+      for result <- [
+            Merge.merge([source], pdf_version: 2),
+            Transform.pick_pages(source, [1], pdf_version: 2)
+          ] do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} = result
+        assert message =~ "source page 1"
+        assert message =~ "/AP"
+      end
+    end
+  end
+
+  test "validates rollover and down state dictionaries alongside a normal stream" do
+    for {key, optional} <- [{"R", "D"}, {"D", "R"}],
+        subtype <- ~w(Text Link),
+        {state, good?} <- [{"", false}, {"/AS /Other", false}, {"/AS 24 0 R", true}] do
+      source =
+        pdf(["/Annots [20 0 R]"],
+          objects: [
+            {20, "<< /Subtype /#{subtype} /Rect [1 1 5 5] /AP 21 0 R #{state} >>"},
+            {21, "<< /N 22 0 R /#{key} 23 0 R /#{optional} 25 0 R >>"},
+            {22, stream("0 0 4 4 re f", "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")},
+            {23, "<< /On 22 0 R >>"},
+            {24, "/On"},
+            {25, "null"}
+          ]
+        )
+
+      for result <- [
+            Merge.merge([source], pdf_version: 2),
+            Transform.pick_pages(source, [1], pdf_version: 2)
+          ] do
+        if good? do
+          assert {:ok, output} = result
+          assert {:ok, %{document: doc, pages: [page]}} = Reader.read_validated(output)
+          [ref] = page.dictionary["Annots"]
+          assert {:ok, %{"AP" => ap, "AS" => selected}} = Reader.dictionary(doc, ref)
+          assert {:ok, {:name, "On"}} = Reader.resolve(doc, selected)
+
+          assert {:ok, %{"N" => normal, ^key => states, ^optional => unused}} =
+                   Reader.dictionary(doc, ap)
+
+          assert {:ok, nil} = Reader.resolve(doc, unused)
+          assert {:ok, %{"On" => ^normal}} = Reader.dictionary(doc, states)
+        else
+          assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+                   result
+
+          assert message =~ "source page 1 /#{subtype} annotation"
+          assert message =~ "/AP /#{key}"
+          assert message =~ "/AS"
+        end
+      end
+    end
+  end
+
+  test "missing appearances block only retained annotations that require one for PDF 2.0" do
+    source =
+      pdf(["/Annots [20 0 R 21 0 R 22 0 R 23 0 R]", "/Annots [24 0 R]"],
+        objects: [
+          {20, "<< /Subtype 25 0 R /Rect [1 1 5 5] >>"},
+          {21, "<< /Subtype /Popup /Rect [1 1 5 5] >>"},
+          {22, "<< /Subtype /Projection /Rect [1 1 5 5] >>"},
+          {23, "<< /Subtype /Text /Rect [26 0 R 1 1 1] >>"},
+          {24, "<< /Subtype /Text /Rect [1 1 1 5] /Contents (Note) >>"},
+          {25, "/Link"},
+          {26, "1"}
+        ]
+      )
+
+    legacy =
+      pdf(["/Annots [20 0 R]"],
+        version: "1.7",
+        objects: [{20, "<< /Subtype /Text /Rect [1 1 5 5] /Contents (Note) >>"}]
+      )
+
+    assert {:ok, output} = Merge.merge([legacy])
+    assert_version(output, "1.7")
+    assert output =~ "(Note)"
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Merge.merge([source], pdf_version: 2)
+
+    assert message =~ "source page 2 /Text"
+    assert message =~ "/AP"
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, source: "split result 2"}}} =
+             Split.by_page(source, pdf_version: 2)
+
+    assert {:ok, output} = Transform.delete_pages(source, [2], pdf_version: 2)
+    assert_version(output, "2.0")
+    assert {:ok, %{pages: [page]}} = Reader.read_validated(output)
+    assert length(page.dictionary["Annots"]) == 4
+  end
+
+  test "preserves normal appearances including an indirect appearance state dictionary" do
+    appearance = "0 0 4 4 re f"
+
+    source =
+      pdf(["/Annots [20 0 R 21 0 R 25 0 R 26 0 R]"],
+        objects: [
+          {20, "<< /Subtype /Text /Rect [1 1 5 5] /AP << /N 24 0 R >> >>"},
+          {21, "<< /Subtype /Text /Rect [1 1 5 5] /AS 30 0 R /AP 22 0 R >>"},
+          {22, "<< /N 23 0 R /D 23 0 R >>"},
+          {23, "<< /On 24 0 R >>"},
+          {24, stream(appearance, "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")},
+          {25,
+           "<< /Subtype /Widget /FT /Btn /Ff 32768 /T (Radio) /V /Off /AS /Off /Rect [1 1 5 5] /AP 22 0 R >>"},
+          {26, "<< /Subtype /Widget /Parent 27 0 R /AS /Off /Rect [1 1 5 5] /AP 31 0 R >>"},
+          {27, "<< /T (Radio) /FT /Btn /Parent 28 0 R /Kids [26 0 R] >>"},
+          {28, "<< /T (Group) /Ff 29 0 R /Kids [27 0 R] >>"},
+          {29, "32768"},
+          {30, "/On"},
+          {31, "<< /N << /On 24 0 R /Off 32 0 R >> >>"},
+          {32, "null"}
+        ]
+      )
+
+    assert {:ok, output} = Transform.pick_pages(source, [1], pdf_version: 2)
+    assert {:ok, %{document: document, pages: [page]}} = Reader.read_validated(output)
+    [direct, stateful, radio, inherited] = page.dictionary["Annots"]
+    assert {:ok, %{"AP" => %{"N" => ref}}} = Reader.dictionary(document, direct)
+    assert {:ok, ^appearance} = Reader.decoded_stream(document, ref)
+    assert {:ok, %{"AP" => ap, "AS" => state}} = Reader.dictionary(document, stateful)
+    assert {:ok, {:name, "On"}} = Reader.resolve(document, state)
+    assert {:ok, %{"N" => states, "D" => down}} = Reader.dictionary(document, ap)
+    assert states == down
+    assert {:ok, %{"On" => ^ref}} = Reader.dictionary(document, states)
+    assert {:ok, %{"AP" => ^ap, "AS" => {:name, "Off"}}} = Reader.dictionary(document, radio)
+
+    assert {:ok, %{"AP" => inherited_ap, "AS" => {:name, "Off"}, "Parent" => parent}} =
+             Reader.dictionary(document, inherited)
+
+    assert {:ok, %{"N" => %{"On" => ^ref, "Off" => off}}} =
+             Reader.dictionary(document, inherited_ap)
+
+    assert {:ok, nil} = Reader.resolve(document, off)
+    assert {:ok, %{"Parent" => grandparent}} = Reader.dictionary(document, parent)
+    assert {:ok, %{"Ff" => flags}} = Reader.dictionary(document, grandparent)
+    assert {:ok, 32768} = Reader.resolve(document, flags)
+  end
+
+  test "appearance validation keeps budget failures and identifies malformed annotations" do
+    document = %{objects: %{}}
+    ref = {:ref, {20, 0}}
+    annotation = %{"Subtype" => {:name, "Text"}, "Rect" => [0, 0, 3, 3]}
+
+    for entries <- [
+          %{"Rect" => ref},
+          %{"AP" => ref},
+          %{"AP" => %{"N" => ref}},
+          %{"AP" => %{"N" => %{"On" => ref}}, "AS" => {:name, "On"}},
+          %{
+            "Subtype" => {:name, "Widget"},
+            "FT" => {:name, "Btn"},
+            "Ff" => 32768,
+            "AP" => %{"N" => %{"On" => ref}},
+            "AS" => {:name, "Off"}
+          }
+        ] do
+      pages = [{{3, 0}, 1, %{"Annots" => [Map.merge(annotation, entries)]}}]
+
+      assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
+               ResourceBudgetValidator.with_budget(fn ->
+                 :ok =
+                   ResourceBudgetValidator.reserve(:max_work, Limits.get(:max_work) - 1, :limits)
+
+                 PdfAnnotationValidator.validate_for_target(document, pages, {2, 0}, {2, 0}, [])
+               end)
+    end
+
+    appearances = %{"AP" => %{"N" => %{"On" => nil}}}
+    text = Map.merge(annotation, Map.put(appearances, "AS", {:name, "On"}))
+
+    radio =
+      Map.merge(
+        annotation,
+        Map.merge(appearances, %{
+          "Subtype" => {:name, "Widget"},
+          "FT" => {:name, "Btn"},
+          "Ff" => 32768,
+          "AS" => {:name, "Off"}
+        })
+      )
+
+    missing_normal = Map.put(annotation, "AP", %{"R" => %{}})
+
+    for annot <- [text, radio, missing_normal] do
+      pages = [{{3, 0}, 1, %{"Annots" => [annot]}}]
+
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+               PdfAnnotationValidator.validate_for_target(document, pages, {2, 0}, {2, 0}, [])
+    end
+
+    pages = [{{3, 0}, 1, %{"Annots" => [Map.delete(annotation, "Subtype")]}}]
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             PdfAnnotationValidator.validate_for_target(document, pages, {2, 0}, {2, 0}, [])
+
+    assert message =~ "unknown subtype"
+
+    pages = [{{3, 0}, 1, %{"Annots" => {:name, "Invalid"}}}]
+
+    assert {:error, {:invalid_pdf_input, %{stage: :annotations}}} =
+             PdfAnnotationValidator.validate_for_target(document, pages, {2, 0}, {2, 0}, [])
+  end
+
+  defp differently_profiled_pages do
+    pdf(["", "/OutputIntents 22 0 R"],
+      catalog: "/OutputIntents [20 0 R]",
+      objects: [
+        {20, output_intent("Press A", 21)},
+        {21, icc_stream("profile A")},
+        {22, "[23 0 R]"},
+        {23, output_intent("Press B", 24)},
+        {24, icc_stream("profile B")}
+      ]
+    )
+  end
+
+  defp assert_version(pdf, version) do
+    assert pdf =~ "%PDF-#{version}\n"
+    assert Info.version(pdf) == {:ok, version}
+  end
+
+  defp intent(document, dictionary) do
+    assert {:ok, [entry]} = Reader.resolve(document, dictionary["OutputIntents"])
+
+    assert {:ok,
+            %{"OutputConditionIdentifier" => {:string, name}, "DestOutputProfile" => profile}} =
+             Reader.dictionary(document, entry)
+
+    assert {:ok, bytes} = Reader.decoded_stream(document, profile)
+    {name, bytes}
+  end
+
+  defp output_intent(name, profile) do
+    "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (#{name}) /DestOutputProfile #{profile} 0 R >>"
+  end
+
+  defp icc_stream(data), do: stream(data, "/N 3")
+
+  defp stream(data, entries) do
+    "<< /Length #{byte_size(data)} #{entries} >>\nstream\n#{data}\nendstream"
+  end
+
+  defp pdf(pages, opts \\ []) do
+    version = Keyword.get(opts, :version, "2.0")
+    catalog = Keyword.get(opts, :catalog, "")
+    tree = Keyword.get(opts, :tree, "")
+
+    page_entries =
+      pages
+      |> Enum.with_index(3)
+      |> Enum.map(fn {entries, id} -> {id, "<< /Type /Page /Parent 2 0 R #{entries} >>"} end)
+
+    kids = Enum.map_join(page_entries, " ", fn {id, _} -> "#{id} 0 R" end)
+
+    objects =
+      [
+        {1, "<< /Type /Catalog /Pages 2 0 R #{catalog} >>"},
+        {2,
+         "<< /Type /Pages /Count #{length(pages)} /Kids [#{kids}] /MediaBox [0 0 100 100] #{tree} >>"}
+      ] ++ page_entries ++ Keyword.get(opts, :objects, [])
+
+    {body, offsets} =
+      Enum.reduce(objects, {"%PDF-#{version}\n", %{}}, fn {id, value}, {body, offsets} ->
+        {body <> "#{id} 0 obj\n#{value}\nendobj\n", Map.put(offsets, id, byte_size(body))}
+      end)
+
+    last = Enum.max(Map.keys(offsets))
+
+    xref =
+      Enum.map_join(1..last, fn id ->
+        case Map.fetch(offsets, id) do
+          {:ok, offset} -> String.pad_leading(Integer.to_string(offset), 10, "0") <> " 00000 n \n"
+          :error -> "0000000000 00000 f \n"
+        end
+      end)
+
+    id = " /ID [<0123456789ABCDEF0123456789ABCDEF> <0123456789ABCDEF0123456789ABCDEF>]"
+
+    body <>
+      "xref\n0 #{last + 1}\n0000000000 65535 f \n" <>
+      xref <>
+      "trailer\n<< /Size #{last + 1} /Root 1 0 R#{id} >>\nstartxref\n#{byte_size(body)}\n%%EOF\n"
+  end
+end

@@ -2,7 +2,7 @@ defmodule NativeElixirPdfUtilities.Merge do
   @moduledoc """
   PDF utilities for merging documents through the shared native reader.
 
-  The merger rebuilds its output with a new PDF 1.7 catalog, flat page tree,
+  The merger rebuilds its output with a new catalog, flat page tree,
   cross-reference table, and trailer. It resolves modern input structures,
   rewrites active indirect references, materializes inherited page values, and
   preserves stream bytes.
@@ -11,12 +11,14 @@ defmodule NativeElixirPdfUtilities.Merge do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.AssemblyWriter
   alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.Validators.AssemblyValidator
   alias NativeElixirPdfUtilities.Validators.MergeValidator
 
   @type pdf_bin :: binary()
   @type error_reason ::
           :operation_worker_failed
           | :empty_pdf_list
+          | :invalid_options
           | Reader.error_reason()
 
   @doc """
@@ -26,15 +28,21 @@ defmodule NativeElixirPdfUtilities.Merge do
   in input order and their local destinations are remapped to output pages.
   Optional-content layers retain their visibility settings. Other catalog-level
   structures such as forms are not preserved.
+
+  Set `:pdf_version` to `1` for PDF 1.7, the default, or `2` for PDF 2.0.
+  Incompatible retained features return a version diagnostic.
   """
   @spec merge([pdf_bin()]) ::
           {:ok, pdf_bin()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def merge(inputs) do
+  @spec merge([pdf_bin()], pdf_version: 1 | 2) ::
+          {:ok, pdf_bin()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def merge(inputs, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :merge, fn ->
-      with {:ok, inputs} <- MergeValidator.validate_inputs(inputs),
-           {:ok, prepared} <- prepare_inputs(inputs),
-           {:ok, remapped} <- MergeValidator.prepare_remapping(prepared, 3),
-           {:ok, output} <- AssemblyWriter.write(remapped) do
+      with {:ok, target} <- AssemblyValidator.target(options),
+           {:ok, inputs} <- MergeValidator.validate_inputs(inputs),
+           {:ok, prepared} <- prepare_inputs(inputs, target),
+           {:ok, {remapped, metadata}} <- AssemblyValidator.prepare_output(prepared, target),
+           {:ok, output} <- AssemblyWriter.write(remapped, metadata) do
         {:ok, output}
       else
         {:error, {reason, diagnostic}} ->
@@ -47,18 +55,19 @@ defmodule NativeElixirPdfUtilities.Merge do
     end)
   end
 
-  defp prepare_inputs(inputs) do
+  defp prepare_inputs(inputs, target) do
     inputs
     |> Enum.with_index(1)
     |> Enum.reduce_while({:ok, []}, fn {input, index}, {:ok, prepared} ->
+      source = "merge input #{index}"
+
       with {:ok, context} <- Reader.read_for_import(input),
-           {:ok, assembly_input} <- MergeValidator.prepare(context) do
+           {:ok, assembly_input} <-
+             AssemblyValidator.prepare_merge(context, target, source: source) do
         {:cont, {:ok, [assembly_input | prepared]}}
       else
         {:error, {reason, diagnostic}} ->
-          {:halt,
-           {:error,
-            {reason, Diagnostics.with_context(diagnostic, source: "merge input #{index}")}}}
+          {:halt, {:error, {reason, Diagnostics.with_context(diagnostic, source: source)}}}
       end
     end)
     |> case do

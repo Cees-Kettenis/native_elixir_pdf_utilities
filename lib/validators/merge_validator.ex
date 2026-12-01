@@ -46,7 +46,8 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
           required(:inherited) => inherited_pages(),
           required(:outlines) => [OutlineValidator.imported_item()],
           optional(:layers) => map() | nil,
-          optional(:map) => %{optional(PdfValidator.ref()) => non_neg_integer()}
+          optional(:output_intents) => map(),
+          optional(:map) => %{optional(PdfValidator.ref()) => PdfValidator.ref()}
         }
 
   @doc """
@@ -239,7 +240,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
               {:halt, resource_limit_error("merged object count exceeds the limit")}
 
             false ->
-              {:cont, {:ok, Map.put(id_map, {object, generation}, next_id), next_id + 1}}
+              {:cont, {:ok, Map.put(id_map, {object, generation}, {next_id, 0}), next_id + 1}}
           end
 
         _ ->
@@ -564,7 +565,8 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
         Enum.find(
           NativeElixirPdfUtilities.Pdf.ObjectMapping.references([
             Map.get(input, :layers),
-            Map.get(input, :outlines)
+            Map.get(input, :outlines),
+            Map.get(input, :catalog_intents)
           ]),
           &(not Map.has_key?(input.map, &1))
         ) ||

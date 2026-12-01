@@ -1556,7 +1556,10 @@ defmodule NativeElixirPdfUtilities.TransformGlobalStateTest do
     assert diagnostic.message =~ "aggregate split output bytes"
     Limits.install(original)
     assert {:ok, context} = Reader.read_validated(source)
-    assert {:ok, [input, _]} = SplitValidator.prepare_ranges(context, [1..3, 1..3])
+
+    assert {:ok, [{[input], _metadata}, _]} =
+             SplitValidator.prepare_ranges(context, [1..3, 1..3])
+
     writes = 2 * (length(input.objects) + 2)
     Limits.install(%{original | max_entries: writes})
     assert {:ok, [_, _]} = SplitValidator.prepare_ranges(context, [1..3, 1..3])

@@ -35,7 +35,13 @@ differ, the panel uses `AllPages` and lists the groups in the combined panel ord
 Each layer keeps its visibility and lock settings. Combining presets that require
 incompatible document-wide viewing intents returns a diagnostic.
 
-Merging creates a new PDF 1.7 document. It can retain unused source objects,
+Merging defaults to PDF 1.7. Pass `pdf_version: 2` to `Merge.merge/2` for PDF 2.0.
+The selected version must support the retained features. When pages need
+different output intents, PDF 2.0 can carry them on individual pages. PDF 2.0
+also requires usable appearances for most annotation types. The merge returns
+a version diagnostic if it cannot preserve the retained result.
+
+Merging can retain unused source objects,
 so it is not a way to remove confidential content. Use
 [stamping](pdf-stamping.md) to add content while preserving a target document's
 metadata and form configuration.

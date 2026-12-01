@@ -175,7 +175,10 @@ defmodule NativeElixirPdfUtilities.Pdf.WriterReadbackLimitsGlobalStateTest do
     [page] = input.pages
     input = put_in(input.inherited[page].rotate, [{:int, 0}])
     Limits.install(%{ctx.limits | max_entries: 5})
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = AssemblyWriter.write([input])
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             AssemblyWriter.write([input], %{version: "1.7", id: nil, output_intents: nil})
+
     assert diagnostic.message =~ "max_entries"
     assert is_binary(diagnostic.source)
 
@@ -372,9 +375,24 @@ defmodule NativeElixirPdfUtilities.Pdf.WriterReadbackLimitsGlobalStateTest do
     assert {:ok, inputs} = MergeValidator.prepare_remapping([input], 3)
     Limits.install(%{ctx.limits | max_depth: 1})
 
-    assert {:error, {:resource_limit_exceeded, diagnostic}} = AssemblyWriter.write(inputs)
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             AssemblyWriter.write(inputs, %{version: "1.7", id: nil, output_intents: nil})
+
     assert diagnostic.stage == :limits
     assert diagnostic.message == "PDF value nesting depth exceeds max_depth (1-level limit)"
+  end
+
+  test "assembled catalog intents propagate the shared depth diagnostic", ctx do
+    Limits.install(%{ctx.limits | max_depth: 1})
+
+    metadata = %{
+      version: "1.7",
+      id: nil,
+      output_intents: [%{"S" => {:name, "GTS_PDFX"}}]
+    }
+
+    assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
+             AssemblyWriter.write([], metadata)
   end
 
   test "generated and incremental writers include object zero at exact readback boundaries",

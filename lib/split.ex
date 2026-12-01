@@ -2,6 +2,9 @@ defmodule NativeElixirPdfUtilities.Split do
   @moduledoc """
   Rebuilds one PDF as multiple valid PDF documents.
 
+  Set `:pdf_version` to `1` for PDF 1.7, the default, or `2` for PDF 2.0.
+  Every result uses the selected version or the operation returns an error.
+
   Page numbers are one-based and follow the source document's page-tree order.
   Ranges are inclusive, ascending, and must use a step of one. Every output
   receives a new catalog, page tree, cross-reference table, and trailer.
@@ -15,6 +18,7 @@ defmodule NativeElixirPdfUtilities.Split do
   @type error_reason ::
           :operation_worker_failed
           | :encrypted_pdf
+          | :invalid_options
           | :invalid_page_range
           | :invalid_page_selection
           | :invalid_pdf_input
@@ -30,10 +34,12 @@ defmodule NativeElixirPdfUtilities.Split do
   """
   @spec by_page(binary()) ::
           {:ok, [binary()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def by_page(pdf) do
+  @spec by_page(binary(), pdf_version: 1 | 2) ::
+          {:ok, [binary()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def by_page(pdf, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_by_page, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, inputs} <- SplitValidator.prepare_each_page(context),
+           {:ok, inputs} <- SplitValidator.prepare_each_page(context, options),
            {:ok, outputs} <- write_outputs(inputs) do
         {:ok, outputs}
       else
@@ -51,10 +57,12 @@ defmodule NativeElixirPdfUtilities.Split do
   """
   @spec by_ranges(binary(), [Range.t()]) ::
           {:ok, [binary()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def by_ranges(pdf, ranges) do
+  @spec by_ranges(binary(), [Range.t()], pdf_version: 1 | 2) ::
+          {:ok, [binary()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def by_ranges(pdf, ranges, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_by_ranges, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, inputs} <- SplitValidator.prepare_ranges(context, ranges),
+           {:ok, inputs} <- SplitValidator.prepare_ranges(context, ranges, options),
            {:ok, outputs} <- write_outputs(inputs) do
         {:ok, outputs}
       else
@@ -73,10 +81,12 @@ defmodule NativeElixirPdfUtilities.Split do
   @spec after_page(binary(), pos_integer()) ::
           {:ok, {binary(), binary()}}
           | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def after_page(pdf, page_number) do
+  @spec after_page(binary(), pos_integer(), pdf_version: 1 | 2) ::
+          {:ok, {binary(), binary()}} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def after_page(pdf, page_number, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_after_page, fn ->
       with {:ok, context} <- Reader.read_for_import(pdf),
-           {:ok, inputs} <- SplitValidator.prepare_after_page(context, page_number),
+           {:ok, inputs} <- SplitValidator.prepare_after_page(context, page_number, options),
            {:ok, [before_pdf, after_pdf]} <- write_outputs(inputs) do
         {:ok, {before_pdf, after_pdf}}
       else
@@ -87,8 +97,8 @@ defmodule NativeElixirPdfUtilities.Split do
 
   defp write_outputs(inputs) do
     inputs
-    |> Enum.reduce_while({:ok, [], 0}, fn input, {:ok, outputs, bytes} ->
-      case AssemblyWriter.write([input]) do
+    |> Enum.reduce_while({:ok, [], 0}, fn {inputs, version}, {:ok, outputs, bytes} ->
+      case AssemblyWriter.write(inputs, version) do
         {:ok, output} ->
           case SplitValidator.validate_aggregate_output_bytes(bytes + byte_size(output)) do
             :ok -> {:cont, {:ok, [output | outputs], bytes + byte_size(output)}}

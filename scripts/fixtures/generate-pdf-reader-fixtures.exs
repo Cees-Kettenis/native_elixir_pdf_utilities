@@ -16,6 +16,7 @@ defmodule PdfReaderFixtureGenerator do
     File.write!(Path.join(@output, "xref-zero-generation-65535.pdf"), xref_stream_pdf(65_535))
     File.write!(Path.join(@output, "object-stream.pdf"), object_stream_pdf())
     File.write!(Path.join(@output, "hybrid-xref.pdf"), hybrid_pdf())
+    File.write!(Path.join(@output, "reused-object-generation.pdf"), reused_object_pdf())
 
     File.write!(
       Path.join(@output, "incremental-update.pdf"),
@@ -177,6 +178,47 @@ defmodule PdfReaderFixtureGenerator do
       classic_entry(object_offset, 0, "n") <>
       "trailer\n<< /Size 6 /Root 1 0 R /Prev #{previous_xref} >>\n" <>
       "startxref\n#{xref_offset}\n%%EOF\n"
+  end
+
+  # Retain the generation audit fixture's original bytes.
+  defp reused_object_pdf do
+    page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>"
+
+    {classic, base_xref} =
+      classic_pdf(
+        [
+          {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+          {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+          {3, page},
+          {4, "(previous object)"}
+        ],
+        "/Root 1 0 R"
+      )
+
+    free_xref = byte_size(classic)
+
+    freed =
+      classic <>
+        "xref\n0 1\n" <>
+        classic_entry(4, 65_535, "f") <>
+        "4 1\n" <>
+        classic_entry(0, 1, "f") <>
+        "trailer\n<< /Size 5 /Root 1 0 R /Prev #{base_xref} >>\nstartxref\n#{free_xref}\n%%EOF\n"
+
+    object = "4 1 obj\n(reused object)\nendobj\n"
+    page = indirect_object(3, binary_part(page, 0, byte_size(page) - 2) <> "/AuditProbe 4 1 R >>")
+    page_offset = byte_size(freed) + byte_size(object)
+    xref = page_offset + byte_size(page)
+
+    freed <>
+      object <>
+      page <>
+      "xref\n0 1\n" <>
+      classic_entry(0, 65_535, "f") <>
+      "3 2\n" <>
+      classic_entry(page_offset, 0, "n") <>
+      classic_entry(byte_size(freed), 1, "n") <>
+      "trailer\n<< /Size 5 /Root 1 0 R /Prev #{free_xref} >>\nstartxref\n#{xref}\n%%EOF\n"
   end
 
   defp classic_pdf(objects, trailer) do
