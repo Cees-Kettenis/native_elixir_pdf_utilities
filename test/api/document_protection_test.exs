@@ -53,12 +53,15 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
   end
 
   test "writes the selected AES revision and preserves it across incremental edits and rebuilds" do
-    for {target, version, revision} <- [{1, "1.7", 4}, {2, "2.0", 6}] do
+    for {target, version, revision, crypt_filter_length} <- [{1, "1.7", 4, 16}, {2, "2.0", 6, 32}] do
       opts = [pdf_version: target, encryption: @encryption]
       assert {:ok, pdf} = HtmlToPdf.render(@form, opts)
       assert {:ok, ^version} = Info.version(pdf, password: "reader")
       assert {:ok, context} = Reader.read_context(pdf, "reader")
       assert %{role: :user, revision: ^revision} = context.protection
+      dictionary = context.protection.dictionary
+      assert dictionary["Length"] == crypt_filter_length * 8
+      assert dictionary["CF"]["StdCF"]["Length"] == crypt_filter_length
       assert [first_id, initial_id] = context.document.trailer["ID"]
       assert first_id == initial_id
 
@@ -91,6 +94,26 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
       for password <- ["reader", "owner"] do
         assert {:ok, "Independent protected text"} = Text.extract(pdf, password: password)
       end
+    end
+  end
+
+  test "rejects writes that cannot preserve PDF MAC integrity protection" do
+    source = fixture("aes256-r6-mac")
+    opts = [password: "owner", pdf_version: 2]
+    assert {:ok, "Independent protected text"} = Text.extract(source, password: "reader")
+    assert {:ok, ^source} = Info.put(source, %{}, opts)
+
+    for result <- [
+          Info.put(source, %{title: "Edited"}, opts),
+          Annotations.add(source, 1, @note, opts),
+          Transform.pick_pages(source, [1], opts),
+          Split.by_page(source, opts),
+          Merge.merge([{source, password: "owner"}], pdf_version: 2, encryption: @encryption)
+        ] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :encryption, message: message}}} =
+               result
+
+      assert message =~ "ISO/TS 32004 integrity protection"
     end
   end
 

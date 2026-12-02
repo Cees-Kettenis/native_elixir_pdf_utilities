@@ -59,6 +59,7 @@ defmodule NativeElixirPdfUtilities.Pdf.StandardSecurity do
         "Filter" => {:name, "Standard"},
         "V" => if(revision == 4, do: 4, else: 5),
         "R" => revision,
+        # Released readers such as qpdf 12.4.2 still expect this entry for AES.
         "Length" => length * 8,
         "P" => config.permissions,
         "EncryptMetadata" => config.metadata,

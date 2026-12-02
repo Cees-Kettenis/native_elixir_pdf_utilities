@@ -10,6 +10,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
   @point_scale 10_000
   @subdivision 8
   @text_keys ~w(Contents NM M T Subj RC DS State StateModel OverlayText TU TM)
+  @pdf20_annotation_keys ~w(BM Lang ca)
 
   @doc "Checks target-version requirements on annotations that survive a rebuild."
   @spec validate_for_target(
@@ -24,11 +25,17 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
       {{2, 0}, {2, 0}} ->
         validate_annotations(document, pages, &validate_appearance/4, opts)
 
-      {{2, 0}, {1, 7}} ->
+      {source, {1, 7}} ->
         validate_annotations(
           document,
           pages,
-          &validate_text_encoding(&1, &2, &3, target, &4),
+          fn document, annotation, number, opts ->
+            with :ok <- validate_pdf20_entries(document, annotation, number, target, opts) do
+              if source == {2, 0},
+                do: validate_text_encoding(document, annotation, number, target, opts),
+                else: :ok
+            end
+          end,
           opts
         )
 
@@ -43,9 +50,6 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
           end,
           opts
         )
-
-      _ ->
-        :ok
     end
   end
 
@@ -85,6 +89,29 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
         opts
       )
     end
+  end
+
+  defp validate_pdf20_entries(document, annotation, number, target, opts) do
+    annotation
+    |> Map.take(@pdf20_annotation_keys)
+    |> Enum.reduce_while(:ok, fn {key, value}, :ok ->
+      case PdfValidator.resolve(document, value, opts) do
+        {:ok, nil} ->
+          {:cont, :ok}
+
+        {:ok, _value} ->
+          {:halt,
+           PdfVersionValidator.require_version(
+             target,
+             {2, 0},
+             "source page #{number} annotation /#{key}",
+             opts
+           )}
+
+        error ->
+          {:halt, error}
+      end
+    end)
   end
 
   defp validate_text_encoding(document, annotation, number, target, opts) do

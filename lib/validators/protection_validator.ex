@@ -9,6 +9,23 @@ defmodule NativeElixirPdfUtilities.Validators.ProtectionValidator do
 
   @name_keys %{print: 3, modify: 4, extract: 5, annotate: 6, fill_forms: 9, assemble: 11}
   @all_permissions -4
+  @mac_optional 1 <<< 12
+
+  @doc false
+  @spec validate_integrity_write(map()) :: :ok | {:error, Diagnostics.detailed_error()}
+  def validate_integrity_write(context) do
+    security = Map.get(context, :protection)
+
+    # ISO/TS 32004 marks MAC protection in the trailer and encryption dictionary.
+    # Permission bit 13 is clear when a MAC is required.
+    if not is_nil(get_in(context, [:document, :trailer, "AuthCode"])) or
+         not is_nil(get_in(security, [:dictionary, "KDFSalt"])) or
+         match?(%{revision: 6, permissions: p} when (p &&& @mac_optional) == 0, security) do
+      unsupported("PDF writes cannot preserve ISO/TS 32004 integrity protection (PDF MAC)")
+    else
+      :ok
+    end
+  end
 
   @doc false
   @spec input_options(term()) :: {:ok, keyword()} | {:error, Diagnostics.detailed_error()}

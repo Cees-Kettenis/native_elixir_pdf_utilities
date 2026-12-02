@@ -12,7 +12,12 @@ defmodule NativeElixirPdfUtilities.Validators.ModificationValidator do
     edit = if edit == :context, do: Map.get(context, :protection_edit, :modify), else: edit
     action = if is_tuple(edit), do: elem(edit, 0), else: edit
 
-    with :ok <- ProtectionValidator.require_permission(context, action) do
+    with :ok <-
+           if(action == :assemble,
+             do: ProtectionValidator.validate_integrity_write(context),
+             else: :ok
+           ),
+         :ok <- ProtectionValidator.require_permission(context, action) do
       cond do
         not signed?(context) -> :ok
         action in [:fill_forms, :annotate] and edit != {:fill_forms, []} -> :ok
@@ -27,7 +32,8 @@ defmodule NativeElixirPdfUtilities.Validators.ModificationValidator do
     edit = Map.get(context, :protection_edit, :modify)
     action = if is_tuple(edit), do: elem(edit, 0), else: edit
 
-    with :ok <- ProtectionValidator.require_permission(context, action) do
+    with :ok <- ProtectionValidator.validate_integrity_write(context),
+         :ok <- ProtectionValidator.require_permission(context, action) do
       cond do
         not signed?(context) ->
           :ok

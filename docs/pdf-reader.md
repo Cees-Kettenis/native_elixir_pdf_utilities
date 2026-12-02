@@ -108,11 +108,20 @@ An explicit list can include `:print`, `:modify`, `:extract`, `:annotate`,
 `:fill_forms`, and `:assemble`. Use `encrypt_metadata: false` to leave document
 metadata streams readable without a password.
 
+New AES output includes the top-level `/Encrypt /Length` for compatibility
+with released readers such as qpdf 12.4.2. This is an exception to Table 20,
+which limits that entry to `/V 2` or `/V 3`. The crypt-filter dictionary also
+records its own length in bytes.
+
 Single-source edits and rebuilds preserve compatible protection. Rebuilds can
 replace it using explicit `encryption:` and the source owner password. Merging
 protected inputs requires explicit output encryption and an owner password
 for each protected input. A user password allows only operations permitted
 by the source. An owner password removes password restrictions.
+
+Edits and rebuilds of PDFs with ISO/TS 32004 integrity protection return a
+diagnostic. Password-authenticated reads can open these inputs. Integrity
+verification requires a PDF MAC-aware reader.
 
 Certified files allow supported incremental fills under effective permission
 level 2 or 3, and supported annotation edits under level 3, subject to

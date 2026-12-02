@@ -381,6 +381,82 @@ defmodule NativeElixirPdfUtilities.AssemblyVersionTest do
     assert output =~ contents
   end
 
+  test "requires PDF 2.0 for retained annotation blend mode, language and nonstroking opacity" do
+    entries = [
+      {"BM", "/Multiply", {:name, "Multiply"}},
+      {"Lang", "(fr-CA)", {:string, "fr-CA"}},
+      {"ca", "0.35", 0.35}
+    ]
+
+    for {key, value, expected} <- entries, version <- ["2.0", "1.7"] do
+      entry = if version == "2.0", do: value, else: "21 0 R"
+
+      source =
+        pdf(["", "/Annots [20 0 R]"],
+          version: version,
+          objects: [
+            {20, "<< /Subtype /Text /Rect [1 1 5 5] /#{key} #{entry} /AP << /N 22 0 R >> >>"},
+            {21, value},
+            {22, stream("0 0 4 4 re f", "/Type /XObject /Subtype /Form /BBox [0 0 4 4]")}
+          ]
+        )
+
+      for result <- [
+            Merge.merge([source]),
+            Transform.pick_pages(source, [2]),
+            Split.by_page(source)
+          ] do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} = result
+        assert message =~ "source page 2 annotation /#{key}"
+      end
+
+      assert {:ok, first} = Transform.pick_pages(source, [1])
+      assert_version(first, "1.7")
+
+      assert {:ok, [_, split]} = Split.by_page(source, pdf_version: 2)
+
+      for result <- [
+            Merge.merge([source], pdf_version: 2),
+            Transform.pick_pages(source, [2], pdf_version: 2),
+            {:ok, split}
+          ] do
+        assert {:ok, output} = result
+        assert_version(output, "2.0")
+        assert {:ok, %{document: document, pages: pages}} = Reader.read_validated(output)
+        [note] = List.last(pages).dictionary["Annots"]
+        assert {:ok, %{^key => entry}} = Reader.dictionary(document, note)
+        assert {:ok, ^expected} = Reader.resolve(document, entry)
+      end
+    end
+
+    pages = [{{3, 0}, 1, %{"Annots" => [%{"BM" => {:ref, {20, 0}}}]}}]
+
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} =
+             PdfAnnotationValidator.validate_for_target(
+               %{objects: %{}},
+               pages,
+               {2, 0},
+               {1, 7},
+               []
+             )
+  end
+
+  test "accepts PDF 1.7 annotation opacity and null PDF 2.0 entries" do
+    source =
+      pdf(["/Annots [20 0 R]"],
+        objects: [
+          {20, "<< /Subtype /Text /Rect [1 1 5 5] /CA 0.4 /BM null /Lang null /ca null >>"}
+        ]
+      )
+
+    assert {:ok, output} = Merge.merge([source])
+    assert_version(output, "1.7")
+    assert {:ok, %{document: document, pages: [page]}} = Reader.read_validated(output)
+    [note] = page.dictionary["Annots"]
+    assert {:ok, %{"CA" => opacity}} = Reader.dictionary(document, note)
+    assert {:ok, 0.4} = Reader.resolve(document, opacity)
+  end
+
   test "checks widget caption strings without treating arbitrary annotation bytes as text" do
     utf8 = "<EFBBBFC3A9>"
     utf16 = "<FEFF00E9>"

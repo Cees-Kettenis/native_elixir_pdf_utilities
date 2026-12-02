@@ -21,3 +21,18 @@ Revision 5 declares Adobe extension level 3. Revision 6 exercises encrypted
 object streams and leaves the cross-reference stream clear. Run
 `qpdf --password=reader --check aes256-r6.pdf` to inspect the latter.
 The separate revision 6 legacy export declares Adobe extension level 8 in PDF 1.7.
+
+pyHanko 0.37.0 produced `aes256-r6-mac.pdf` from the same source using the same
+passwords and a standalone ISO/TS 32004 MAC. To regenerate it, run:
+
+```sh
+uv run --isolated --no-project --with pyhanko==0.37.0 python - <<'PY'
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.pdf_utils.writer import copy_into_new_writer
+
+with open("source.pdf", "rb") as source, open("aes256-r6-mac.pdf", "wb") as output:
+    writer = copy_into_new_writer(PdfFileReader(source))
+    writer.encrypt("owner", "reader", pdf_mac=True)
+    writer.write(output)
+PY
+```

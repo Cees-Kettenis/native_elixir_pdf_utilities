@@ -20,6 +20,17 @@ defmodule NativeElixirPdfUtilities.ProtectionTest do
   @identity %{"Name" => {:name, "Identity"}}
   @settings [owner_password: "owner", user_password: "reader"]
 
+  test "recognizes independent indicators of PDF MAC protection" do
+    for context <- [
+          %{document: %{trailer: %{"AuthCode" => %{"MACLocation" => {:name, "AttachedToSig"}}}}},
+          %{protection: %{dictionary: %{"KDFSalt" => {:hex, <<0::256>>}}}},
+          %{protection: %{revision: 6, permissions: -4100}}
+        ] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :encryption}}} =
+               ProtectionValidator.validate_integrity_write(context)
+    end
+  end
+
   test "validates malformed and unsupported security dictionaries without including passwords" do
     context = context("aes128-r4")
     trailer = context.document.trailer
