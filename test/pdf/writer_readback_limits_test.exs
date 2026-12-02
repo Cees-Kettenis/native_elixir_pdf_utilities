@@ -393,6 +393,11 @@ defmodule NativeElixirPdfUtilities.Pdf.WriterReadbackLimitsGlobalStateTest do
 
     assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
              AssemblyWriter.write([], metadata)
+
+    metadata = %{version: "1.7", id: nil, output_intents: nil, info: %{"Extra" => %{}}}
+
+    assert {:error, {:resource_limit_exceeded, %{stage: :limits}}} =
+             AssemblyWriter.write([], metadata)
   end
 
   test "generated and incremental writers include object zero at exact readback boundaries",

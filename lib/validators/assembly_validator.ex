@@ -4,6 +4,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator
+  alias NativeElixirPdfUtilities.Validators.AssemblyFormValidator
   alias NativeElixirPdfUtilities.Validators.LinkActionValidator
   alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
@@ -11,6 +13,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Validators.TaggedStructureValidator
 
   @doc "Validates the retained options and resolves the requested assembly target."
   @spec target(term(), [atom()]) ::
@@ -33,7 +36,12 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     with {:ok, catalog, page_intents} <-
            PdfColorValidator.plan_output_intents(inputs, target, opts),
          inputs = Enum.zip_with(inputs, page_intents, &apply_page_intents/2),
-         {:ok, inputs} <- MergeValidator.prepare_remapping(inputs, 3) do
+         {:ok, inputs} <-
+           MergeValidator.prepare_remapping(
+             inputs,
+             if(AssemblyCatalogValidator.has_info?(inputs), do: 4, else: 3)
+           ),
+         {:ok, {catalog_entries, info}} <- AssemblyCatalogValidator.combine(inputs, target, opts) do
       output_intents =
         case catalog do
           nil ->
@@ -49,7 +57,9 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
         %{
           version: PdfVersionValidator.format(target),
           id: PdfValidator.fresh_file_identifier(target),
-          output_intents: output_intents
+          output_intents: output_intents,
+          catalog: catalog_entries,
+          info: info
         }}}
     end
   end
@@ -58,14 +68,29 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   @spec prepare_merge(PdfValidator.context(), PdfVersionValidator.target(), keyword()) ::
           {:ok, MergeValidator.input_context()} | {:error, Diagnostics.detailed_error()}
   def prepare_merge(context, target, opts) do
-    with {:ok, input} <- MergeValidator.prepare(context),
-         pages = retained_pages(Enum.with_index(context.pages, 1), %{}),
+    with {:ok, input} <- MergeValidator.prepare(context) do
+      if AssemblyCatalogValidator.relevant?(context) do
+        source = selection_source(context, input)
+        prepare_selection(source, Enum.to_list(1..length(context.pages)//1), %{}, target, opts)
+      else
+        prepare_plain_merge(context, input, target, opts)
+      end
+    end
+  end
+
+  defp prepare_plain_merge(context, input, target, opts) do
+    with pages = retained_pages(Enum.with_index(context.pages, 1), %{}),
          {:ok, intents} <- prepare_page_features(context, pages, target, opts) do
       resources = Map.new(context.pages, &{&1.ref, &1.resources})
 
       case validate_colour_settings(context.document, input.objects, resources, target, opts) do
         :ok ->
-          {:ok, Map.put(input, :output_intents, intents)}
+          untagged =
+            Enum.any?(pages, fn {_, _, dictionary} ->
+              dictionary["Contents"] not in [nil, []] or dictionary["Annots"] not in [nil, []]
+            end)
+
+          {:ok, Map.merge(input, %{output_intents: intents, untagged_content: untagged})}
 
         {:error, {:unsupported_pdf_feature, %{stage: :version}}} ->
           # Merge can copy unused objects. Omit them if their version would
@@ -140,6 +165,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
 
     %{
       input: input,
+      context: context,
       document: document,
       catalog: context.catalog,
       declaration: context.declaration,
@@ -165,9 +191,10 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   def prepare_selection(source, page_numbers, rotations \\ %{}, target \\ {1, 7}, opts \\ []) do
     selected_pages = Enum.map(page_numbers, &Map.fetch!(source.pages, &1))
 
-    with {:ok, overrides} <-
+    with {:ok, {overrides, open_action}} <-
            page_overrides(
              source.document,
+             source.catalog,
              source.object_values,
              selected_pages,
              source.input.inherited,
@@ -176,7 +203,24 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
            ),
          pages = retained_pages(Enum.zip(selected_pages, page_numbers), overrides),
          {:ok, intents} <- prepare_page_features(source, pages, target, opts),
-         {:ok, objects} <- reachable_objects(source, overrides, selected_pages, intents),
+         {:ok, features} <- AssemblyCatalogValidator.prepare(source, pages, target, opts),
+         features = Map.put(features, :open_action, open_action),
+         {:ok, {form, overrides}} <- AssemblyFormValidator.prepare(source, pages, overrides),
+         {:ok, {tags, overrides}} <-
+           TaggedStructureValidator.prepare(source, pages, form, overrides, target, opts),
+         feature_values = [
+           AssemblyCatalogValidator.references(features),
+           ObjectMapping.references(form && form.dictionary),
+           ObjectMapping.references(tags.catalog)
+         ],
+         {:ok, objects} <-
+           reachable_objects(
+             source,
+             overrides,
+             selected_pages,
+             intents,
+             List.flatten(feature_values)
+           ),
          :ok <- validate_colour_settings(source.document, objects, %{}, target, opts) do
       selected_refs = Enum.map(selected_pages, & &1.ref)
 
@@ -186,7 +230,12 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          pages: selected_refs,
          inherited: Map.take(source.input.inherited, selected_refs),
          outlines: OutlineValidator.remap_for_selection(source.input.outlines, page_numbers),
-         output_intents: intents
+         output_intents: intents,
+         catalog_features: features,
+         form: form,
+         tags: tags,
+         metadata_document: if(features.metadata, do: source.document),
+         source_version: source.declaration.version
        })}
     end
   end
@@ -252,6 +301,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
 
   defp page_overrides(
          document,
+         catalog,
          object_values,
          selected_pages,
          inheritances,
@@ -293,11 +343,104 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     end)
     |> case do
       {:ok, overrides, links} ->
-        actions = Map.reject(links.actions, fn {_ref, value} -> value == :omit end)
-        {:ok, overrides |> Map.merge(links.annotations) |> Map.merge(actions)}
+        with {:ok, open_action, links} <-
+               LinkActionValidator.select_open_action(document, catalog, links) do
+          actions = Map.reject(links.actions, fn {_ref, value} -> value == :omit end)
+          overrides = overrides |> Map.merge(links.annotations) |> Map.merge(actions)
+          {:ok, overrides} = retain_annotation_relationships(document, selected_pages, overrides)
+          {:ok, {overrides, open_action}}
+        end
 
       error ->
         error
+    end
+  end
+
+  defp retain_annotation_relationships(document, pages, overrides) do
+    entries = Enum.flat_map(pages, &(overrides[&1.ref]["Annots"] || []))
+
+    annotations =
+      Map.new(entries, fn entry ->
+        dictionary =
+          case entry do
+            {:ref, ref} -> Map.get(overrides, ref, get_in(document, [:objects, ref, :value]))
+            direct -> direct
+          end
+
+        {entry, dictionary}
+      end)
+
+    removed =
+      Map.new(annotations, fn {entry, dictionary} ->
+        orphan? =
+          case dictionary do
+            %{"Subtype" => type, "Parent" => {:ref, _} = parent} ->
+              PdfValidator.named?(document, type, "Popup") and
+                not Map.has_key?(annotations, parent)
+
+            _ ->
+              false
+          end
+
+        {entry, orphan?}
+      end)
+
+    overrides =
+      Enum.reduce(pages, overrides, fn page, overrides ->
+        dictionary = Map.fetch!(overrides, page.ref)
+
+        {kept, overrides} =
+          dictionary
+          |> Map.get("Annots", [])
+          |> Enum.reject(&Map.fetch!(removed, &1))
+          |> Enum.map_reduce(overrides, fn entry, overrides ->
+            case Map.fetch!(annotations, entry) do
+              original when is_map(original) ->
+                updated = prune_annotation_relationships(original, annotations, removed)
+
+                case entry do
+                  {:ref, ref} when original != updated ->
+                    {entry, Map.put(overrides, ref, updated)}
+
+                  {:ref, _ref} ->
+                    {entry, overrides}
+
+                  _ ->
+                    {updated, overrides}
+                end
+
+              _ ->
+                {entry, overrides}
+            end
+          end)
+
+        dictionary = put_or_delete(dictionary, "Annots", if(kept != [], do: kept))
+        Map.put(overrides, page.ref, dictionary)
+      end)
+
+    {:ok, overrides}
+  end
+
+  defp prune_annotation_relationships(dictionary, annotations, removed) do
+    updated =
+      dictionary
+      |> keep_annotation_reference("IRT", annotations, removed)
+      |> keep_annotation_reference("Popup", annotations, removed)
+
+    if Map.has_key?(dictionary, "IRT") and not Map.has_key?(updated, "IRT"),
+      do: Map.delete(updated, "RT"),
+      else: updated
+  end
+
+  defp keep_annotation_reference(dictionary, key, annotations, removed) do
+    case dictionary[key] do
+      {:ref, _ref} = entry ->
+        if Map.has_key?(annotations, entry) and not Map.fetch!(removed, entry),
+          do: dictionary,
+          else: Map.delete(dictionary, key)
+
+      _ ->
+        dictionary
     end
   end
 
@@ -308,7 +451,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     end
   end
 
-  defp reachable_objects(source, overrides, selected_pages, intents) do
+  defp reachable_objects(source, overrides, selected_pages, intents, feature_refs) do
     selected_refs = Map.new(selected_pages, &{&1.ref, true})
     intent_refs = PdfColorValidator.output_intent_references(intents)
 
@@ -317,7 +460,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
            walk_references(
              Enum.map(selected_pages, & &1.ref) ++
                ObjectMapping.references(source.input.layers) ++
-               intent_refs,
+               intent_refs ++ feature_refs,
              bookmark_refs,
              source.objects,
              overrides,

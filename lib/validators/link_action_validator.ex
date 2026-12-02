@@ -107,6 +107,50 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
     {:link_error, error} -> error
   end
 
+  @doc "Projects the catalog's local opening destination through the selected pages."
+  @spec select_open_action(PdfValidator.document(), map(), map()) ::
+          {:ok, PdfValidator.value(), map()} | {:error, Diagnostics.detailed_error()}
+  def select_open_action(document, catalog, state) do
+    with {:ok, opening} <-
+           PdfValidator.resolve(document, catalog["OpenAction"], missing_reference: :null) do
+      opening_state =
+        Map.merge(state, %{catalog: catalog, names: nil, local_opening: true, actions: %{}})
+
+      {value, opening_state} =
+        case opening do
+          nil ->
+            {nil, opening_state}
+
+          destination when is_list(destination) ->
+            {result, state} =
+              rewrite_target(document, %{"D" => destination}, "D", destination, opening_state)
+
+            {if(result == :omit, do: :omit, else: result["D"]), state}
+
+          action when is_map(action) ->
+            case PdfValidator.resolved_name?(document, action["S"], "GoTo") do
+              true -> rewrite_action(document, action, opening_state, 0)
+              false -> {nil, opening_state}
+              {:error, _} = error -> throw({:link_error, error})
+            end
+
+          _ ->
+            annotation_error(
+              "catalog /OpenAction must be a destination array or action dictionary"
+            )
+        end
+
+      actions =
+        if value == :omit,
+          do: state.actions,
+          else: Map.merge(state.actions, opening_state.actions)
+
+      {:ok, if(value == :omit, do: nil, else: value), %{state | actions: actions}}
+    end
+  catch
+    {:link_error, error} -> error
+  end
+
   defp select_annotation(document, annotation, state) do
     case PdfValidator.resolve(document, annotation) do
       {:ok, dictionary} when is_map(dictionary) ->
@@ -206,12 +250,23 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
 
       action when is_map(action) ->
         base = Map.get(state, :base)
+        local_opening = Map.get(state, :local_opening, false)
 
         {action, state} =
           case link_value!(PdfValidator.resolve(document, action["S"])) do
             {:name, "GoTo"} ->
               target = link_value!(PdfValidator.resolve(document, action["D"]))
               rewrite_target(document, action, "D", target, state)
+
+            _ when local_opening ->
+              throw(
+                {:link_error,
+                 Diagnostics.error(
+                   :document_structure,
+                   :unsupported_pdf_feature,
+                   "catalog /OpenAction contains a non-local action in its /Next chain"
+                 )}
+              )
 
             {:name, "URI"} when not is_nil(base) ->
               {rebase_uri(document, base, action), state}
@@ -239,6 +294,29 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
   end
 
   defp rewrite_target(document, dictionary, key, target, state) do
+    {dictionary, target, state} =
+      case {state, target} do
+        {%{catalog: catalog, names: names}, {kind, _}} when kind in [:name, :string, :hex] ->
+          names =
+            names ||
+              link_value!(
+                named_destination_result(OutlineValidator.named_destinations(document, catalog))
+              )
+
+          resolved =
+            link_value!(
+              named_destination_result(
+                OutlineValidator.resolve_named_destination(document, target, names)
+              )
+            )
+
+          {if(resolved, do: Map.put(dictionary, key, resolved), else: dictionary),
+           resolved || target, %{state | names: names}}
+
+        _ ->
+          {dictionary, target, state}
+      end
+
     case state do
       %{selected: selected, pages: pages} ->
         case target do
@@ -256,28 +334,8 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
             annotation_error("link destination is malformed")
         end
 
-      %{catalog: catalog, names: names} ->
-        case target do
-          {kind, _} when kind in [:name, :string, :hex] ->
-            names =
-              names ||
-                link_value!(
-                  named_destination_result(OutlineValidator.named_destinations(document, catalog))
-                )
-
-            resolved =
-              link_value!(
-                named_destination_result(
-                  OutlineValidator.resolve_named_destination(document, target, names)
-                )
-              )
-
-            {if(resolved, do: Map.put(dictionary, key, resolved), else: dictionary),
-             %{state | names: names}}
-
-          _ ->
-            {dictionary, state}
-        end
+      _ ->
+        {dictionary, state}
     end
   end
 

@@ -18,14 +18,30 @@ before all pages from the second. For only part of a document, use
 
 ## What the output keeps
 
-| Kept | Not preserved as document features |
-| --- | --- |
-| Page content, images, resources, and page geometry | Metadata, viewer preferences, portfolios, and form configuration |
-| Bookmarks, in input order, with updated page targets | Original document signatures |
-| External URI links and resolvable internal page links | Source destination dictionaries and name trees |
-
-Resolved named links become explicit page links, including jumps later in a link’s action sequence. Unresolved names remain in
-copied annotations and may not work. See [bookmark behavior](pdf-outlines.md#merge-and-transform-behavior).
+- Pages retain their artwork, geometry, and annotations. Bookmarks, page
+  labels, and named destinations follow the pages they describe.
+- The first retained local opening destination determines which page opens
+  and how it is displayed.
+- Resolved named links become explicit page links, including jumps later in
+  an action sequence. If two inputs use the same destination name, the first
+  keeps it. The later destination gets an available numbered suffix, such as
+  `Chapter~2`. See [bookmark behavior](pdf-outlines.md#merge-and-transform-behavior).
+- Interactive forms keep their retained fields, widgets, values, and
+  appearances. Each field retains its alignment. Independent forms with
+  the same field name or incompatible form-wide settings return a diagnostic.
+- Embedded files keep their bytes and filenames. Ambiguous attachment names
+  return a diagnostic.
+- The first input with a non-empty information dictionary or a document-level
+  XMP stream supplies both the output metadata and viewer preferences. If that
+  input has no preferences, the output uses PDF defaults. If no input supplies
+  metadata, the first input with preferences supplies them. Print page ranges
+  follow the output page numbers. Retaining `/ViewerPreferences /Enforce`
+  requires PDF 2.0.
+- One input can contribute a retained tag tree. A meaningful untagged cover
+  clears the whole-document tagging claim and retains the report's tree. A
+  conflicting XMP conformance claim or a second retained tree returns a
+  diagnostic. Version checks cover the retained PDF/UA identification and
+  PDF/A-4 claims.
 
 Optional-content layers retain their artwork, initial visibility and layer-panel
 controls. Layers with the same display name in different inputs remain independent.
@@ -42,9 +58,8 @@ also requires usable appearances for most annotation types. The merge returns
 a version diagnostic if it cannot preserve the retained result.
 
 Merging can retain unused source objects,
-so it is not a way to remove confidential content. Use
-[stamping](pdf-stamping.md) to add content while preserving a target document's
-metadata and form configuration.
+so it is not a way to remove confidential content. Rebuilding changes the
+bytes covered by any original document signature.
 
 ## Errors and limits
 

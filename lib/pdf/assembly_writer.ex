@@ -73,9 +73,21 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
           pages_object_id,
           outline_objects.root_ref,
           layer_entry,
-          output.output_intents
+          output
         )
       )
+
+    {pieces, offsets, position} =
+      case Map.get(output, :info) do
+        nil ->
+          {pieces, offsets, position}
+
+        value ->
+          case InfoCodec.serialize_value(value) do
+            {:ok, body} -> add_object(pieces, offsets, position, 3, 0, body)
+            {:error, _} = error -> throw({:assembly_output_limit, error})
+          end
+      end
 
     {pieces, offsets, position} =
       Enum.reduce(inputs, {pieces, offsets, position}, fn input, output ->
@@ -99,7 +111,7 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
     maximum_object_id = Enum.max([catalog_object_id, pages_object_id | Map.keys(offsets)])
 
     xref =
-      xref_and_trailer(offsets, position, maximum_object_id, catalog_object_id, output.id)
+      xref_and_trailer(offsets, position, maximum_object_id, catalog_object_id, output)
 
     {pieces, _offsets, _position} = add_piece(pieces, xref, offsets, position)
     {:ok, IO.iodata_to_binary(Enum.reverse(pieces))}
@@ -156,7 +168,7 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
     ["<< /Type /Pages /Kids [ ", kids, " ] /Count ", Integer.to_string(length(page_ids)), " >>\n"]
   end
 
-  defp render_catalog_object(pages_object_id, outline_root_ref, layer_entry, output_intents) do
+  defp render_catalog_object(pages_object_id, outline_root_ref, layer_entry, output) do
     outline_entry =
       case outline_root_ref do
         nil ->
@@ -172,7 +184,10 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
       " 0 R",
       outline_entry,
       layer_entry,
-      optional_entry("OutputIntents", output_intents),
+      optional_entry("OutputIntents", output.output_intents),
+      Enum.map(Enum.sort(Map.get(output, :catalog, %{})), fn {key, value} ->
+        optional_entry(key, value)
+      end),
       " >>\n"
     ]
   end
@@ -455,7 +470,7 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
     end
   end
 
-  defp xref_and_trailer(offsets, position, maximum_id, root_id, id) do
+  defp xref_and_trailer(offsets, position, maximum_id, root_id, output) do
     entries =
       [[pad(0, 10), " 65535 f \n"]] ++
         Enum.map(1..maximum_id, fn id ->
@@ -473,7 +488,8 @@ defmodule NativeElixirPdfUtilities.Pdf.AssemblyWriter do
       " /Root ",
       Integer.to_string(root_id),
       " 0 R",
-      optional_entry("ID", id),
+      optional_entry("ID", output.id),
+      optional_entry("Info", if(Map.get(output, :info), do: {:ref, {3, 0}})),
       " >>\nstartxref\n",
       Integer.to_string(position),
       "\n%%EOF\n"

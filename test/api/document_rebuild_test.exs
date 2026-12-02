@@ -1,0 +1,1074 @@
+defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.{Attachments, Forms, HtmlToPdf, Merge, Split, Transform}
+  alias NativeElixirPdfUtilities.Pdf.Reader
+
+  test "retains a shared field's surviving values, appearances, and widget parents" do
+    form = shared_form()
+    assert {:ok, [%{name: "Order", value: "100"}]} = Forms.fields(form)
+    assert {:ok, merged} = Merge.merge([pdf([""]), form])
+    assert_field(merged, [2, 3], "100")
+
+    assert {:ok, picked} = Transform.pick_pages(merged, [3, 2])
+    assert_field(picked, [2, 1], "100")
+
+    assert {:ok, rotated} = Transform.rotate_pages(picked, 90, pages: [1])
+    assert {:ok, %{pages: [%{rotate: 180}, _]}} = Reader.read(rotated)
+    assert_field(rotated, [2, 1], "100")
+
+    assert {:ok, [first, second]} = Split.by_page(rotated)
+    for split <- [first, second], do: assert_field(split, [1], "100")
+
+    assert {:ok, filled} = Forms.fill(first, %{"Order" => "250"})
+    assert_field(filled, [1], "250")
+
+    assert {:ok, cover} = Transform.delete_pages(merged, [2, 3])
+    assert {:ok, []} = Forms.fields(cover)
+  end
+
+  test "identifies duplicate fully qualified field names and combines compatible distinct fields" do
+    assert {:error, {:unsupported_pdf_feature, %{stage: :form, message: message}}} =
+             Merge.merge([shared_form(), shared_form()])
+
+    assert message =~ ~s(field "Order")
+    assert message =~ "merge input 1 and merge input 2"
+
+    first =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (A) >>"}]
+      )
+
+    second =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (B) >>"}]
+      )
+
+    assert {:ok, merged} = Merge.merge([first, second])
+    assert {:ok, [%{name: "A"}, %{name: "B"}]} = Forms.fields(merged)
+  end
+
+  test "rebuilds labels, named destinations, and reply chains after reorder and split" do
+    source =
+      pdf(["/Annots [20 0 R 21 0 R]", "/Annots [22 0 R]", ""],
+        catalog:
+          "/PageLabels 25 0 R /Dests << /Opening [3 0 R /Fit] >> /Names << /Dests 28 0 R >>",
+        objects: [
+          {20, "<< /Type /Annot /Subtype /Text /Rect [1 1 10 10] /Contents (parent) /P 3 0 R >>"},
+          {21, "<< /Type /Annot /Subtype /Link /Rect [10 10 30 30] /Dest (Next) >>"},
+          {22, "<< /Type /Annot /Subtype /Text /Rect [2 2 14 14] /P 4 0 R /IRT 20 0 R /RT /R >>"},
+          {25, "<< /Kids [26 0 R 27 0 R] >>"},
+          {26, "<< /Limits [0 0] /Nums [0 << /S /r >>] >>"},
+          {27, "<< /Limits [1 1] /Nums [1 << /S /D /P (A-) /St 7 >>] >>"},
+          {28, "<< /Names [(Next) [4 0 R /Fit] (Third) [5 0 R /Fit]] >>"}
+        ]
+      )
+
+    assert {:ok, reordered} = Transform.pick_pages(source, [2, 1])
+    {doc, catalog} = opened(reordered)
+    [second, first] = doc.pages
+
+    assert [0, %{"P" => {:string, "A-"}, "St" => 7}, 1, %{"S" => {:name, "r"}, "St" => 1}] =
+             catalog["PageLabels"]["Nums"]
+
+    assert %{"Opening" => [{:ref, first_ref}, {:name, "Fit"}]} = catalog["Dests"]
+    assert first_ref == first.ref
+
+    assert %{"Dests" => %{"Names" => [{:hex, "Next"}, [{:ref, second_ref}, {:name, "Fit"}]]}} =
+             catalog["Names"]
+
+    assert second_ref == second.ref
+    assert {:ok, [note, link]} = Reader.resolve(doc, page_dictionary(doc, first)["Annots"])
+    assert {:ok, %{"Dest" => [{:ref, ^second_ref}, {:name, "Fit"}]}} = Reader.resolve(doc, link)
+    assert {:ok, [reply]} = Reader.resolve(doc, page_dictionary(doc, second)["Annots"])
+    assert {:ok, %{"IRT" => ^note, "P" => {:ref, ^second_ref}}} = Reader.resolve(doc, reply)
+
+    assert {:ok, [first_only, second_only, _]} = Split.by_page(source)
+    {doc, _catalog} = opened(first_only)
+    assert {:ok, [%{"Subtype" => {:name, "Text"}}]} = annotations(doc)
+    {doc, catalog} = opened(second_only)
+    assert {:ok, [reply]} = annotations(doc)
+    refute Map.has_key?(reply, "IRT")
+    refute Map.has_key?(reply, "RT")
+    refute Map.has_key?(catalog, "Dests")
+    assert [0, %{"St" => 7}] = catalog["PageLabels"]["Nums"]
+  end
+
+  test "qualifies duplicate destination names without changing their page targets" do
+    pages = pdf(["", ""], catalog: "/Dests << /Chapter [4 0 R /Fit] >>")
+    assert {:ok, merged} = Merge.merge([pages, pages])
+    {doc, catalog} = opened(merged)
+    [_, second, _, fourth] = doc.pages
+    assert catalog["Dests"]["Chapter"] == [{:ref, second.ref}, {:name, "Fit"}]
+    assert catalog["Dests"]["Chapter~2"] == [{:ref, fourth.ref}, {:name, "Fit"}]
+    assert {:ok, one_page} = Transform.delete_pages(pages, [2])
+    {_doc, catalog} = opened(one_page)
+    refute Map.has_key?(catalog, "Dests")
+  end
+
+  test "preserves attachment bytes and catches key or filename collisions" do
+    source = embedded("item.xml", <<0, 1, 255>>)
+    assert {:ok, picked} = Transform.pick_pages(source, [1])
+
+    assert {:ok, [%{filename: "item.xml", description: "Data", size: 3}]} =
+             Attachments.list(picked)
+
+    assert {:ok, merged} = Merge.merge([source, embedded("other.txt", "other")])
+    assert {:ok, files} = Attachments.list(merged)
+    assert Enum.sort(Enum.map(files, & &1.filename)) == ["item.xml", "other.txt"]
+    {document, catalog} = opened(merged)
+    assert %{"EmbeddedFiles" => %{"Names" => names}} = catalog["Names"]
+
+    assert Enum.map(Enum.chunk_every(names, 2), fn [{:hex, name}, ref] ->
+             assert {:ok, %{"EF" => %{"F" => data}}} = Reader.resolve(document, ref)
+             assert {:ok, bytes} = Reader.decoded_stream(document, data)
+             {name, bytes}
+           end) == [{"item.xml", <<0, 1, 255>>}, {"other.txt", "other"}]
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([source, source])
+
+    assert message =~ "embedded file"
+    assert message =~ "merge input 1 and merge input 2"
+  end
+
+  test "one metadata donor supplies Info, XMP, and remapped viewer preferences" do
+    empty = pdf([""], catalog: "/ViewerPreferences << /HideToolbar true >>", info: "<< >>")
+
+    info =
+      pdf(["", ""],
+        catalog: "/ViewerPreferences << /FitWindow true /PrintPageRange [1 2] >>",
+        info: "<< /Title (Info only) >>"
+      )
+
+    xmp =
+      pdf([""],
+        catalog: "/Metadata 20 0 R /ViewerPreferences << /CenterWindow true >>",
+        objects: [{20, xmp("XMP only")}]
+      )
+
+    both =
+      pdf([""],
+        catalog: "/Metadata 20 0 R",
+        objects: [{20, xmp("Both")}],
+        info: "<< /Title (Both) >>"
+      )
+
+    assert {:ok, output} = Merge.merge([empty, info, xmp, both])
+    {document, catalog} = opened(output)
+
+    assert {:ok, %{"Title" => {:string, "Info only"}}} =
+             Reader.resolve(document, document.trailer["Info"])
+
+    refute Map.has_key?(catalog, "Metadata")
+    assert catalog["ViewerPreferences"] == %{"FitWindow" => true, "PrintPageRange" => [2, 3]}
+
+    assert {:ok, output} = Merge.merge([empty, xmp, info])
+    {document, catalog} = opened(output)
+    refute Map.has_key?(document.trailer, "Info")
+    assert {:ok, "XMP only"} = Reader.decoded_stream(document, catalog["Metadata"])
+    assert catalog["ViewerPreferences"] == %{"CenterWindow" => true}
+
+    assert {:ok, output} = Merge.merge([empty, both, info])
+    {document, catalog} = opened(output)
+    assert {:ok, "Both"} = Reader.decoded_stream(document, catalog["Metadata"])
+
+    assert {:ok, %{"Title" => {:string, "Both"}}} =
+             Reader.resolve(document, document.trailer["Info"])
+
+    refute Map.has_key?(catalog, "ViewerPreferences")
+
+    assert {:ok, selected} = Transform.pick_pages(info, [2])
+    {document, catalog} = opened(selected)
+
+    assert {:ok, %{"Title" => {:string, "Info only"}}} =
+             Reader.resolve(document, document.trailer["Info"])
+
+    assert catalog["ViewerPreferences"] == %{"FitWindow" => true, "PrintPageRange" => [1, 1]}
+  end
+
+  test "uses the first preference donor when no input supplies metadata" do
+    preferred = pdf(["", "", ""], catalog: "/ViewerPreferences << /PrintPageRange [1 1 3 3] >>")
+    later = pdf([""], catalog: "/ViewerPreferences << /FitWindow true >>")
+    assert {:ok, output} = Merge.merge([pdf([""]), preferred, later])
+    {_document, catalog} = opened(output)
+    assert catalog["ViewerPreferences"] == %{"PrintPageRange" => [2, 2, 4, 4]}
+    assert {:ok, output} = Transform.pick_pages(preferred, [2])
+    {_document, catalog} = opened(output)
+    assert catalog["ViewerPreferences"] == %{}
+  end
+
+  test "retains structure and parent-tree indices for retained page content and widgets" do
+    source = tagged()
+    assert {:ok, output} = Transform.pick_pages(source, [2, 1])
+    assert_tags(output, [1, 2], [1, 0, 2])
+    assert_field(output, [2], "100")
+
+    assert {:ok, [first, second]} = Split.by_page(source)
+    assert_tags(first, [1], [0, 2])
+    assert_tags(second, [1], [1])
+    assert_field(first, [1], "100")
+    assert {:ok, []} = Forms.fields(second)
+
+    assert {:ok, cover} = HtmlToPdf.render("<p>Cover</p>")
+    assert {:ok, output} = Merge.merge([cover, source])
+    assert_tags(output, [2, 3], [0, 1, 2])
+    assert_field(output, [2], "100")
+    {_doc, catalog} = opened(output)
+    refute get_in(catalog, ["MarkInfo", "Marked"])
+
+    assert {:ok, blank} = Merge.merge([pdf([""]), source])
+    {_doc, catalog} = opened(blank)
+    assert get_in(catalog, ["MarkInfo", "Marked"]) == true
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :structure, message: message}}} =
+             Merge.merge([cover, source, source])
+
+    assert message =~ "merge input 2 and merge input 3"
+  end
+
+  test "diagnoses changed tagging claims and checks surviving tag namespaces against the version" do
+    assert {:ok, cover} = HtmlToPdf.render("<p>Cover</p>")
+
+    for part <- [1, 9] do
+      claimed =
+        tagged(
+          metadata:
+            ~s(<Description xmlns:ua="http://www.aiim.org/pdfua/ns/id/" ua:part="#{part}"/>)
+        )
+
+      assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+               Merge.merge([cover, claimed])
+
+      assert message =~ "XMP conformance"
+    end
+
+    plain_metadata = tagged(metadata: "<xmp>opaque</xmp>")
+    assert {:ok, _} = Merge.merge([cover, plain_metadata])
+
+    namespaced = tagged(namespace: true)
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Transform.pick_pages(namespaced, [1])
+
+    assert {:ok, result} = Transform.pick_pages(namespaced, [1], pdf_version: 2)
+    {document, catalog} = opened(result)
+
+    assert {:ok, %{"Namespaces" => [namespace]}} =
+             Reader.resolve(document, catalog["StructTreeRoot"])
+
+    assert {:ok, %{"Type" => {:name, "Namespace"}}} = Reader.resolve(document, namespace)
+  end
+
+  test "projects implicit label runs and orders print ranges by the selected pages" do
+    source =
+      pdf(["", "", "", ""],
+        catalog:
+          "/PageLabels << /Nums [0 << /P (Cover) >> 2 << /S /D /St 10 >>] >> /ViewerPreferences << /PrintPageRange [3 4 1 2] >>"
+      )
+
+    assert {:ok, merged} = Merge.merge([pdf([""]), source])
+    {_doc, catalog} = opened(merged)
+
+    assert [0, %{"S" => {:name, "D"}}, 1, %{"P" => {:string, "Cover"}}, 3, %{"St" => 10}] =
+             catalog["PageLabels"]["Nums"]
+
+    assert catalog["ViewerPreferences"]["PrintPageRange"] == [2, 5]
+
+    assert {:ok, selected} = Transform.pick_pages(source, [4, 3, 2, 1])
+    {_doc, catalog} = opened(selected)
+
+    assert [0, %{"St" => 11}, 1, %{"St" => 10}, 2, %{"P" => {:string, "Cover"}}] =
+             catalog["PageLabels"]["Nums"]
+  end
+
+  test "later destination names skip names explicitly supplied by any input" do
+    source = pdf([""], catalog: "/Dests << /Chapter [3 0 R /Fit] /Chapter~2 [3 0 R /FitH 10] >>")
+    assert {:ok, output} = Merge.merge([source, source])
+    {doc, catalog} = opened(output)
+    [a, b] = doc.pages
+    assert catalog["Dests"]["Chapter"] == [{:ref, a.ref}, {:name, "Fit"}]
+    assert catalog["Dests"]["Chapter~2"] == [{:ref, a.ref}, {:name, "FitH"}, 10]
+    assert catalog["Dests"]["Chapter~3"] == [{:ref, b.ref}, {:name, "Fit"}]
+  end
+
+  test "an omitted annotation also removes its dependent popup" do
+    direct = "<< /Subtype /Text /Rect [20 20 30 30] >>"
+
+    source =
+      pdf(["/Annots [20 0 R]", "/Annots [21 0 R " <> direct <> "]"],
+        objects: [
+          {20, "<< /Subtype /Text /Rect [1 1 10 10] /Popup 21 0 R >>"},
+          {21, "<< /Subtype /Popup /Rect [20 20 40 40] /Parent 20 0 R >>"}
+        ]
+      )
+
+    assert {:ok, [first, second]} = Split.by_page(source)
+    {doc, _} = opened(first)
+    assert {:ok, [note]} = annotations(doc)
+    refute Map.has_key?(note, "Popup")
+    {doc, _} = opened(second)
+    assert {:ok, [%{"Subtype" => {:name, "Text"}}]} = annotations(doc)
+  end
+
+  test "diagnoses malformed label, information and preference data" do
+    for entry <- [
+          "/ViewerPreferences (invalid)",
+          "/ViewerPreferences << /PrintPageRange [1] >>",
+          "/PageLabels << /Nums [0 << /St 0 >>] >>",
+          "/PageLabels << /Nums [0 true] >>"
+        ] do
+      assert {:error, {:invalid_pdf_input, _}} = Merge.merge([pdf([""], catalog: entry)])
+    end
+
+    assert {:error, {:invalid_pdf_input, _}} = Merge.merge([pdf([""], info: "42")])
+
+    missing = pdf([""], info: "<< /Title 250 0 R >>")
+    assert {:ok, output} = Merge.merge([missing])
+    {document, _catalog} = opened(output)
+    refute Map.has_key?(document.trailer, "Info")
+
+    cycle = pdf([""], info: "<< /Title 20 0 R >>", objects: [{20, "21 0 R"}, {21, "20 0 R"}])
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} = Merge.merge([cycle])
+
+    assert {:ok, output} =
+             Merge.merge([pdf([""], version: "2.0", info: "<< /Title <EFBBBFC3A9> >>")])
+
+    {document, _catalog} = opened(output)
+
+    assert {:ok, %{"Title" => {:hex, <<0xFE, 0xFF, 0, 0xE9>>}}} =
+             Reader.resolve(document, document.trailer["Info"])
+
+    assert {:error, {:invalid_pdf_input, _}} =
+             Merge.merge([pdf([""], version: "2.0", info: "<< /Title <EFBBBFFF> >>")])
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Merge.merge([pdf([""], info: "<< /Title <EFBBBF48656C6C6F> >>")], pdf_version: 2)
+  end
+
+  test "uses the target's retained attachment text rules" do
+    for {version, field, target, result} <- [
+          {"1.7", "(normal)", 2, :ok},
+          {"1.7", "<EFBBBF6C6567616379>", 2, :unsupported_pdf_feature},
+          {"2.0", "(normal)", 1, :ok},
+          {"2.0", "<EFBBBF6D6F6465726E>", 1, :unsupported_pdf_feature},
+          {"2.0", "250 0 R", 1, :invalid_pdf_input}
+        ] do
+      source =
+        pdf([""],
+          version: version,
+          catalog: "/Names << /EmbeddedFiles << /Names [(item) 20 0 R] >> >>",
+          objects: [
+            {20, "<< /Type /Filespec /F (item.txt) /Desc #{field} /EF << /F 21 0 R >> >>"},
+            {21, stream("test", "/Type /EmbeddedFile")}
+          ]
+        )
+
+      case result do
+        :ok -> assert {:ok, _} = Merge.merge([source], pdf_version: target)
+        reason -> assert {:error, {^reason, _}} = Merge.merge([source], pdf_version: target)
+      end
+    end
+
+    for filename <- ["42", "<FEFF00>"] do
+      source =
+        pdf([""],
+          catalog: "/Names << /EmbeddedFiles << /Names [(item) << /F #{filename} >>] >> >>"
+        )
+
+      assert {:error, {:invalid_pdf_input, _}} = Merge.merge([source])
+    end
+  end
+
+  test "retains qualified field names and diagnoses incompatible AcroForm settings" do
+    nested =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [
+          {20, "<< /T (Contact) /Kids [21 0 R] >>"},
+          {21, "<< /FT /Tx /T (Name) /Parent 20 0 R /V (Ada) >>"}
+        ]
+      )
+
+    assert {:ok, output} = Transform.pick_pages(nested, [1])
+    assert {:ok, [%{name: "Contact.Name", value: "Ada"}]} = Forms.fields(output)
+
+    make = fn name, extra ->
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] #{extra} >>",
+        objects: [{20, "<< /FT /Tx /T (#{name}) >>"}]
+      )
+    end
+
+    a =
+      make.(
+        "A",
+        "/DR << /Font << /A << /Type /Font >> >> /ProcSet [/PDF] >> /NeedAppearances false /SigFlags 1"
+      )
+
+    b =
+      make.(
+        "B",
+        "/DR << /Font << /B << /Type /Font >> >> /ProcSet [/PDF] /ColorSpace << /CS /DeviceRGB >> >> /NeedAppearances false /SigFlags 2"
+      )
+
+    assert {:ok, output} = Merge.merge([a, b])
+    {_doc, catalog} = opened(output)
+
+    assert %{"SigFlags" => 3, "DR" => %{"ColorSpace" => _, "Font" => %{"A" => _, "B" => _}}} =
+             catalog["AcroForm"]
+
+    for conflicting <- [
+          "/DR << /Font << /A /Other >> >>",
+          "/DR << /ProcSet [/Text] >>",
+          "/DA (/Fm 12 Tf)"
+        ] do
+      first =
+        make.("A", "/DR << /Font << /A << /Type /Font >> >> /ProcSet [/PDF] >> /DA (/A 12 Tf)")
+
+      assert {:error, {:unsupported_pdf_feature, %{stage: :form}}} =
+               Merge.merge([first, make.("B", conflicting)])
+    end
+
+    for malformed <- ["/CO true", "/DR true", "/DR << /Font 20 1 R >>"] do
+      assert {:error, {:invalid_pdf_input, _}} = Merge.merge([make.("A", malformed)])
+    end
+  end
+
+  test "checks malformed structure entries and prunes trees on omitted pages" do
+    for {root, extra} <- [
+          {"<< /K true >>", []},
+          {"30 0 R", [{30, "<< /K true >>"}]},
+          {"30 0 R", [{30, "<< /K 30 0 R >>"}]},
+          {"30 0 R", [{30, "<< /K << /S /P >> >>"}]},
+          {"30 0 R", [{30, "<< /K << /Type /Unexpected >> >>"}]},
+          {"30 0 R", [{30, "<< /K 0 >>"}]}
+        ] do
+      source = pdf([""], catalog: "/StructTreeRoot #{root}", objects: extra)
+
+      assert {:error, {:invalid_pdf_input, %{stage: :structure}}} =
+               Transform.pick_pages(source, [1])
+    end
+
+    source =
+      pdf(["", ""],
+        catalog: "/StructTreeRoot 30 0 R /MarkInfo << /Marked true >>",
+        objects: [
+          {30, "<< /Type /StructTreeRoot /K [31 0 R null] >>"},
+          {31, "<< /Type /StructElem /S /P /Pg 3 0 R /P 30 0 R >>"}
+        ]
+      )
+
+    assert {:ok, selected} = Transform.pick_pages(source, [2])
+    {_doc, catalog} = opened(selected)
+    refute Map.has_key?(catalog, "StructTreeRoot")
+    refute Map.has_key?(catalog, "MarkInfo")
+  end
+
+  test "remaps tagged XObjects, named element IDs, and parent-tree slots" do
+    source =
+      pdf(
+        [
+          "/Resources << /XObject << /Shape 22 0 R >> >> /Contents 20 0 R /StructParents 0",
+          "/Contents 21 0 R /StructParents 1"
+        ],
+        catalog: "/StructTreeRoot 30 0 R /MarkInfo << /Marked true >>",
+        objects: [
+          {20, stream("/Shape Do")},
+          {21, stream("/P <</MCID 0>> BDC 1 1 1 1 re f EMC")},
+          {22,
+           stream(
+             "0 0 10 10 re f",
+             "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /StructParent 2"
+           )},
+          {30,
+           "<< /Type /StructTreeRoot /K [31 0 R 32 0 R] /ParentTree 34 0 R /IDTree << /Names [(first) 31 0 R (second) 32 0 R] >> >>"},
+          {31,
+           "<< /S /Figure /P 30 0 R /Pg 3 0 R /ID (first) /K << /Type /OBJR /Obj 22 0 R >> >>"},
+          {32, "<< /S /P /P 30 0 R /Pg 4 0 R /ID (second) /K 0 >>"},
+          {34, "<< /Nums [0 32 0 R 1 [32 0 R] 2 31 0 R] >>"}
+        ]
+      )
+
+    assert {:ok, result} = Transform.pick_pages(source, [1])
+    {doc, catalog} = opened(result)
+
+    assert {:ok,
+            %{
+              "K" => [figure],
+              "IDTree" => %{"Names" => [{:hex, "first"}, figure_id]},
+              "ParentTree" => %{"Nums" => [2, parent]}
+            }} = Reader.resolve(doc, catalog["StructTreeRoot"])
+
+    assert figure == figure_id
+    assert figure == parent
+    assert {:ok, %{"K" => [%{"Obj" => obj}]}} = Reader.resolve(doc, figure)
+    assert {:ok, "0 0 10 10 re f"} = Reader.decoded_stream(doc, obj)
+  end
+
+  test "a rebuild that adds untagged content rejects level A identification by namespace" do
+    uri = "http://www.aiim.org/pdfa/ns/id/"
+    rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    assert {:ok, cover} = HtmlToPdf.render("<p>Cover</p>")
+
+    for xml <- [
+          ~s(<rdf:Description xmlns:rdf="#{rdf}" xmlns:archival="#{uri}" archival:part="2" archival:conformance="A"/>),
+          ~s(<rdf:Description xmlns:rdf="#{rdf}" xmlns="#{uri}"><part>2</part><conformance> A </conformance></rdf:Description>)
+        ] do
+      source = tagged(metadata: xml)
+
+      assert {:error, {:unsupported_pdf_feature, %{stage: :structure, message: message}}} =
+               Merge.merge([cover, source])
+
+      assert message =~ "XMP conformance"
+
+      assert {:ok, retained} = Transform.pick_pages(source, [2])
+      {doc, catalog} = opened(retained)
+      assert {:ok, ^xml} = Reader.decoded_stream(doc, catalog["Metadata"])
+    end
+
+    other_claim =
+      ~s(<Description xmlns="#{uri}" xmlns:other="urn:other"><part>2</part><conformance>B</conformance><other:conformance>A</other:conformance></Description>)
+
+    assert {:ok, result} = Merge.merge([cover, tagged(metadata: other_claim)])
+    {doc, catalog} = opened(result)
+    refute get_in(catalog, ["MarkInfo", "Marked"])
+    assert {:ok, ^other_claim} = Reader.decoded_stream(doc, catalog["Metadata"])
+  end
+
+  test "PDF 1.7 rejects a retained PDF/A-4 claim and PDF 2.0 preserves its XMP" do
+    uri = "http://www.aiim.org/pdfa/ns/id/"
+
+    for xml <- [
+          ~s(<Description xmlns="#{uri}"><part>4</part></Description>),
+          ~s(<Description xmlns:archival="#{uri}" archival:part="4" archival:conformance="f"/>)
+        ] do
+      source =
+        pdf([""], version: "2.0", catalog: "/Metadata 20 0 R", objects: [{20, xmp(xml)}])
+
+      for build <- [&Merge.merge([source], &1), &Transform.pick_pages(source, [1], &1)] do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+                 build.([])
+
+        assert message =~ "XMP PDF/A-4"
+
+        assert {:ok, result} = build.(pdf_version: 2)
+        {doc, catalog} = opened(result)
+        assert {:ok, ^xml} = Reader.decoded_stream(doc, catalog["Metadata"])
+      end
+
+      donor = pdf([""], info: "<< /Title (Selected) >>")
+      assert {:ok, _} = Merge.merge([donor, source])
+
+      already_legacy =
+        pdf([""], catalog: "/Metadata 20 0 R", objects: [{20, xmp(xml)}])
+
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+               Transform.pick_pages(already_legacy, [1])
+    end
+  end
+
+  test "fails with the retained tag text or metadata stream diagnostic" do
+    source =
+      pdf([""],
+        version: "2.0",
+        catalog: "/StructTreeRoot 30 0 R",
+        objects: [
+          {30, "<< /Type /StructTreeRoot /K 31 0 R >>"},
+          {31, "<< /S /Figure /Pg 3 0 R /P 30 0 R /Alt <EFBBBF617274> >>"}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [1])
+
+    assert message =~ "/Alt"
+
+    owner =
+      pdf(["/Contents 22 0 R"],
+        catalog: "/Metadata 20 0 R",
+        objects: [
+          {20, stream("encoded", "/Type /Metadata /Subtype /XML /Filter /Unknown")},
+          {22, stream("1 1 1 1 re f")}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :filter}}} =
+             Merge.merge([owner, tagged()])
+  end
+
+  test "diagnoses a retained accessibility claim when selection removes the only tags" do
+    xml = ~s(<Description xmlns:ua="http://www.aiim.org/pdfua/ns/id/" ua:part="1"/>)
+
+    source =
+      pdf(["/StructParents 0 /Contents 32 0 R", "/Contents 33 0 R"],
+        catalog: "/StructTreeRoot 30 0 R /MarkInfo << /Marked true >> /Metadata 37 0 R",
+        objects: [
+          {30, "<< /Type /StructTreeRoot /K 31 0 R /ParentTree << /Nums [0 [31 0 R]] >> >>"},
+          {31, "<< /S /P /Pg 3 0 R /P 30 0 R /K 0 >>"},
+          {32, stream("/P <</MCID 0>> BDC 1 1 1 1 re f EMC")},
+          {33, stream("1 1 1 1 re f")},
+          {37, xmp(xml)}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :structure}}} =
+             Transform.pick_pages(source, [2])
+  end
+
+  test "checks retained parent-tree chains and annotation appearance states" do
+    make = fn tree, appearance_entries ->
+      pdf(["/StructParents 0 /Annots [20 0 R]"],
+        catalog: "/StructTreeRoot 30 0 R",
+        objects: [
+          {20,
+           "<< /Type /Annot /Subtype /Text /Rect [1 1 10 10] /AP << /N #{appearance_entries} >> >>"},
+          {23, appearance()},
+          {30, "<< /Type /StructTreeRoot /K 31 0 R /ParentTree << /Nums [#{tree}] >> >>"},
+          {31, "<< /S /P /Pg 3 0 R /P 30 0 R >>"},
+          {33, "34 0 R"},
+          {34, "33 0 R"}
+        ]
+      )
+    end
+
+    assert {:ok, result} = Transform.pick_pages(make.("", "<< /On 23 0 R >>"), [1])
+    {doc, catalog} = opened(result)
+    assert {:ok, root} = Reader.resolve(doc, catalog["StructTreeRoot"])
+    refute Map.has_key?(root, "ParentTree")
+
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} =
+             Transform.pick_pages(make.("0 33 0 R", "23 0 R"), [1])
+
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} =
+             Transform.pick_pages(make.("", "33 0 R"), [1])
+  end
+
+  test "later source metadata does not constrain the selected metadata donor" do
+    first = pdf([""], info: "<< /Title (first) >>")
+    later = pdf([""], info: "<< /Title <EFBBBF48656C6C6F> >>")
+
+    assert {:ok, output} = Merge.merge([first, later], pdf_version: 2)
+    {doc, _catalog} = opened(output)
+    assert {:ok, %{"Title" => {:string, "first"}}} = Reader.resolve(doc, doc.trailer["Info"])
+  end
+
+  test "attachment keys are compared by the public filename lookup's decoded identity" do
+    make = fn key, filename ->
+      pdf([""],
+        catalog: "/Names << /EmbeddedFiles << /Names [#{key} 20 0 R] >> >>",
+        objects: [
+          {20, "<< /Type /Filespec /F (#{filename}) /EF << /F 21 0 R >> >>"},
+          {21, stream("payload", "/Type /EmbeddedFile")}
+        ]
+      )
+    end
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([make.("(key)", "one"), make.("<FEFF006B00650079>", "two")])
+
+    assert message =~ "merge input 1 and merge input 2"
+  end
+
+  test "retains annotation references through indirect aliases" do
+    source =
+      pdf(["/Annots [20 0 R]"],
+        catalog: "/Lang (en)",
+        objects: [
+          {20, "21 0 R"},
+          {21, "<< /Subtype /Text /Rect [1 1 10 10] /Contents (aliased) /P 3 0 R >>"}
+        ]
+      )
+
+    assert {:ok, output} = Transform.pick_pages(source, [1])
+    {doc, _catalog} = opened(output)
+    assert {:ok, [%{"Contents" => {:string, "aliased"}, "P" => {:ref, page}}]} = annotations(doc)
+    assert [%{ref: ^page}] = doc.pages
+  end
+
+  test "forms keep implicit, inherited, and overridden field alignment when merged" do
+    left =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (Left) >>"}]
+      )
+
+    right =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] /Q 25 0 R >>",
+        objects: [
+          {20, "<< /T (Contact) /Kids [21 0 R 22 0 R] >>"},
+          {21, "<< /Parent 20 0 R /FT /Tx /T (Address) >>"},
+          {22, "<< /Parent 20 0 R /FT /Ch /T (City) /Q 1 >>"},
+          {25, "2"}
+        ]
+      )
+
+    for inputs <- [[left, right], [right, left]] do
+      assert {:ok, output} = Merge.merge(inputs)
+      assert {:ok, context} = Reader.read_validated(output)
+
+      assert {:ok, %{fields: fields}} =
+               NativeElixirPdfUtilities.Validators.FormValidator.inspect_document(context)
+
+      assert Map.new(fields, &{&1.name, Map.get(&1.effective, "Q", 0)}) ==
+               %{"Left" => 0, "Contact.Address" => 2, "Contact.City" => 1}
+    end
+  end
+
+  test "retained opening destinations follow reordered and shifted pages" do
+    direct = pdf(["", ""], catalog: "/OpenAction [4 0 R /XYZ null 94 2]")
+    assert {:ok, picked} = Transform.pick_pages(direct, [2, 1])
+    {doc, catalog} = opened(picked)
+    [target, _] = doc.pages
+    assert catalog["OpenAction"] == [{:ref, target.ref}, {:name, "XYZ"}, nil, 94, 2]
+
+    assert {:ok, [first, second]} = Split.by_page(direct)
+    {_, catalog} = opened(first)
+    refute Map.has_key?(catalog, "OpenAction")
+    {doc, catalog} = opened(second)
+    assert catalog["OpenAction"] == [{:ref, hd(doc.pages).ref}, {:name, "XYZ"}, nil, 94, 2]
+
+    named =
+      pdf(["", ""],
+        catalog:
+          "/Names << /Dests << /Names [(Target) [4 0 R /FitH 42]] >> >> /OpenAction 20 0 R",
+        objects: [
+          {20, "<< /S 22 0 R /D (Target) /Next 21 0 R >>"},
+          {21, "<< /S /GoTo /D [3 0 R /Fit] >>"},
+          {22, "/GoTo"}
+        ]
+      )
+
+    assert {:ok, merged} = Merge.merge([pdf([""]), named, direct])
+    {doc, catalog} = opened(merged)
+    [_, later, target | _] = doc.pages
+
+    assert %{"S" => type, "D" => [{:ref, target_ref}, {:name, "FitH"}, 42], "Next" => next} =
+             catalog["OpenAction"]
+
+    assert {:ok, {:name, "GoTo"}} = Reader.resolve(doc, type)
+    assert target_ref == target.ref
+    assert {:ok, %{"D" => [{:ref, later_ref}, {:name, "Fit"}]}} = Reader.resolve(doc, next)
+    assert later_ref == later.ref
+
+    assert {:ok, picked} = Transform.pick_pages(named, [2])
+    {doc, catalog} = opened(picked)
+    assert %{"D" => [{:ref, target}, {:name, "FitH"}, 42]} = action = catalog["OpenAction"]
+    assert target == hd(doc.pages).ref
+    refute Map.has_key?(action, "Next")
+  end
+
+  test "handles missing, malformed, and non-local opening actions without copying them" do
+    for {value, objects} <- [
+          {"null", []},
+          {"<< /S /Named /N /NextPage >>", []},
+          {"<< /S /GoTo /D (Unresolved) >>", []}
+        ] do
+      assert {:ok, output} =
+               Merge.merge([pdf([""], catalog: "/OpenAction " <> value, objects: objects)])
+
+      {_doc, catalog} = opened(output)
+      refute Map.has_key?(catalog, "OpenAction")
+    end
+
+    for {value, objects} <- [
+          {"true", []},
+          {"<< /S 21 0 R /D [3 0 R /Fit] >>", [{21, "22 0 R"}, {22, "21 0 R"}]},
+          {"21 0 R", [{21, "22 0 R"}, {22, "21 0 R"}]}
+        ] do
+      assert {:error, {:invalid_pdf_input, _}} =
+               Merge.merge([pdf([""], catalog: "/OpenAction " <> value, objects: objects)])
+    end
+
+    source =
+      pdf([""],
+        catalog: "/OpenAction << /S /GoTo /D [3 0 R /Fit] /Next << /S /Named /N /NextPage >> >>"
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} = Merge.merge([source])
+    assert message =~ "/OpenAction"
+  end
+
+  test "checks Enforce on the selected viewer-preference donor" do
+    modern =
+      pdf([""],
+        version: "2.0",
+        catalog: "/ViewerPreferences << /PrintScaling /None /Enforce 20 0 R >>",
+        objects: [{20, "[/PrintScaling]"}]
+      )
+
+    for build <- [&Merge.merge([modern], &1), &Transform.pick_pages(modern, [1], &1)] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+               build.([])
+
+      assert message =~ "/ViewerPreferences /Enforce"
+      assert {:ok, output} = build.(pdf_version: 2)
+      {doc, catalog} = opened(output)
+
+      assert {:ok, [{:name, "PrintScaling"}]} =
+               Reader.resolve(doc, catalog["ViewerPreferences"]["Enforce"])
+    end
+
+    donor =
+      pdf([""],
+        info: "<< /Title (Selected) >>",
+        catalog: "/ViewerPreferences << /FitWindow true >>"
+      )
+
+    assert {:ok, output} = Merge.merge([modern, donor])
+    {_doc, catalog} = opened(output)
+    assert catalog["ViewerPreferences"] == %{"FitWindow" => true}
+
+    null = pdf([""], catalog: "/ViewerPreferences << /Enforce 20 0 R >>", objects: [{20, "null"}])
+    assert {:ok, output} = Transform.pick_pages(null, [1])
+    {_doc, catalog} = opened(output)
+    assert catalog["ViewerPreferences"] == %{}
+  end
+
+  test "the PDF 2.0 attachments panel preference is version checked through an indirect name" do
+    modern =
+      pdf([""],
+        version: "2.0",
+        catalog: "/ViewerPreferences << /NonFullScreenPageMode 20 0 R >>",
+        objects: [{20, "/UseAttachments"}]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(modern, [1])
+
+    assert message =~ "/NonFullScreenPageMode /UseAttachments"
+
+    assert {:ok, output} = Transform.pick_pages(modern, [1], pdf_version: 2)
+    {_doc, catalog} = opened(output)
+    assert catalog["ViewerPreferences"]["NonFullScreenPageMode"] == {:name, "UseAttachments"}
+  end
+
+  test "a downgrade rejects the selected XMP PDF/UA-2 identification" do
+    uri = "http://www.aiim.org/pdfua/ns/id/"
+    element = ~s(<Description xmlns:other="#{uri}"><other:part> 2 </other:part></Description>)
+    attribute = ~s(<Description xmlns:other="#{uri}" other:part="2"/>)
+
+    for xml <- [element, attribute] do
+      source = tagged(metadata: xml, version: "2.0")
+
+      for build <- [&Merge.merge([source], &1), &Transform.pick_pages(source, [2], &1)] do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+                 build.([])
+
+        assert message =~ "XMP PDF/UA-2"
+        assert {:ok, output} = build.(pdf_version: 2)
+        {doc, catalog} = opened(output)
+        assert {:ok, ^xml} = Reader.decoded_stream(doc, catalog["Metadata"])
+      end
+
+      donor = pdf([""], info: "<< /Title (Selected) >>")
+      assert {:ok, _} = Merge.merge([donor, source])
+    end
+
+    for other_claim <- [
+          String.replace(element, " 2 ", "1"),
+          ~s(<Description xmlns:ua="#{uri}" xmlns:unrelated="urn:unrelated" unrelated:part="2"/>)
+        ] do
+      source = tagged(metadata: other_claim, version: "2.0")
+      assert {:ok, output} = Transform.pick_pages(source, [1])
+      {doc, catalog} = opened(output)
+      assert {:ok, ^other_claim} = Reader.decoded_stream(doc, catalog["Metadata"])
+    end
+
+    malformed = tagged(metadata: ~s(<Description xmlns:ua="#{uri}"><ua:part>), version: "2.0")
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Transform.pick_pages(malformed, [1])
+
+    assert message =~ "cannot verify the PDF/UA identification"
+  end
+
+  test "an upgrade rejects a retained PDF/UA-1 claim" do
+    claim = ~s(<Description xmlns:ua="http://www.aiim.org/pdfua/ns/id/" ua:part="1"/>)
+    source = tagged(metadata: claim)
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Transform.pick_pages(source, [2], pdf_version: 2)
+
+    assert message =~ "XMP PDF/UA-1"
+
+    opaque = tagged(metadata: "opaque metadata")
+    assert {:ok, output} = Transform.pick_pages(opaque, [2], pdf_version: 2)
+    {doc, catalog} = opened(output)
+    assert {:ok, "opaque metadata"} = Reader.decoded_stream(doc, catalog["Metadata"])
+  end
+
+  defp embedded(name, contents) do
+    assert {:ok, output} =
+             Attachments.embed(pdf([""]), [
+               %{filename: name, bytes: contents, description: "Data"}
+             ])
+
+    output
+  end
+
+  defp assert_field(pdf, pages, value) do
+    assert {:ok, [%{value: ^value, widgets: widgets}]} = Forms.fields(pdf)
+    assert Enum.map(widgets, & &1.page) == pages
+    {document, catalog} = opened(pdf)
+    assert {:ok, %{"Fields" => [_]}} = Reader.resolve(document, catalog["AcroForm"])
+
+    for page <- pages do
+      annotation_array = page_dictionary(document, Enum.at(document.pages, page - 1))["Annots"]
+      assert {:ok, [widget | _]} = Reader.resolve(document, annotation_array)
+      assert {:ok, %{"AP" => %{"N" => stream}}} = Reader.resolve(document, widget)
+      assert {:ok, appearance} = Reader.decoded_stream(document, stream)
+      assert byte_size(appearance) > 0
+    end
+  end
+
+  defp assert_tags(output, numbers, tree_order) do
+    {doc, catalog} = opened(output)
+    assert catalog["Lang"] == {:string, "en-US"}
+
+    assert {:ok, %{"K" => [root], "ParentTree" => %{"Nums" => entries}}} =
+             Reader.resolve(doc, catalog["StructTreeRoot"])
+
+    assert {:ok, %{"K" => children}} = Reader.resolve(doc, root)
+    expected_pages = Enum.map(numbers, &Enum.at(doc.pages, &1 - 1).ref)
+
+    contents =
+      Enum.flat_map(children, fn ref ->
+        assert {:ok, %{"Pg" => {:ref, page}, "K" => children, "P" => ^root}} =
+                 Reader.resolve(doc, ref)
+
+        for %{"Obj" => object, "Type" => {:name, "OBJR"}} <- children do
+          assert {:ok, %{"Subtype" => {:name, "Widget"}, "P" => {:ref, ^page}}} =
+                   Reader.resolve(doc, object)
+        end
+
+        if Enum.any?(children, &(is_integer(&1) or match?(%{"Type" => {:name, "MCR"}}, &1))),
+          do: [page],
+          else: []
+      end)
+
+    assert contents == expected_pages
+    assert Enum.sort(Enum.take_every(entries, 2)) == Enum.sort(tree_order)
+
+    for [_, entry] <- Enum.chunk_every(entries, 2) do
+      for reference <- List.wrap(entry), do: assert(reference in children)
+    end
+  end
+
+  defp annotations(doc) do
+    [page] = doc.pages
+
+    with {:ok, annotations} <- Reader.resolve(doc, page_dictionary(doc, page)["Annots"]) do
+      {:ok,
+       Enum.map(annotations, fn ref ->
+         {:ok, ann} = Reader.resolve(doc, ref)
+         ann
+       end)}
+    end
+  end
+
+  defp page_dictionary(document, %{ref: ref}) do
+    assert {:ok, dictionary} = Reader.resolve(document, {:ref, ref})
+    dictionary
+  end
+
+  defp opened(pdf) do
+    assert {:ok, %{document: document, catalog: catalog}} = Reader.read_validated(pdf)
+    {document, catalog}
+  end
+
+  defp shared_form do
+    pdf(["/Annots [21 0 R]", "/Annots [22 0 R] /Rotate 90"],
+      catalog:
+        "/AcroForm << /Fields [20 0 R] /DR << /Font << /Helv 24 0 R >> >> /DA (/Helv 10 Tf 0 g) /CO [20 0 R] >>",
+      objects: [
+        {20, "<< /FT /Tx /T (Order) /V (100) /Kids [21 0 R 22 0 R] >>"},
+        {21, widget(3, 20)},
+        {22, widget(4, 20)},
+        {23, appearance()},
+        {24, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+      ]
+    )
+  end
+
+  defp tagged(opts \\ []) do
+    namespace = if opts[:namespace], do: "/Namespaces [38 0 R]"
+    metadata = if opts[:metadata], do: "/Metadata 37 0 R"
+
+    pdf(
+      ["/StructParents 0 /Annots [20 0 R] /Contents 32 0 R", "/StructParents 1 /Contents 33 0 R"],
+      catalog:
+        "/Lang (en-US) /MarkInfo << /Marked true >> /StructTreeRoot 30 0 R #{metadata} /AcroForm << /Fields [20 0 R] /DA (/Helv 10 Tf 0 g) >>",
+      version: opts[:version] || if(namespace, do: "2.0", else: "1.7"),
+      objects: [
+        {20,
+         "<< /Type /Annot /Subtype /Widget /Rect [1 1 40 20] /P 3 0 R /FT /Tx /T (Order) /V (100) /StructParent 2 /AP << /N 23 0 R >> >>"},
+        {23, appearance()},
+        {30,
+         "<< /Type /StructTreeRoot /K 31 0 R /ParentTree 36 0 R /ParentTreeNextKey 3 #{namespace} >>"},
+        {31, "<< /Type /StructElem /S /Document /P 30 0 R /K [34 0 R 35 0 R 39 0 R] >>"},
+        {32, stream("/P <</MCID 0>> BDC 1 1 1 1 re f EMC")},
+        {33, stream("/P <</MCID 0>> BDC 2 2 1 1 re f EMC")},
+        {34, "<< /Type /StructElem /S /P /P 31 0 R /Pg 3 0 R /K 0 >>"},
+        {35,
+         "<< /Type /StructElem /S /P /P 31 0 R /Pg 4 0 R /K << /Type /MCR /MCID 0 /Pg 4 0 R >> >>"},
+        {36, "<< /Nums [0 [34 0 R] 1 [35 0 R] 2 39 0 R] >>"},
+        {37, xmp(opts[:metadata] || "")},
+        {38, "<< /Type /Namespace /NS (http://iso.org/pdf2/ssn) >>"},
+        {39,
+         "<< /Type /StructElem /S /Form /P 31 0 R /Pg 3 0 R /K << /Type /OBJR /Obj 20 0 R >> >>"}
+      ]
+    )
+  end
+
+  defp widget(page, parent) do
+    "<< /Type /Annot /Subtype /Widget /Rect [1 1 40 20] /Parent #{parent} 0 R /P #{page} 0 R /AP << /N 23 0 R >> >>"
+  end
+
+  defp appearance(), do: stream("0 0 38 19 re S", "/Subtype /Form /BBox [0 0 39 19]")
+  defp xmp(bytes), do: stream(bytes, "/Type /Metadata /Subtype /XML")
+
+  defp stream(bytes, entries \\ "") do
+    "<< /Length #{byte_size(bytes)} #{entries} >>\nstream\n#{bytes}\nendstream"
+  end
+
+  defp pdf(pages, opts \\ []) do
+    page_refs = Enum.with_index(pages, 3)
+    kids = Enum.map_join(page_refs, " ", fn {_, id} -> "#{id} 0 R" end)
+
+    objects =
+      [
+        {1, "<< /Type /Catalog /Pages 2 0 R #{opts[:catalog]} >>"},
+        {2, "<< /Type /Pages /Count #{length(pages)} /Kids [#{kids}] /MediaBox [0 0 100 100] >>"}
+      ] ++
+        Enum.map(page_refs, fn {body, id} -> {id, "<< /Type /Page /Parent 2 0 R #{body} >>"} end) ++
+        (opts[:objects] || [])
+
+    {objects, trailer} =
+      if opts[:info], do: {[{90, opts[:info]} | objects], " /Info 90 0 R"}, else: {objects, ""}
+
+    {body, offsets} =
+      Enum.reduce(objects, {"%PDF-#{opts[:version] || "1.7"}\n", %{}}, fn {id, value},
+                                                                          {body, offsets} ->
+        {body <> "#{id} 0 obj\n#{value}\nendobj\n", Map.put(offsets, id, byte_size(body))}
+      end)
+
+    size = Enum.max(Map.keys(offsets)) + 1
+
+    xref =
+      Enum.map_join(1..(size - 1), fn id ->
+        case offsets[id] do
+          nil -> "0000000000 00000 f \n"
+          offset -> String.pad_leading(Integer.to_string(offset), 10, "0") <> " 00000 n \n"
+        end
+      end)
+
+    body <>
+      "xref\n0 #{size}\n0000000000 65535 f \n" <>
+      xref <>
+      "trailer\n<< /Size #{size} /Root 1 0 R#{trailer} >>\nstartxref\n#{byte_size(body)}\n%%EOF\n"
+  end
+end

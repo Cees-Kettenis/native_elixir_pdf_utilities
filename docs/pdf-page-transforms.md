@@ -58,11 +58,18 @@ The retained pages and their dependencies determine whether the result fits
 the selected version. Each split result uses the same requested version.
 If any result cannot fit, the split returns a diagnostic identifying that result.
 
-| Preserved | Not preserved as document features |
-| --- | --- |
-| Selected page content, images, resources, and geometry | Metadata, page labels, viewer preferences, and form configuration |
-| External URI links and internal links to retained pages | Links to removed pages and unresolved named links |
-| Bookmarks that point to kept pages, contain kept children, or switch layers | Bookmarks with no remaining destination, children, or layer action |
+- Pages keep their artwork, geometry, labels, and supported annotations.
+  Replies keep their relationship when the parent annotation survives.
+- Bookmarks keep their destinations when the target page survives. Bookmarks
+  with retained children or a retained layer action remain available.
+- A local opening destination follows its target page. Removing that page
+  removes the opening destination.
+- Form fields keep their values and share one field across surviving widgets.
+  Removed pages take their widgets with them.
+- Attachments and document metadata stay with each result. Viewer preferences
+  follow the selected pages, including print page ranges.
+- A retained tag tree follows the selected content, annotations, and fields.
+  Reordered pages move the corresponding structure branches.
 
 Within a link’s action sequence, a jump to an omitted page or unresolved name
 is dropped together with its own follow-on actions. Other actions in the same
@@ -70,7 +77,7 @@ sequence keep their order.
 
 Outputs omit unselected pages and resources used only by those pages.
 Retained pages can still share resources with removed pages, so deletion is
-not secure redaction. Interactive form behavior is not guaranteed. See [bookmark preservation](pdf-outlines.md#merge-and-transform-behavior).
+not secure redaction. See [bookmark preservation](pdf-outlines.md#merge-and-transform-behavior).
 
 Failures return [diagnostics](diagnostics.md). Invalid selections, unsupported
 page dependencies, and [split limits](resource-limits.md#shared-processing-budgets)
