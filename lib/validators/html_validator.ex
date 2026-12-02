@@ -98,6 +98,8 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
   @render_option_keys [
     :html_recovery,
     :forms,
+    :tagged,
+    :lang,
     :print_viewport,
     :image_selection_density,
     :page_size,
@@ -7249,6 +7251,8 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
                      Keyword.get(opts, :forms, :interactive),
                      :options
                    ),
+                 :ok <-
+                   NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure.validate_options(opts),
                  do: validate_style_options(opts, font_options_result)
 
           unknown ->

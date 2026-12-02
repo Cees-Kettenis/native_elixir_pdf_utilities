@@ -28,8 +28,9 @@ does not certify that every document feature conforms to that version.
 | `:title`, `:author`, `:subject`, `:keywords`, `:producer` | String or `nil` |
 | `:creation_date`, `:modification_date` | `NaiveDateTime` or `nil` |
 
-Dates retain the document's wall-clock time. A timezone suffix is validated,
-but the returned date is not converted to UTC. XMP metadata is not read.
+Each field uses the document-level XMP property when present and falls back to
+the active `/Info` dictionary when absent. Dates retain the document's
+wall-clock time after validation of the timezone suffix.
 
 ## Updating information
 
@@ -45,16 +46,22 @@ but the returned date is not converted to UTC. XMP metadata is not read.
 File.write!("updated.pdf", updated_pdf)
 ```
 
-Pass a map or keyword list using the fields above. Omitted fields stay
-unchanged; `nil` removes a field. Keywords accept a string or a list of strings.
+Pass a map or keyword list using the fields above. Omitted fields keep their
+values. A `nil` patch removes the field from both metadata stores where
+permitted. Keywords accept a string or a list of strings.
 Text must be valid UTF-8. Dates accept `Date`, `NaiveDateTime`, `DateTime`,
 ISO 8601 strings, or valid PDF date strings. Dates must fit the supported PDF
 representation with a four-digit year from 0000 to 9999. Negative years return
 a diagnostic before any metadata is written.
 
-The update preserves page content and unrelated information. Old metadata
-remains in earlier revisions, and an edit may affect existing signatures.
-`Info.put/3` edits the PDF information dictionary.
+PDF 1.7 updates each existing metadata store. A PDF 1.7 file without either
+store receives an Info dictionary. PDF 2.0 writes patched properties to XMP,
+removes patched descriptive fields from `/Info`, and synchronizes applicable
+legacy dates. A catalog with `/PieceInfo` requires `/Info /ModDate`.
+
+Updates preserve unrelated XML properties and metadata. An XMP packet that
+cannot be safely updated returns a diagnostic. Earlier revisions still
+contain their original metadata.
 
 Incremental edits default to effective PDF 1.7. Use `pdf_version: 1` to
 select 1.7 explicitly or `pdf_version: 2` to select 2.0. A revision that

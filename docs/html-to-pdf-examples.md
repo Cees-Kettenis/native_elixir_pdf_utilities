@@ -16,6 +16,26 @@ Each recipe has complete HTML, its render command, and the actual native PDF out
 
 The examples use synthetic data and the bundled DejaVu Sans font. System font discovery is disabled so the layout does not depend on installed fonts. See [HTML and CSS support](html-to-pdf-compatibility.md) for the supported subset and [Diagnostics](diagnostics.md) for failures.
 
+## Tagged HTML
+
+```elixir
+{:ok, pdf} =
+  NativeElixirPdfUtilities.HtmlToPdf.render(
+    "<article><h1>Monthly report</h1><p>Revenue increased in May.</p></article>",
+    tagged: true,
+    lang: "en",
+    pdf_version: 2
+  )
+```
+
+Tagging uses the HTML source order and semantics for headings, paragraphs,
+lists, tables, links, figures and form controls. The root `<html lang>`
+provides the document language. The `lang:` option overrides it and can
+supply the language for a fragment. A nested `lang` attribute sets the
+language for its passage or phrase. Use `alt` on meaningful images and
+labels for interactive form controls. PDF 1.7 and PDF 2.0 use their
+respective standard tag sets.
+
 ## Simple HTML
 
 ### Render HTML

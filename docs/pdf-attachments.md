@@ -39,9 +39,32 @@ fit both `max_output_bytes` and `max_input_bytes`. See
 
 `list/1` returns maps containing `:filename`, `:description`, `:mime_type`,
 and `:size`. Size is the declared uncompressed size and can be `nil` for an
-existing attachment. MIME type can also be absent. Listing reads metadata
-without extracting, executing or saving files. There is no public extraction
-API in this release.
+attachment without a declared size. MIME type can also be absent. Use
+`Attachments.extract(bundled, "invoice-data.csv")` to retrieve the decoded
+bytes in memory.
+
+## Associate a file with a PDF or page
+
+```elixir
+{:ok, associated} = Attachments.embed(pdf, [
+  %{
+    filename: "invoice-data.csv",
+    bytes: "item,amount\nConsulting,100\n",
+    association: {:page, 1},
+    relationship: :data
+  }
+], pdf_version: 2)
+
+{:ok, files} = Attachments.list(associated)
+{:ok, bytes} = Attachments.extract(associated, "invoice-data.csv")
+```
+
+Supply `:document` or `{:page, one_based_number}` and a relationship of
+`:source`, `:data`, `:alternative`, `:supplement`, `:form_data`, `:schema`,
+or `:unspecified`. The listed entry includes `:relationship` and
+`:associations`. Page associations follow their page through PDF 2.0
+rebuilds. A rebuild with an earlier target diagnoses a retained association
+that requires PDF 2.0.
 
 ## MIME detection
 

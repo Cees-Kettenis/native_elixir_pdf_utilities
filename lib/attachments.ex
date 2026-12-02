@@ -1,10 +1,10 @@
 defmodule NativeElixirPdfUtilities.Attachments do
   @moduledoc """
-  Embeds caller-approved files and lists existing PDF attachments.
+  Embeds, lists and retrieves caller-approved PDF attachments.
 
   Files are stored as supplied. MIME detection is descriptive, not malware
   scanning or content sanitization. Callers must approve attachment content.
-  No files are fetched, executed, extracted to disk, or automatically launched.
+  Retrieval returns bytes in memory.
   """
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.{AttachmentWriter, IncrementalWriter, Reader}
@@ -18,10 +18,53 @@ defmodule NativeElixirPdfUtilities.Attachments do
         with {:ok, context} <- Reader.read_validated(pdf),
              {:ok, existing} <- AttachmentValidator.inspect_document(context) do
           {:ok,
-           Enum.map(existing.files, &Map.take(&1, [:filename, :description, :mime_type, :size]))}
+           Enum.map(
+             existing.files,
+             &Map.take(&1, [
+               :filename,
+               :description,
+               :mime_type,
+               :size,
+               :relationship,
+               :associations
+             ])
+           )}
         end
 
       own_error(result, :list)
+    end)
+  end
+
+  @doc "Returns decoded embedded bytes for a unique filename listed by list/1."
+  @spec extract(binary(), String.t()) :: {:ok, binary()} | {:error, Diagnostics.detailed_error()}
+  def extract(pdf, filename) do
+    NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract, fn ->
+      result =
+        with {:ok, context} <- Reader.read_validated(pdf),
+             {:ok, existing} <- AttachmentValidator.inspect_document(context) do
+          case existing.files
+               |> Enum.filter(&(&1.filename == filename))
+               |> Enum.uniq_by(& &1.stream) do
+            [file] ->
+              Reader.decoded_stream(context.document, file.stream)
+
+            [] ->
+              Diagnostics.error(
+                :attachments,
+                :invalid_attachment,
+                "embedded filename was not found"
+              )
+
+            _ ->
+              Diagnostics.error(
+                :attachments,
+                :invalid_attachment,
+                "embedded filename is ambiguous"
+              )
+          end
+        end
+
+      own_error(result, :extract)
     end)
   end
 
@@ -32,7 +75,9 @@ defmodule NativeElixirPdfUtilities.Attachments do
   bytes take precedence over extension inference; clear conflicts return a
   diagnostic. Unknown types use `application/octet-stream`. Duplicate filenames
   are rejected. Revisions default to effective PDF 1.7. Pass `pdf_version: 2`
-  to select PDF 2.0.
+  to select PDF 2.0. With that target, set `:association` to `:document` or
+  `{:page, one_based_number}` and provide an explicit `:relationship`
+  such as `:data` or `:supplement`.
   """
   @spec embed(binary(), [map()], keyword()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}

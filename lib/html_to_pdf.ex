@@ -100,9 +100,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           optional(:patterns) => [String.t()],
           optional(:exceptions) => [String.t()]
         }
+  alias NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure
+
   @type render_option ::
           {:html_recovery, boolean()}
           | {:forms, :interactive | :static}
+          | {:tagged, boolean()}
+          | {:lang, String.t()}
           | {:print_viewport, {number(), number()}}
           | {:image_selection_density, number()}
           | {:page_size, page_size()}
@@ -261,6 +265,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   styles use their own media viewport including scrollbars. Client dimensions
   govern their layout.
 
+  Set `tagged: true` to generate a logical structure tree from HTML semantics.
+  The document uses the root `<html lang>` attribute or the explicit `lang:`
+  option. A tagged fragment requires a valid `lang:` option.
   """
   @spec render(String.t(), [render_option()]) ::
           {:ok, binary()} | {:error, detailed_error_reason()}
@@ -392,7 +399,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
                opts
              ),
            {:ok, effective_opts} <- effective_render_options_detailed(dom, opts),
+           {:ok, effective_opts} <- SemanticStructure.language(dom, effective_opts),
            {:ok, styled_tree} <- Style.compute_detailed(dom, effective_opts, image_budget),
+           styled_tree = SemanticStructure.prepare(styled_tree, effective_opts),
            :ok <- HtmlValidator.release_style_input(dom),
            {:ok, styled_tree} <-
              FontFallback.resolve(

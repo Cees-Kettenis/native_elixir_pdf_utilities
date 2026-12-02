@@ -1,0 +1,319 @@
+defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
+  @moduledoc false
+
+  alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Validators.{HtmlValidator, LanguageValidator}
+
+  @container_roles ~w(Document Art Part Sect Aside Div LBody TH TD)
+  @skipped ~w(head title meta style script template source track)
+  @roles %{
+    "article" => "Art",
+    "main" => "Sect",
+    "section" => "Sect",
+    "nav" => "Sect",
+    "aside" => "Sect",
+    "h1" => "H1",
+    "h2" => "H2",
+    "h3" => "H3",
+    "h4" => "H4",
+    "h5" => "H5",
+    "h6" => "H6",
+    "p" => "P",
+    "blockquote" => "BlockQuote",
+    "pre" => "P",
+    "ul" => "L",
+    "ol" => "L",
+    "li" => "LI",
+    "table" => "Table",
+    "caption" => "Caption",
+    "thead" => "THead",
+    "tbody" => "TBody",
+    "tfoot" => "TFoot",
+    "tr" => "TR",
+    "td" => "TD",
+    "th" => "TH",
+    "figure" => "Div",
+    "figcaption" => "Caption",
+    "img" => "Figure",
+    "svg" => "Figure",
+    "input" => "Form",
+    "textarea" => "Form",
+    "select" => "Form"
+  }
+
+  @spec validate_options(keyword()) :: :ok | {:error, Diagnostics.detailed_error()}
+  def validate_options(opts) do
+    cond do
+      not is_boolean(Keyword.get(opts, :tagged, false)) ->
+        error("tagged must be a boolean")
+
+      Keyword.has_key?(opts, :lang) and not LanguageValidator.valid_identifier?(opts[:lang]) ->
+        error("lang must be a valid language tag")
+
+      true ->
+        :ok
+    end
+  end
+
+  @spec language(map(), keyword()) :: {:ok, keyword()} | {:error, Diagnostics.detailed_error()}
+  def language(dom, opts) do
+    if Keyword.get(opts, :tagged, false) do
+      html = Enum.find(dom.children, &match?(%{type: :element, tag: "html"}, &1))
+      lang = opts[:lang] || get_in(html, [:attributes, "lang"])
+
+      if LanguageValidator.valid_identifier?(lang) do
+        {:ok, Keyword.put(opts, :lang, lang)}
+      else
+        error("tagged rendering requires a valid <html lang> or lang: option")
+      end
+    else
+      {:ok, opts}
+    end
+  end
+
+  @spec prepare(map(), keyword()) :: map()
+  def prepare(tree, opts) do
+    if Keyword.get(opts, :tagged, false) do
+      path = [%{id: 0, role: "Document", alt: nil, attributes: nil}]
+      labels = labels(tree.children, %{})
+
+      context = %{
+        labels: labels,
+        label: nil,
+        lang: opts[:lang] || "",
+        forms: Keyword.get(opts, :forms, :interactive),
+        version: Keyword.get(opts, :pdf_version, 1)
+      }
+
+      {children, _} = walk(tree.children, path, 1, context)
+      %{tree | children: children}
+    else
+      tree
+    end
+  end
+
+  defp labels(children, acc) do
+    Enum.reduce(children, acc, fn
+      %{tag: "label", attributes: %{"for" => id}, children: children}, acc ->
+        acc = Map.put_new(acc, id, label_text(children))
+        labels(children, acc)
+
+      %{children: children}, acc ->
+        labels(children, acc)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp label_text(children) do
+    children
+    |> Enum.map_join(fn
+      %{type: :text, text: text} ->
+        text
+
+      %{tag: tag, children: children} when tag not in ["input", "textarea", "select"] ->
+        label_text(children)
+
+      _ ->
+        ""
+    end)
+    |> String.trim()
+  end
+
+  defp walk(children, path, next, context) do
+    Enum.map_reduce(children, next, fn child, next ->
+      HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
+      node(child, path, next, context)
+    end)
+  end
+
+  defp node(node, path, next, context) do
+    case node do
+      %{tag: tag} when tag in @skipped ->
+        {node, next}
+
+      %{style: %{display: :none}} ->
+        {node, next}
+
+      %{type: :text, style: style, text: text} ->
+        if hd(path).role in @container_roles and String.trim(text) == "" do
+          {node, next}
+        else
+          {path, next} = paragraph_path(path, next)
+          {%{node | style: Map.put(style, :_pdf_semantic, {path, next})}, next + 1}
+        end
+
+      %{type: :element, tag: tag, children: children} ->
+        element(node, tag, children, path, next, context)
+
+      _ ->
+        {node, next}
+    end
+  end
+
+  defp element(node, tag, children, path, next, context) do
+    attrs = Map.get(node, :attributes, %{})
+    role = role(tag, attrs, context)
+    lang = element_language(node, tag, context.lang)
+
+    override =
+      if String.downcase(lang, :ascii) != String.downcase(context.lang, :ascii), do: lang
+
+    descriptor =
+      cond do
+        role ->
+          element_descriptor(next, role, attrs, context)
+
+        not is_nil(override) and tag != "img" ->
+          # A language scope on ordinary HTML needs a structure element of its own.
+          role =
+            if node.style.display in [:inline, :inline_block, :inline_flex, :inline_grid] or
+                 hd(path).role not in @container_roles,
+               do: "Span",
+               else: "Div"
+
+          descriptor(next, role)
+
+        true ->
+          nil
+      end
+
+    {path, next} =
+      case descriptor do
+        nil ->
+          {path, next}
+
+        descriptor ->
+          {path, next} =
+            if descriptor.role in ["Link", "Form", "Span"],
+              do: paragraph_path(path, next),
+              else: {path, next}
+
+          {[Map.merge(descriptor, %{id: next, lang: override}) | path], next + 1}
+      end
+
+    context = %{context | lang: lang}
+    context = if tag == "label", do: %{context | label: label_text(children)}, else: context
+
+    {style, path, next} =
+      case role do
+        "LI" ->
+          marker = {[descriptor(next, "Lbl") | path], next}
+
+          {Map.put(node.style, :_pdf_list_marker, marker), [descriptor(next + 1, "LBody") | path],
+           next + 2}
+
+        role when role in ["Figure", "Form", "Span", "Link"] ->
+          {Map.put(node.style, :_pdf_semantic, {path, next}), path, next + 1}
+
+        _ ->
+          {node.style, path, next}
+      end
+
+    {children, next} = walk(children, path, next, context)
+    {%{node | style: style, children: children}, next}
+  end
+
+  defp element_language(node, tag, inherited) do
+    # The root language was resolved before styling, including the caller's override.
+    case LanguageValidator.language_attribute(node) do
+      {:ok, value} when tag != "html" ->
+        if LanguageValidator.valid_identifier?(value), do: value, else: ""
+
+      _ ->
+        inherited
+    end
+  end
+
+  defp paragraph_path([%{role: role} | _] = path, next) do
+    if role in @container_roles,
+      do: {[descriptor(next, "P") | path], next + 1},
+      else: {path, next}
+  end
+
+  defp role(tag, attrs, context) do
+    case {tag, attrs, context} do
+      {"article", _, %{version: 2}} -> "Part"
+      {"aside", _, %{version: 2}} -> "Aside"
+      {"blockquote", _, %{version: 2}} -> "Div"
+      {"img", %{"alt" => ""}, _} -> nil
+      {"a", %{"href" => _}, _} -> "Link"
+      {tag, _, %{forms: :static}} when tag in ["input", "textarea", "select"] -> "Span"
+      _ -> Map.get(@roles, tag)
+    end
+  end
+
+  defp element_descriptor(next, role, attrs, context) do
+    case role do
+      "Figure" ->
+        %{descriptor(next, role) | alt: attrs["alt"] || attrs["aria-label"]}
+
+      role when role in ["Form", "Span"] ->
+        alt =
+          Enum.find(
+            [
+              attrs["aria-label"],
+              context.labels[attrs["id"]],
+              context.label,
+              attrs["title"],
+              attrs["name"]
+            ],
+            &(is_binary(&1) and String.trim(&1) != "")
+          )
+
+        %{descriptor(next, role) | alt: alt}
+
+      role when role in ["TH", "TD"] ->
+        %{descriptor(next, role) | attributes: table_attributes(role, attrs)}
+
+      _ ->
+        descriptor(next, role)
+    end
+  end
+
+  defp table_attributes(role, attrs) do
+    scope =
+      case {role, attrs["scope"]} do
+        {"TH", "row"} -> %{"Scope" => {:name, "Row"}}
+        {"TH", "col"} -> %{"Scope" => {:name, "Column"}}
+        _ -> %{}
+      end
+
+    spans =
+      Enum.reduce([{"rowspan", "RowSpan"}, {"colspan", "ColSpan"}], scope, fn {attr, key}, acc ->
+        case Integer.parse(String.slice(attrs[attr] || "", 0, 7)) do
+          {value, ""} when value > 1 -> Map.put(acc, key, value)
+          _ -> acc
+        end
+      end)
+
+    if map_size(spans) > 0, do: Map.put(spans, "O", {:name, "Table"})
+  end
+
+  defp descriptor(id, role), do: %{id: id, role: role, alt: nil, attributes: nil}
+
+  @spec paint(map(), map()) :: map()
+  def paint(box, style) do
+    case style do
+      %{_pdf_semantic: semantic} -> Map.put(box, :pdf_semantic, semantic)
+      _ -> box
+    end
+  end
+
+  @spec marker_nodes([map()], map()) :: [map()]
+  def marker_nodes(nodes, style) do
+    case style do
+      %{_pdf_list_marker: marker} ->
+        Enum.map(
+          nodes,
+          &Map.update!(&1, :style, fn paint -> Map.put(paint, :_pdf_semantic, marker) end)
+        )
+
+      _ ->
+        nodes
+    end
+  end
+
+  defp error(message), do: Diagnostics.error(:options, :invalid_options, message)
+end

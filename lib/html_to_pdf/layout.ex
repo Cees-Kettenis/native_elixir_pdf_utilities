@@ -1,4 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
+  alias NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure
   alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
   alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
   alias NativeElixirPdfUtilities.Validators.NativeGlyphSourceValidator
@@ -12068,6 +12069,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         index
       )
 
+    markers = SemanticStructure.marker_nodes(markers, style)
     inside? = :maps.get(:list_style_position, style, :outside) == :inside
 
     marker_advance =
@@ -17649,7 +17651,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         _ -> box
       end
 
-    NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
+    box
+    |> SemanticStructure.paint(style)
+    |> NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(style)
   end
 
   @doc "Paints a validator-prepared CSS background in an already allocated content rectangle."
@@ -17898,6 +17902,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         form_owner: :maps.get(:_form_owner, style, nil),
         initial_option_id: :maps.get(:_initial_option_id, style, nil)
       }
+
+      rect = if rect.form_control, do: SemanticStructure.paint(rect, style), else: rect
 
       rect =
         case NativeElixirPdfUtilities.Validators.CssBorderRadiusValidator.used_radii(
@@ -18268,6 +18274,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
              do: box,
              else: NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
 
+        box = SemanticStructure.paint(box, style)
+
         # Replaced content follows the content-edge curve after subtracting
         # each actual border and padding edge from the host radius.
         if Map.get(style, :border_radius, 0.0) > 0 or Map.has_key?(style, :border_radii) do
@@ -18635,6 +18643,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp text_style(style) do
     Map.take(style, [
+      :_pdf_semantic,
       :_reading_source,
       :_bidi_contexts,
       :_text_language,

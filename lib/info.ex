@@ -3,8 +3,8 @@ defmodule NativeElixirPdfUtilities.Info do
   Reads PDF document information and page geometry and updates common metadata.
 
   Information updates append an incremental revision. The existing PDF bytes
-  and unspecified information dictionary entries remain unchanged. XMP
-  metadata is outside this API and is neither read nor updated.
+  and unspecified metadata remain available. Common properties are read from
+  document-level XMP with a per-field fallback to the Info dictionary.
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
@@ -32,7 +32,8 @@ defmodule NativeElixirPdfUtilities.Info do
           | Reader.error_reason()
 
   @doc """
-  Returns common fields from the active PDF information dictionary.
+  Returns common fields from XMP, falling back to the active PDF information
+  dictionary for fields absent from XMP.
 
   Missing fields are returned as `nil`. PDF dates are validated and converted
   to `NaiveDateTime`; timezone suffixes are validated while the written
@@ -68,6 +69,10 @@ defmodule NativeElixirPdfUtilities.Info do
   strings, and valid PDF date strings. Dates must be representable with a
   four-digit year from 0000 to 9999; negative years return a diagnostic.
 
+  PDF 1.7 updates the existing metadata stores. PDF 2.0 writes common
+  fields to XMP, removes patched descriptive fields from the Info dictionary,
+  and synchronizes dates in the legacy dictionary when applicable.
+
   Set `pdf_version: 2` to write at effective PDF 2.0. Ordinary edits default to
   1.7, also selected by `pdf_version: 1`. An empty patch with an explicit
   target can update the version or supply missing PDF 2.0 file identifiers.
@@ -78,14 +83,20 @@ defmodule NativeElixirPdfUtilities.Info do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_info, fn ->
       with {:ok, target} <- IncrementalValidator.target(opts) |> own_error(:put_info),
            {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
-           {:ok, context} <- read_context(pdf, :put_info),
-           {:ok, prepared} <- InfoValidator.prepare_write(context, patch) |> own_error(:put_info) do
-        case map_size(patch) do
-          0 -> IncrementalWriter.write(context, [], target) |> own_error(:put_info)
-          _ -> InfoWriter.write(context, prepared.dictionary, target) |> own_error(:put_info)
-        end
+           {:ok, context} <- read_context(pdf, :put_info) do
+        write_metadata(context, patch, target) |> own_error(:put_info)
       end
     end)
+  end
+
+  defp write_metadata(context, patch, target) do
+    if map_size(patch) == 0 do
+      with {:ok, _prepared} <- InfoValidator.prepare_write(context, patch),
+           do: IncrementalWriter.write(context, [], target)
+    else
+      with {:ok, prepared} <- InfoValidator.prepare_metadata_revision(context, patch, target),
+           do: InfoWriter.write_metadata(context, prepared, target)
+    end
   end
 
   @doc """

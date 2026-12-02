@@ -8,6 +8,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
   XObjects.
   """
 
+  alias NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter
   alias NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry
   alias NativeElixirPdfUtilities.HtmlToPdf.PageGeometry
   alias NativeElixirPdfUtilities.HtmlToPdf.Font
@@ -170,29 +171,34 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                  controls,
                  opts
                ),
+             control_tags = TaggedPdfWriter.controls(context.pages, controls, opts),
+             pages = TaggedPdfWriter.prepare_pages(pages, opts),
              {font_resources, next_object_id} <- font_resources(pages, 3),
              {:ok, font_resources} <-
                subset_font_resources(font_resources, context.subset_fonts) do
-          pdf = pages_to_pdf(pages, context, font_resources, next_object_id)
+          tagged? = Keyword.get(opts, :tagged) == true
+          pdf = pages_to_pdf(pages, context, font_resources, next_object_id, tagged?)
 
-          case controls do
-            [] ->
-              {:ok, pdf}
-
-            _ ->
-              NativeElixirPdfUtilities.Operation.run_with_shared_budget(
-                __MODULE__,
-                :write_pdf,
-                fn ->
-                  with {:ok, document} <- NativeElixirPdfUtilities.Pdf.Reader.read_admitted(pdf) do
-                    NativeElixirPdfUtilities.Pdf.FormWriter.create(document, controls)
-                  end
-                end
-              )
+          with {:ok, pdf} <- write_controls(pdf, controls) do
+            TaggedPdfWriter.finish(pdf, pages, controls, control_tags, opts)
           end
         end
       end)
     end)
+  end
+
+  defp write_controls(pdf, controls) do
+    case controls do
+      [] ->
+        {:ok, pdf}
+
+      _ ->
+        NativeElixirPdfUtilities.Operation.run_with_shared_budget(__MODULE__, :write_pdf, fn ->
+          with {:ok, document} <- NativeElixirPdfUtilities.Pdf.Reader.read_admitted(pdf) do
+            NativeElixirPdfUtilities.Pdf.FormWriter.create(document, controls)
+          end
+        end)
+    end
   end
 
   @doc """
@@ -277,7 +283,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     end)
   end
 
-  defp pages_to_pdf(pages, context, font_resources, next_object_id) do
+  defp pages_to_pdf(pages, context, font_resources, next_object_id, tagged?) do
     %{metadata: metadata, outlines: outlines, compress_streams: compress_streams?} = context
     trailer = WriterValidator.prepare_trailer(context.pdf_version)
     pages = prepare_images(pages)
@@ -345,7 +351,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
              entry.font_resources,
              entry.image_resources,
              entry.graphics_state_resources,
-             compress_streams?
+             compress_streams?,
+             tagged?
            )}
         ] ++ annotation_objects(entry.annotation_objects, page_refs)
       end)
@@ -694,7 +701,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          font_resources,
          image_resources,
          graphics_state_resources,
-         compress?
+         compress?,
+         tagged?
        ) do
     content =
       content_stream(
@@ -702,7 +710,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         elem(page.size, 1),
         font_resources,
         image_resources,
-        graphics_state_resources
+        graphics_state_resources,
+        tagged?
       )
 
     case compress? do
@@ -727,7 +736,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          page_height,
          font_resources,
          image_resources,
-         graphics_state_resources
+         graphics_state_resources,
+         tagged? \\ false
        ) do
     {pieces, _state} =
       Enum.map_reduce(boxes, {MapSet.new(), nil}, fn box, {groups, last_text} ->
@@ -781,6 +791,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           if box.type == :text and box.text != "" and box.font_size > 0,
             do: box,
             else: last_text
+
+        piece =
+          if tagged? and is_map_key(box, :pdf_marked),
+            do: TaggedPdfWriter.marked(box.pdf_marked, piece),
+            else: piece
 
         {IO.iodata_to_binary(piece), {groups, last_text}}
       end)

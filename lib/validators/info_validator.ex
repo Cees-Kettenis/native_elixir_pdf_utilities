@@ -17,6 +17,7 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
   alias NativeElixirPdfUtilities.Validators.CollectionValidator
 
   alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
+  alias NativeElixirPdfUtilities.Validators.XmpValidator
 
   @field_keys %{
     title: "Title",
@@ -92,16 +93,101 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
           {:ok, info()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_info(context) do
     ResourceBudgetValidator.with_budget(fn ->
-      with {:ok, document, dictionary} <- information_dictionary(context) do
-        @field_keys
-        |> Enum.reduce_while({:ok, %{}}, fn {field, key}, {:ok, info} ->
-          case normalized_existing_value(document, dictionary, field, key) do
-            {:ok, value} -> {:cont, {:ok, Map.put(info, field, value)}}
-            {:error, _} = info_error -> {:halt, info_error}
-          end
-        end)
+      with {:ok, document, dictionary} <- information_dictionary(context),
+           {:ok, metadata} <- XmpValidator.load(context) do
+        normalized_info(document, dictionary, metadata)
       end
     end)
+  end
+
+  defp normalized_info(document, dictionary, metadata) do
+    Enum.reduce_while(@field_keys, {:ok, %{}}, fn {field, key}, {:ok, info} ->
+      value =
+        case XmpValidator.value(metadata, key) do
+          :absent -> normalized_existing_value(document, dictionary, field, key)
+          value -> value
+        end
+
+      case value do
+        {:ok, value} -> {:cont, {:ok, Map.put(info, field, value)}}
+        {:error, _} = info_error -> {:halt, info_error}
+      end
+    end)
+  end
+
+  @doc false
+  @spec prepare_metadata_revision(PdfValidator.context(), patch(), tuple() | nil) ::
+          {:ok, {map() | nil, tuple() | nil}} | {:error, Diagnostics.detailed_error()}
+  def prepare_metadata_revision(context, patch, target) do
+    ResourceBudgetValidator.with_budget(fn ->
+      with {:ok, document, dictionary} <- information_dictionary(context),
+           {:ok, metadata} <- XmpValidator.load(context),
+           {:ok, _info} <- normalized_info(document, dictionary, nil),
+           {:ok, piece_info} <-
+             PdfValidator.optional_entry(document, context.catalog, "PieceInfo", nil),
+           {:ok, legacy} <- PdfValidator.optional_entry(document, document.trailer, "Info", nil),
+           legacy_patch = legacy_patch(legacy, patch, target, metadata, piece_info),
+           :ok <- required_modification_date(document, dictionary, legacy_patch, piece_info),
+           {:ok, dictionary} <- prepare_legacy_patch(dictionary, legacy_patch),
+           {:ok, stream} <- prepare_xmp_patch(metadata, patch, target) do
+        {:ok, {dictionary, stream}}
+      end
+    end)
+  end
+
+  defp legacy_patch(legacy, patch, target, metadata, piece_info) do
+    cond do
+      target == {2, 0} and legacy ->
+        Map.new(patch, fn
+          {key, value} when key in ["CreationDate", "ModDate"] -> {key, value}
+          {key, _value} -> {key, :remove}
+        end)
+
+      target != {2, 0} and (legacy || is_nil(metadata)) ->
+        patch
+
+      piece_info && Map.has_key?(patch, "ModDate") ->
+        Map.take(patch, ["ModDate"])
+
+      true ->
+        nil
+    end
+  end
+
+  defp required_modification_date(document, legacy, patch, piece_info) do
+    if is_nil(piece_info) do
+      :ok
+    else
+      with {:ok, existing} <- PdfValidator.optional_entry(document, legacy, "ModDate", nil) do
+        if Map.get(patch || %{}, "ModDate", existing) in [nil, :remove],
+          do: error(:info, "PDF /PieceInfo requires an /Info /ModDate"),
+          else: :ok
+      end
+    end
+  end
+
+  defp prepare_legacy_patch(dictionary, patch) do
+    if is_nil(patch) do
+      {:ok, nil}
+    else
+      updated =
+        Enum.reduce(patch, dictionary, fn
+          {key, :remove}, updated -> Map.delete(updated, key)
+          {key, value}, updated -> Map.put(updated, key, value)
+        end)
+
+      case InfoCodec.serialize_value(updated) do
+        {:ok, _iodata} -> {:ok, updated}
+        :error -> error(:info, "information dictionary contains an unsupported value")
+        {:error, _} = limit_error -> limit_error
+      end
+    end
+  end
+
+  defp prepare_xmp_patch(metadata, patch, target) do
+    if is_nil(metadata) and target != {2, 0},
+      do: {:ok, nil},
+      else: XmpValidator.update(metadata, patch)
   end
 
   @doc """
@@ -149,21 +235,13 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_write(context, patch) do
     with {:ok, document, dictionary} <- information_dictionary(context),
-         {:ok, _info} <- prepare_info(context),
+         {:ok, _info} <-
+           ResourceBudgetValidator.with_budget(fn ->
+             normalized_info(document, dictionary, nil)
+           end),
          true <- is_map(patch) do
-      updated =
-        Enum.reduce(patch, dictionary, fn {key, value}, updated ->
-          case value do
-            :remove -> Map.delete(updated, key)
-            value -> Map.put(updated, key, value)
-          end
-        end)
-
-      case InfoCodec.serialize_value(updated) do
-        {:ok, _iodata} -> {:ok, %{document: document, dictionary: updated}}
-        :error -> error(:info, "information dictionary contains an unsupported value")
-        {:error, _} = limit_error -> limit_error
-      end
+      with {:ok, updated} <- prepare_legacy_patch(dictionary, patch),
+           do: {:ok, %{document: document, dictionary: updated}}
     else
       false -> error(:input, "prepared information patch is malformed")
       {:error, _} = write_error -> write_error

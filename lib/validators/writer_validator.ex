@@ -1121,13 +1121,13 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
             []
 
           {:ok, points} ->
-            [
-              %{
-                destination: Map.get(box, :link_destination) || {:uri, box.link_url},
-                rect: rect,
-                quad_points: points
-              }
-            ]
+            annotation = %{
+              destination: Map.get(box, :link_destination) || {:uri, box.link_url},
+              rect: rect,
+              quad_points: points
+            }
+
+            [Map.merge(annotation, Map.take(box, [:pdf_semantic]))]
 
           {:error, _} = error ->
             throw({:render_resource_limit, error})

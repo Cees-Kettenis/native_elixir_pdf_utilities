@@ -6,6 +6,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
 
   alias NativeElixirPdfUtilities.Validators.{
     AssemblyFormValidator,
+    AssociatedFileValidator,
     InfoValidator,
     OutlineValidator,
     PdfTreeValidator,
@@ -14,13 +15,14 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     TaggedStructureValidator
   }
 
-  @keys ~w(PageLabels Dests Names Metadata ViewerPreferences Lang AcroForm StructTreeRoot MarkInfo OpenAction)
+  @keys ~w(AF PageLabels Dests Names Metadata ViewerPreferences Lang AcroForm StructTreeRoot MarkInfo OpenAction)
 
   @doc false
   @spec relevant?(PdfValidator.context()) :: boolean()
   def relevant?(context) do
     Enum.any?(@keys, &Map.has_key?(context.catalog, &1)) or
-      Map.has_key?(context.document.trailer, "Info")
+      Map.has_key?(context.document.trailer, "Info") or
+      Enum.any?(context.pages, &is_map_key(&1.dictionary, "AF"))
   end
 
   @doc false
@@ -33,8 +35,18 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     with {:ok, {info, metadata, preferences}} <- document_metadata(source, pages, target, opts),
          {:ok, labels} <- labels(document, catalog["PageLabels"], pages),
          {:ok, destinations} <- destinations(document, catalog, pages),
+         {:ok, associated_files} <-
+           AssociatedFileValidator.retained(document, catalog, target, "document", opts),
+         {:ok, page_files} <- page_associations(document, pages, target, opts),
          {:ok, attachments} <-
-           attachments(document, catalog, source.declaration.version, target, opts) do
+           attachments(
+             document,
+             catalog,
+             (associated_files || []) ++ page_files,
+             source.declaration.version,
+             target,
+             opts
+           ) do
       {:ok,
        %{
          info: info,
@@ -43,9 +55,30 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
          labels: labels,
          destinations: destinations,
          attachments: attachments,
+         associated_files: associated_files,
          language: catalog["Lang"]
        }}
     end
+  end
+
+  defp page_associations(document, pages, target, opts) do
+    with {:ok, groups} <-
+           reduce_pairs(pages, [], fn
+             {_, number, %{"AF" => _} = page}, groups ->
+               with {:ok, refs} <-
+                      AssociatedFileValidator.retained(
+                        document,
+                        page,
+                        target,
+                        "page #{number}",
+                        opts
+                      ),
+                    do: {:ok, [refs || [] | groups]}
+
+             _, groups ->
+               {:ok, groups}
+           end),
+         do: {:ok, List.flatten(groups)}
   end
 
   defp document_metadata(source, pages, target, opts) do
@@ -139,10 +172,18 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
         |> put("PageLabels", combined_labels(inputs))
         |> put("Metadata", metadata)
         |> put("ViewerPreferences", preferences)
+        |> put("AF", associated_files(inputs))
         |> put("OpenAction", Enum.find_value(inputs, &remapped(&1, :open_action)))
         |> put("AcroForm", form)
 
       {:ok, {catalog, info}}
+    end
+  end
+
+  defp associated_files(inputs) do
+    case Enum.flat_map(inputs, &(remapped(&1, :associated_files) || [])) do
+      [] -> nil
+      refs -> refs
     end
   end
 
@@ -414,31 +455,48 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     end
   end
 
-  defp attachments(document, catalog, version, target, opts) do
+  defp attachments(document, catalog, associated, version, target, opts) do
     with {:ok, names} <-
            PdfValidator.optional_entry(document, catalog, "Names", %{}, missing_reference: :null),
          {:ok, names} <- PdfValidator.dictionary(document, names),
-         {:ok, entries} <- PdfTreeValidator.entries(document, names["EmbeddedFiles"], "Names") do
-      reduce_pairs(entries, %{}, fn {key, value}, acc ->
-        with {:ok, spec} <- PdfValidator.dictionary(document, value),
-             {:ok, filename} <- PdfValidator.optional_entry(document, spec, "UF", spec["F"]),
-             {:ok, filename} <- attachment_name(filename),
-             {:ok, tree_name} <- attachment_name({:hex, key}),
-             :ok <-
-               validate_texts(
-                 document,
-                 [
-                   {"EmbeddedFiles key", {:string, key}},
-                   {"file specification /UF", spec["UF"]},
-                   {"file specification /Desc", spec["Desc"]}
-                 ],
-                 version,
-                 target,
-                 opts
-               ) do
-          {:ok, Map.put(acc, key, %{value: value, filename: filename, name: tree_name})}
-        end
+         {:ok, entries} <- PdfTreeValidator.entries(document, names["EmbeddedFiles"], "Names"),
+         {:ok, named} <-
+           reduce_pairs(entries, [], fn {key, value}, acc ->
+             with {:ok, spec} <- PdfValidator.dictionary(document, value),
+                  {:ok, tree_name} <- attachment_name({:hex, key}),
+                  {:ok, entry} <-
+                    attachment_entry(document, spec, value, key, tree_name, version, target, opts) do
+               {:ok, [entry | acc]}
+             end
+           end),
+         named_refs = MapSet.new(named, & &1.value),
+         other_refs = associated |> Enum.uniq() |> Enum.reject(&MapSet.member?(named_refs, &1)),
+         {:ok, embedded} <- AssociatedFileValidator.embedded_specs(document, other_refs) do
+      reduce_pairs(embedded, Enum.reverse(named), fn {value, spec}, acc ->
+        with {:ok, entry} <-
+               attachment_entry(document, spec, value, nil, nil, version, target, opts),
+             do: {:ok, [entry | acc]}
       end)
+    end
+  end
+
+  defp attachment_entry(document, spec, value, key, name, version, target, opts) do
+    with {:ok, filename} <- PdfValidator.optional_entry(document, spec, "UF", spec["F"]),
+         {:ok, filename} <- PdfValidator.resolve(document, filename),
+         {:ok, filename} <- attachment_name(filename),
+         :ok <-
+           validate_texts(
+             document,
+             [
+               {"EmbeddedFiles key", if(key, do: {:string, key})},
+               {"file specification /UF", spec["UF"]},
+               {"file specification /Desc", spec["Desc"]}
+             ],
+             version,
+             target,
+             opts
+           ) do
+      {:ok, %{key: key, name: name, filename: filename, value: value}}
     end
   end
 
@@ -534,21 +592,22 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
 
   defp combine_attachments(indexed) do
     reduce_pairs(indexed, {%{}, %{}}, fn {input, index}, state ->
-      entries = feature(input, :attachments) || %{}
+      entries = feature(input, :attachments) || []
 
-      reduce_pairs(entries, state, fn {name, entry}, {combined, identities} ->
-        value = ObjectMapping.remap(entry.value, input.map)
-        file_key = {:filename, entry.filename}
-        tree_key = {:name, entry.name}
+      reduce_pairs(entries, state, fn entry, {combined, identities} ->
+        keys = [{:filename, entry.filename} | Enum.map(List.wrap(entry.name), &{:name, &1})]
 
-        case Map.get(identities, file_key) || Map.get(identities, tree_key) do
+        case Enum.find_value(keys, &Map.get(identities, &1)) do
           nil ->
-            identities = identities |> Map.put(file_key, index) |> Map.put(tree_key, index)
+            combined =
+              if entry.key,
+                do: Map.put(combined, entry.key, ObjectMapping.remap(entry.value, input.map)),
+                else: combined
 
-            {:ok, {Map.put(combined, name, value), identities}}
+            {:ok, {combined, Enum.reduce(keys, identities, &Map.put(&2, &1, index))}}
 
           first ->
-            collision(name, first, index)
+            collision(entry.key || entry.filename, first, index)
         end
       end)
     end)

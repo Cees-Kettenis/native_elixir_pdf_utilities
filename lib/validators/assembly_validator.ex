@@ -15,6 +15,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.TaggedStructureValidator
 
+  alias NativeElixirPdfUtilities.Validators.AssociatedFileValidator
+
   @doc "Validates the retained options and resolves the requested assembly target."
   @spec target(term(), [atom()]) ::
           {:ok, PdfVersionValidator.target()} | {:error, Diagnostics.detailed_error()}
@@ -83,7 +85,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          {:ok, intents} <- prepare_page_features(context, pages, target, opts) do
       resources = Map.new(context.pages, &{&1.ref, &1.resources})
 
-      case validate_colour_settings(context.document, input.objects, resources, target, opts) do
+      case validate_object_features(context.document, input.objects, resources, target, opts) do
         :ok ->
           untagged =
             Enum.any?(pages, fn {_, _, dictionary} ->
@@ -221,7 +223,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
              intents,
              List.flatten(feature_values)
            ),
-         :ok <- validate_colour_settings(source.document, objects, %{}, target, opts) do
+         :ok <- validate_object_features(source.document, objects, %{}, target, opts) do
       selected_refs = Enum.map(selected_pages, & &1.ref)
 
       {:ok,
@@ -257,6 +259,11 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
            ) do
       PdfColorValidator.prepare_output_intents(source, pages, target, opts)
     end
+  end
+
+  defp validate_object_features(document, objects, resources, target, opts) do
+    with :ok <- AssociatedFileValidator.validate_objects(document, objects, target, opts),
+         do: validate_colour_settings(document, objects, resources, target, opts)
   end
 
   defp validate_colour_settings(document, objects, resources, target, opts) do
