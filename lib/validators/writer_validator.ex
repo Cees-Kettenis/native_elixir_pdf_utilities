@@ -145,6 +145,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           required(:pdf_forms) => %{binary() => map()},
           required(:metadata) => map(),
           required(:outlines) => [OutlineValidator.item()],
+          required(:output_intents) => map(),
           required(:pdf_version) => PdfVersionValidator.target(),
           required(:compress_streams) => boolean(),
           required(:subset_fonts) => boolean()
@@ -818,11 +819,18 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
                        normalized_outline_input(Keyword.get(opts, :outlines)),
                        length(pages)
                      ),
+                   {:ok, output_intents} <-
+                     NativeElixirPdfUtilities.Validators.PdfColorValidator.prepare_authored_intents(
+                       opts,
+                       length(pages),
+                       pdf_version
+                     ),
                    {:ok, artwork} <- prepare_artwork(pages, kind, pdf_version) do
                 {:ok,
                  Map.merge(artwork, %{
                    metadata: metadata,
                    outlines: outlines,
+                   output_intents: output_intents,
                    pdf_version: pdf_version,
                    compress_streams: Keyword.get(opts, :compress_streams, true),
                    subset_fonts: Keyword.get(opts, :subset_fonts, true)

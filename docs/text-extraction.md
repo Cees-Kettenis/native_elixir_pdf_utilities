@@ -127,9 +127,24 @@ text may still be hidden by clipping, transparency, or other content.
 
 ## Errors and limits
 
-Unsupported font encodings, vertical Type0 CMaps, inherited `usecmap` mappings,
-and inline images can prevent extraction. Encrypted PDFs are not supported.
-Failures use the [diagnostic tuple](diagnostics.md).
+Extraction supports the Adobe `UniJIS-UTF16`, `UniGB-UTF16`, `UniCNS-UTF16`,
+and `UniKS-UTF16` CMap families in horizontal and vertical modes. It also
+supports `Identity-H`, `Identity-V`, and inherited Type 0 Encoding or
+embedded ToUnicode maps. A vertical span carries `writing_mode: 1`, uses the
+font's `W2` or `DW2` advance, and offsets its baseline using the glyph origin.
+`Text.extract/2` uses `ActualText` replacements by default. Set
+`actual_text: true` to use them in `Text.extract_spans/2`. A ToUnicode map takes
+precedence over the Unicode codes of a predefined CMap.
+
+Extraction skips inline image data using its length, sample geometry, or
+the outermost filter's end marker. ASCIIHex, ASCII85, RunLength, Flate and
+JPEG data can be skipped by their markers. For unfiltered images, named color
+spaces resolve in the active page or Form XObject resources. Other filters
+and unresolved sample geometry need an explicit inline image length. An `ActualText` replacement
+for an inline image carries `image_resource: "inline"`.
+
+Unsupported font encodings, unresolvable inline image boundaries, and
+encrypted PDFs return a [diagnostic tuple](diagnostics.md).
 
 Explicit ToUnicode mappings take precedence over glyph names. Without one,
 simple-font extraction uses known glyph mappings and Adobe's `uni`/`u` naming

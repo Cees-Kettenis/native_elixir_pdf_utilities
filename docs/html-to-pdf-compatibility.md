@@ -284,6 +284,8 @@ Pass options to `HtmlToPdf.render/2` or `render_file/3`.
 | `:subset_fonts` | `true` | Embed only needed TrueType or CFF outlines when permitted |
 | `:forms` | `:interactive` | Editable fields or `:static` artwork |
 | `:pdf_version` | `1` | Integer `1` writes PDF 1.7. Integer `2` writes PDF 2.0 |
+| `:output_intent` | None | Document output intent with a caller-supplied ICC profile |
+| `:page_output_intents` | `%{}` | PDF 2.0 output intents keyed by one-based page number after pagination |
 | `:metadata` | HTML title | Document information such as title and author |
 | `:outlines` | CSS-authored bookmarks | Omit or pass `nil` to use CSS. Pass `false` to disable bookmarks, `:headings` for visible headings, or a list for explicit bookmarks |
 | `:page_furniture` | Disabled | Header/footer templates and page-number tokens |
@@ -292,6 +294,14 @@ A filesystem `:base_url` also resolves relative navigation links. For example,
 `href="guide.pdf"` can embed an absolute `file:` URI containing the local build
 directory in the PDF. Use absolute HTTPS links for published navigation and
 fragment links for destinations within the document.
+
+An output intent takes `:icc_profile` bytes, a `:subtype` of `GTS_PDFX`,
+`GTS_PDFA1` or `ISO_PDFE1`, and an `:output_condition_identifier`. Use a
+human-readable `:description` for a custom condition. Registered conditions can
+supply `:registry_name`. The supported ICC profile color spaces are Gray, RGB and
+CMYK. Supply an ICC v2 or v4 profile with the required tags for its model and
+class. LUT-based profiles need both transform directions. A page-level intent overrides a document-level intent with the same
+subtype on that page.
 
 ### Page size and margins
 

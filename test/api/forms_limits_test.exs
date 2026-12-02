@@ -68,6 +68,50 @@ defmodule NativeElixirPdfUtilities.FormsLimitsTest do
     assert {:ok, _} = Forms.fill(pdf, %{"secret" => "AB"})
   end
 
+  test "annotation updates propagate appearance reference limits" do
+    alias NativeElixirPdfUtilities.Annotations
+    alias NativeElixirPdfUtilities.HtmlToPdf.PdfWriter
+
+    assert {:ok, pdf} = PdfWriter.render([%{size: {100, 100}, boxes: []}])
+    assert {:ok, annotated} = Annotations.add(pdf, 1, %{type: :text, rect: [10, 10, 25, 25]})
+
+    assert {:ok, [%{reference: {:ref, {id, generation}} = annotation}]} =
+             Annotations.list(annotated)
+
+    assert {:ok, context} = Reader.read_validated(annotated)
+    assert {:ok, dictionary} = Reader.dictionary(context.document, annotation)
+    next = context.document.trailer["Size"]
+    final = dictionary["AP"]["N"]
+    chain = Enum.map(next..(next + 14), &{&1, 0, {:value, {:ref, {&1 + 1, 0}}}})
+    dictionary = Map.put(dictionary, "AP", %{"N" => {:ref, {next, 0}}})
+
+    assert {:ok, updated} =
+             IncrementalWriter.write(
+               context,
+               [{id, generation, {:value, dictionary}}, {next + 15, 0, {:value, final}} | chain]
+             )
+
+    Limits.install(%{Limits.effective() | max_depth: 10})
+
+    assert {:error, {:resource_limit_exceeded, %{operation: :update}}} =
+             Annotations.update(updated, annotation, %{contents: "Changed"})
+  end
+
+  test "editable combo text length is bounded independently of the input PDF" do
+    path =
+      NativeElixirPdfUtilities.TestSupport.Paths.fixture(
+        "pdf_page_content/rotated-form-fields.pdf"
+      )
+
+    pdf = File.read!(path)
+    Limits.install(%{Limits.effective() | max_input_bytes: 5_000})
+
+    assert {:error, {:resource_limit_exceeded, %{source: "selection", message: message}}} =
+             Forms.fill(pdf, %{"selection" => String.duplicate("x", 5_001)})
+
+    assert message =~ "editable combo value"
+  end
+
   test "password display limits propagate through fill and unsupported text flags stay rejected" do
     assert {:ok, pdf} = HtmlToPdf.render(~s(<input type="password" name="secret">))
     original = Limits.effective()
@@ -106,7 +150,8 @@ defmodule NativeElixirPdfUtilities.FormsLimitsTest do
       assert diagnostic.stage == :forms and diagnostic.operation == :fill and
                diagnostic.source == "secret"
 
-      assert diagnostic.message =~ "comb and rich-text"
+      assert diagnostic.message =~
+               if(flags in [16_777_216, 16_785_408], do: "comb fields", else: "rich-text")
     end
   end
 end

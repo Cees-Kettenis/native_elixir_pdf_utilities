@@ -205,12 +205,26 @@ and field-tree entries. Other fields remain editable.
 
 Earlier values and attachments can remain in PDF history. Flattening is not secure redaction.
 
+## Comb, rotated and editable fields
+
+Filling a comb field with a positive `MaxLen` centers each grapheme in its own
+cell. Left, center and right quadding position the group of occupied cells.
+A widget rotation in multiples of 90 degrees applies to its own appearance.
+If several widgets share a field, filling updates each widget using its rectangle
+and rotation. An editable combo box accepts a declared export value or a
+single-line UTF-8 value. A declared export value displays its option label.
+
+These edits can use `pdf_version: 1` or `pdf_version: 2`. When targeting PDF 2.0,
+the updated PDF must also have usable appearances for retained annotations that
+require them. Fill every field that needs a replacement appearance in the same
+call when upgrading an older form with missing widget appearances.
+
 ## Unsupported structures
 
 | Input | Result |
 | --- | --- |
-| XFA, pushbuttons, signatures, comb/rich-text fields, editable combo boxes | Unsupported |
-| Field/widget actions or widget-specific rotation | Unsupported |
+| XFA, pushbuttons, signatures, rich-text fields, comb fields with incompatible flags | Unsupported |
+| Field or widget actions, widget rotation outside integer multiples of 90 degrees | Unsupported |
 | Signed PDFs or signature permissions | Changes rejected |
 | Encrypted PDFs | Rejected by the reader |
 | Malformed trees, ambiguous names, widgets without a unique page | Diagnostic error |

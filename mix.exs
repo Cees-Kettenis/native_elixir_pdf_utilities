@@ -57,7 +57,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
     [
       name: "native_elixir_pdf_utilities",
       files:
-        ~w(lib assets priv/fonts priv/licenses priv/html_to_pdf/temporal docs mix.exs README.md CONTRIBUTING.md CHANGELOG.md LICENSE),
+        ~w(lib assets priv/fonts priv/licenses priv/cmaps priv/html_to_pdf/temporal docs mix.exs README.md CONTRIBUTING.md CHANGELOG.md LICENSE),
       licenses: [
         "MIT",
         "Bitstream-Vera",
@@ -123,6 +123,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           "docs/pdf-outlines.md",
           "docs/pdf-stamping.md",
           "docs/pdf-forms.md",
+          "docs/pdf-annotations.md",
           "docs/pdf-attachments.md"
         ],
         "HTML to PDF": [
@@ -132,6 +133,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
       ],
       groups_for_modules: [
         "Public APIs": [
+          NativeElixirPdfUtilities.Annotations,
           NativeElixirPdfUtilities.Attachments,
           NativeElixirPdfUtilities.Forms,
           NativeElixirPdfUtilities.HtmlToPdf,

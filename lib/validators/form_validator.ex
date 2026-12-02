@@ -902,6 +902,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
            {:ok, normal} <- PdfValidator.resolve(document, Map.get(ap, "N")),
            :ok <- reserve_state_metadata(normal),
            {:ok, mk} <- PdfValidator.dictionary(document, Map.get(dictionary, "MK", %{})),
+           {:ok, rotation} <- PdfValidator.optional_entry(document, mk, "R", 0),
            {:ok, source_editor} <-
              NativeElixirPdfUtilities.Validators.FormAppearanceValidator.prepare(
                document,
@@ -928,6 +929,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           states: states,
           normal: normal,
           mk: mk,
+          rotation: rotation,
           source_editor: source_editor
         }
 
@@ -1068,11 +1070,19 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           "this PDF contains legacy custom SVG appearance programs that are no longer executed; recreate its fields using ordinary HTML or a supported SVG converter output"
         )
 
-      field.type == :text and (field.flags &&& (16_777_216 ||| 33_554_432)) != 0 ->
-        error(:unsupported_form, "comb and rich-text fields are unsupported")
+      field.type == :text and (field.flags &&& 33_554_432) != 0 ->
+        error(:unsupported_form, "rich-text fields are unsupported")
 
-      field.type == :choice and (field.flags &&& 262_144) != 0 ->
-        error(:unsupported_form, "editable combo boxes are unsupported")
+      comb?(field) and
+          (not is_integer(field.effective["MaxLen"]) or field.effective["MaxLen"] <= 0 or
+             (field.flags &&& (4096 ||| 8192 ||| 1_048_576)) != 0) ->
+        error(
+          :unsupported_form,
+          "comb fields require positive MaxLen without multiline, password or file-select flags"
+        )
+
+      editable_choice?(field) and (field.flags &&& 131_072) == 0 ->
+        error(:unsupported_form, "the Edit flag requires a combo box")
 
       field.widgets == [] ->
         error(:unsupported_form, "field has no visible widgets")
@@ -1082,10 +1092,12 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
       Enum.any?(
         field.widgets,
-        &(Map.has_key?(&1.dictionary, "A") or Map.has_key?(&1.dictionary, "AA") or
-              Map.get(&1.mk, "R", 0) != 0)
+        &(Map.has_key?(&1.dictionary, "A") or Map.has_key?(&1.dictionary, "AA"))
       ) ->
-        error(:unsupported_form, "widget actions and widget-specific rotation are unsupported")
+        error(:unsupported_form, "widget actions are unsupported")
+
+      Enum.any?(field.widgets, &(not is_integer(&1.rotation) or rem(&1.rotation, 90) != 0)) ->
+        error(:unsupported_form, "widget rotation must be an integer multiple of 90 degrees")
 
       field.type in [:checkbox, :radio] and
           Enum.any?(field.widgets, &("Off" not in &1.states or length(&1.states) != 2)) ->
@@ -1160,6 +1172,22 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           value == nil ->
             {:ok, if((field.flags &&& 2_097_152) != 0, do: [], else: nil)}
 
+          editable_choice?(field) ->
+            cond do
+              not is_binary(value) or not String.valid?(value) or
+                  String.contains?(value, ["\r", "\n"]) ->
+                error(
+                  :invalid_form_value,
+                  "editable combo boxes require a single-line UTF-8 value"
+                )
+
+              byte_size(value) > Limits.get(:max_input_bytes) ->
+                error(:resource_limit_exceeded, "editable combo value exceeds max_input_bytes")
+
+              true ->
+                {:ok, value}
+            end
+
           is_list(value) and (field.flags &&& 2_097_152) == 0 ->
             error(:invalid_form_value, "choice permits only one selection")
 
@@ -1213,13 +1241,11 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
             else: byte_size(value)
 
         {:fill, :choice} ->
-          selected = MapSet.new(List.wrap(value))
-
-          Enum.reduce(field.choices, 0, fn choice, total ->
-            if (field.flags &&& 131_072) == 0 or MapSet.member?(selected, choice.value),
-              do: total + byte_size(choice.label) + 1,
-              else: total
-          end)
+          if (field.flags &&& 131_072) == 0 do
+            Enum.reduce(field.choices, 0, &(byte_size(&1.label) + 1 + &2))
+          else
+            byte_size(combo_label(field, value))
+          end
 
         _ ->
           0
@@ -1244,11 +1270,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       if field.type == :choice and (field.flags &&& 131_072) == 0 do
         prepare_list_box_appearances(field, value, appearance)
       else
-        if appearance == :source and
-             Enum.all?(
-               field.widgets,
-               &(not is_nil(&1.source_editor))
-             ) do
+        if appearance == :source and not comb?(field) and not editable_choice?(field) and
+             Enum.all?(field.widgets, &(not is_nil(&1.source_editor) and &1.rotation == 0)) do
           Enum.reduce_while(field.widgets, {:ok, []}, fn widget, {:ok, frames} ->
             case NativeElixirPdfUtilities.Validators.FormAppearanceValidator.appearance(
                    field,
@@ -1268,9 +1291,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                {:ok, _, font} <- Font.resolve("DejaVu Sans", 400, :normal, registry) do
             field.widgets
             |> Enum.reduce_while({:ok, []}, fn widget, {:ok, pages} ->
-              [left, bottom, right, top] = widget.rect
-              width = right - left
-              height = top - bottom
+              {width, height} = appearance_size(widget)
+              cells = if comb?(field), do: field.effective["MaxLen"]
 
               text =
                 case field.type do
@@ -1280,16 +1302,17 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                       else: {:ok, value}
 
                   :choice ->
-                    field.choices
-                    |> Enum.filter(&(&1.value in List.wrap(value)))
-                    |> Enum.map_join("\n", & &1.label)
-                    |> then(&{:ok, &1})
+                    {:ok, combo_label(field, value)}
                 end
 
               # reserve_appearances/5 admitted every widget's complete display
               # bytes before this allocation, including password grapheme masks.
               {:ok, text} = text
-              lines = String.split(String.replace(text, "\r\n", "\n"), "\n")
+
+              lines =
+                if cells,
+                  do: String.graphemes(text),
+                  else: String.split(String.replace(text, "\r\n", "\n"), "\n")
 
               max_width =
                 Enum.map(lines, &Font.text_width(&1, font, 1.0)) |> Enum.max(fn -> 0 end)
@@ -1298,8 +1321,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                 min(
                   12.0,
                   min(
-                    (height - 4) / max(length(lines) * 1.2, 1),
-                    (width - 4) / max(max_width, 0.001)
+                    (height - 4) / if(cells, do: 1.2, else: max(length(lines) * 1.2, 1)),
+                    (width - 4) / ((cells || 1) * max(max_width, 0.001))
                   )
                 )
 
@@ -1315,6 +1338,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                    )}
 
                 true ->
+                  line_count = length(lines)
+
                   boxes =
                     lines
                     |> Enum.with_index()
@@ -1323,13 +1348,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                       %{
                         type: :text,
                         text: line,
-                        x:
-                          case Map.get(field.effective, "Q", 0) do
-                            0 -> 2.0
-                            1 -> (width - Font.text_width(line, font, size)) / 2
-                            2 -> width - 2.0 - Font.text_width(line, font, size)
-                          end,
-                        y: height - 2 - size - index * size * 1.2,
+                        x: text_x(field, line, index, line_count, font, size, width, cells),
+                        y: height - 2 - size - if(cells, do: 0, else: index * size * 1.2),
                         font_size: size,
                         font: Font.pdf_name(font),
                         font_face: font,
@@ -1337,7 +1357,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                       }
                     end)
 
-                  {:cont, {:ok, [%{size: {width, height}, boxes: boxes} | pages]}}
+                  frame = %{size: {width, height}, boxes: boxes}
+                  {:cont, {:ok, [rotate_frame(frame, widget.rotation) | pages]}}
               end
             end)
             |> case do
@@ -1356,7 +1377,11 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     with {:ok, registry} <- Font.load_registry(system_font_discovery: false),
          {:ok, _, font} <- Font.resolve("DejaVu Sans", 400, :normal, registry) do
       Enum.reduce_while(field.widgets, {:ok, []}, fn widget, {:ok, frames} ->
-        source? = appearance == :source and not is_nil(widget.source_editor)
+        source? =
+          appearance == :source and not is_nil(widget.source_editor) and widget.rotation == 0
+
+        {width, height} = appearance_size(widget)
+        widget = %{widget | rect: [0, 0, width, height]}
 
         with {:ok, editor} <-
                NativeElixirPdfUtilities.Validators.ListBoxAppearanceValidator.prepare_editor(
@@ -1371,7 +1396,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                  editor,
                  value
                ) do
-          {:cont, {:ok, [frame | frames]}}
+          {:cont, {:ok, [rotate_frame(frame, widget.rotation) | frames]}}
         else
           error -> {:halt, error}
         end
@@ -1379,6 +1404,66 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       |> case do
         {:ok, frames} -> {:ok, Enum.reverse(frames)}
         error -> error
+      end
+    end
+  end
+
+  defp comb?(field), do: field.type == :text and (field.flags &&& 16_777_216) != 0
+
+  defp editable_choice?(field), do: field.type == :choice and (field.flags &&& 262_144) != 0
+
+  defp combo_label(field, value) do
+    labels =
+      field.choices
+      |> Enum.filter(&(&1.value in List.wrap(value)))
+      |> Enum.map_join("\n", & &1.label)
+
+    if editable_choice?(field) do
+      case Enum.find(field.choices, &(&1.value == value)) do
+        nil -> value || ""
+        choice -> choice.label
+      end
+    else
+      labels
+    end
+  end
+
+  defp appearance_size(%{rect: [left, bottom, right, top], rotation: rotation}) do
+    width = right - left
+    height = top - bottom
+    if rem(rotation, 180) == 0, do: {width, height}, else: {height, width}
+  end
+
+  defp rotate_frame(%{size: {width, height}} = frame, rotation) do
+    case Integer.mod(rotation, 360) do
+      0 -> frame
+      90 -> Map.put(frame, :appearance_matrix, [0, 1, -1, 0, height, 0])
+      180 -> Map.put(frame, :appearance_matrix, [-1, 0, 0, -1, width, height])
+      270 -> Map.put(frame, :appearance_matrix, [0, -1, 1, 0, 0, width])
+    end
+  end
+
+  defp text_x(field, line, index, line_count, font, size, width, cells) do
+    alignment = Map.get(field.effective, "Q", 0)
+    text_width = Font.text_width(line, font, size)
+
+    if cells do
+      unused = cells - line_count
+
+      start =
+        case alignment do
+          0 -> 0
+          1 -> div(unused, 2)
+          2 -> unused
+        end
+
+      cell_width = width / cells
+      (start + index + 0.5) * cell_width - text_width / 2
+    else
+      case alignment do
+        0 -> 2.0
+        1 -> (width - text_width) / 2
+        2 -> width - 2.0 - text_width
       end
     end
   end

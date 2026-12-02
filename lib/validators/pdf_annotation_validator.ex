@@ -151,7 +151,8 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
     end)
   end
 
-  defp validate_appearance(document, annotation, number, opts) do
+  @doc false
+  def validate_appearance(document, annotation, number, opts) do
     # ISO 32000-2, Table 166. Both dimensions must collapse for the Rect exception.
     with {:ok, subtype} <- PdfValidator.resolve(document, annotation["Subtype"], opts) do
       rectangle = PdfValidator.number_array(document, annotation["Rect"], 4, opts)

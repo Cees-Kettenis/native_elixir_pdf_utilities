@@ -603,7 +603,7 @@ defmodule NativeElixirPdfUtilities.FormValidatorGlobalStateTest do
                Forms.fill(external_pdf(field), %{"field" => "x"})
     end
 
-    for widget <- [%{"AA" => %{}}, %{"MK" => %{"R" => 90}}] do
+    for widget <- [%{"AA" => %{}}, %{"MK" => %{"R" => 45}}] do
       assert {:error, {:unsupported_form, _}} =
                Forms.fill(external_pdf(%{}, widget), %{"field" => "x"})
     end
@@ -612,6 +612,20 @@ defmodule NativeElixirPdfUtilities.FormValidatorGlobalStateTest do
       pdf = external_pdf(%{"FT" => {:name, "Sig"}, "V" => value})
       assert {:ok, [%{type: :signature, value: ^value}]} = Forms.fields(pdf)
       assert {:error, {:unsupported_form, _}} = Forms.fill(pdf, %{})
+    end
+  end
+
+  test "comb alignment places glyphs in the requested cells" do
+    for {alignment, start_range} <- [{0, 10..30}, {2, 70..90}] do
+      pdf = external_pdf(%{"Ff" => 16_777_216, "MaxLen" => 5, "Q" => alignment})
+      assert {:ok, flat} = Forms.fill(pdf, %{"field" => "AB"}, flatten: true)
+
+      assert {:ok, %{pages: [%{spans: [first, second]}]}} =
+               NativeElixirPdfUtilities.Text.extract_spans(flat)
+
+      assert first.text == "A" and second.text == "B"
+      assert round(first.x) in start_range
+      assert_in_delta second.x - first.x, 20, 1
     end
   end
 

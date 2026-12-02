@@ -428,6 +428,7 @@ font = Paths.project("priv/fonts/dejavu/DejaVuSans.ttf")
 | `fixtures/html_to_pdf/browser_parity/` | Registered HTML comparisons, feature sheets and reference-only inputs; preserve the shared `assets/` resource base |
 | `fixtures/html_to_pdf/documents/` | Invoice, order, label and report samples |
 | `fixtures/images/jpeg/` | JPEG encoding cases |
+| `fixtures/pdf_page_content/` | Independently authored CJK, encoded scan, colour and widget fixtures. See its generator and provenance. |
 | Other fixtures | Existing PDF, font, template and converter feature directories |
 | Temporary outputs | Unique feature/scenario directories in `tmp/`; create and clean up owned inputs |
 | Browser sibling files | Helper preserves the authored relative-resource base and removes temporary input after printing |

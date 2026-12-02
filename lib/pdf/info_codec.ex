@@ -27,6 +27,14 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
     end
   end
 
+  @doc false
+  def decode_text_for_version(bytes, version) do
+    case bytes do
+      <<0xEF, 0xBB, 0xBF, _::binary>> when version < {2, 0} -> decode_pdf_doc(bytes)
+      _ -> decode_text(bytes)
+    end
+  end
+
   @doc "Decodes a PDF metadata string within a UTF-8 byte allowance."
   @spec decode_text(binary(), non_neg_integer()) :: {:ok, String.t()} | :error | :limit_exceeded
   def decode_text(bytes, remaining) do

@@ -120,6 +120,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:metadata, pdf_metadata()}
           | {:outlines, outlines()}
           | {:pdf_version, 1 | 2}
+          | {:output_intent, map() | keyword()}
+          | {:page_output_intents, %{pos_integer() => map() | keyword()}}
           | {:page_furniture, page_furniture() | false | nil}
           | {:unsupported_glyphs, unsupported_glyphs()}
           | {:compress_streams, boolean()}
@@ -157,6 +159,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
 
   Omit `pdf_version:` or pass integer `1` to write PDF 1.7.
   Pass integer `2` to write PDF 2.0.
+
+  Use `output_intent:` to embed an ICC profile at document level. Supply
+  `:icc_profile`, `:subtype`, `:output_condition_identifier`, and a
+  `:description` for a custom condition. A standard condition can identify
+  its registry with `:registry_name`. Supply `page_output_intents:` as a map
+  keyed by one-based output page number after pagination. Page-level intents
+  require PDF 2.0 and override the document intent of the same subtype.
 
   Authored nonvoid HTML elements require closing tags by default. Set `html_recovery: true`
   for optional end tags, unclosed HTML elements at end of input, and browser

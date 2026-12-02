@@ -285,7 +285,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     image_resources = image_resources(pages, next_object_id, context)
     graphics_state_object_id = next_object_id + image_object_count(image_resources)
     graphics_state_resources = graphics_state_resources(pages, graphics_state_object_id)
-    first_page_object_id = graphics_state_object_id + map_size(graphics_state_resources)
+    first_profile_id = graphics_state_object_id + map_size(graphics_state_resources)
+
+    {intent_entries, profile_objects, first_page_object_id} =
+      output_intent_objects(context.output_intents, first_profile_id, compress_streams?)
+
     pages_object_id = 2
 
     {page_entries, next_object_id} =
@@ -320,7 +324,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     next_object_id = outline_objects.next_id
 
     page_objects =
-      Enum.flat_map(page_entries, fn entry ->
+      page_entries
+      |> Enum.with_index(1)
+      |> Enum.flat_map(fn {entry, number} ->
         [
           {entry.page_object_id,
            page_object(
@@ -330,7 +336,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
              entry.image_resources,
              entry.graphics_state_resources,
              entry.content_object_id,
-             Enum.map(entry.annotation_objects, fn {object_id, _annotation} -> object_id end)
+             Enum.map(entry.annotation_objects, fn {object_id, _annotation} -> object_id end),
+             intent_entries[number]
            )},
           {entry.content_object_id,
            content_object(
@@ -345,13 +352,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
     objects =
       [
-        {1, catalog_object(pages_object_id, outline_objects.root_ref)},
+        {1, catalog_object(pages_object_id, outline_objects.root_ref, intent_entries[:catalog])},
         {pages_object_id, pages_object(page_object_ids)}
       ] ++
         font_objects(font_resources, compress_streams?) ++
         image_objects(image_resources) ++
         select_opacity_objects(image_resources, font_resources, graphics_state_resources) ++
         graphics_state_objects(graphics_state_resources) ++
+        profile_objects ++
         page_objects ++ serialized_outline_objects(outline_objects.objects)
 
     case map_size(metadata) do
@@ -367,14 +375,45 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
     end
   end
 
-  defp catalog_object(pages_object_id, outline_root_ref) do
+  defp catalog_object(pages_object_id, outline_root_ref, output_intent) do
     outline_entry =
       case outline_root_ref do
         nil -> ""
         {object, generation} -> " /Outlines #{object} #{generation} R"
       end
 
-    "<< /Type /Catalog /Pages #{pages_object_id} 0 R#{outline_entry} >>"
+    "<< /Type /Catalog /Pages #{pages_object_id} 0 R#{outline_entry}#{output_intent_entry(output_intent)} >>"
+  end
+
+  defp output_intent_objects(intents, first, compress?) do
+    entries =
+      if intents.catalog,
+        do: Map.put(intents.pages, :catalog, intents.catalog),
+        else: intents.pages
+
+    {entries, {_profiles, objects, next}} =
+      Enum.map_reduce(Enum.sort(entries), {%{}, [], first}, fn {key, intent},
+                                                               {profiles, objects, next} ->
+        {id, state} =
+          case Map.fetch(profiles, intent.profile) do
+            {:ok, id} ->
+              {id, {profiles, objects, next}}
+
+            :error ->
+              body = stream_object(intent.profile, compress?, " /N #{intent.components}", 1024)
+
+              {next,
+               {Map.put(profiles, intent.profile, next), [{next, body} | objects], next + 1}}
+          end
+
+        {{key, Map.put(intent.dictionary, "DestOutputProfile", {:ref, {id, 0}})}, state}
+      end)
+
+    {Map.new(entries), Enum.reverse(objects), next}
+  end
+
+  defp output_intent_entry(intent) do
+    if intent, do: " /OutputIntents " <> IO.iodata_to_binary(serialized_value([intent])), else: ""
   end
 
   defp serialized_outline_objects(objects) do
@@ -569,7 +608,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          image_resources,
          graphics_state_resources,
          content_object_id,
-         annotation_object_ids
+         annotation_object_ids,
+         output_intent
        ) do
     {width, height} = page.size
     fonts = font_resource_dictionary(font_resources)
@@ -591,7 +631,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
       end)
 
     """
-    << /Type /Page /Parent #{pages_object_id} 0 R /MediaBox [0 0 #{format_number(width)} #{format_number(height)}]#{page_boxes} /Resources << /Font << #{fonts} >>#{xobjects}#{graphics_states}#{gradients} >> /Contents #{content_object_id} 0 R#{annotations} >>
+    << /Type /Page /Parent #{pages_object_id} 0 R /MediaBox [0 0 #{format_number(width)} #{format_number(height)}]#{page_boxes} /Resources << /Font << #{fonts} >>#{xobjects}#{graphics_states}#{gradients} >> /Contents #{content_object_id} 0 R#{annotations}#{output_intent_entry(output_intent)} >>
     """
     |> String.trim()
   end

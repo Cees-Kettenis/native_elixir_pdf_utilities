@@ -559,6 +559,23 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
         with {:ok, objects, appearances, next} <-
                PdfWriter.appearance_objects(pages, context.document.trailer["Size"], version),
              :ok <- FormValidator.capacity(context, length(objects) + extra_objects) do
+          matrices =
+            appearances
+            |> Enum.zip(pages)
+            |> Map.new(fn {{:ref, ref}, page} -> {ref, Map.get(page, :appearance_matrix)} end)
+
+          objects =
+            Enum.map(objects, fn {id, generation, body} = entry ->
+              case Map.get(matrices, {id, generation}) do
+                nil ->
+                  entry
+
+                matrix ->
+                  {:stream, dictionary, content} = body
+                  {id, generation, {:stream, Map.put(dictionary, "Matrix", matrix), content}}
+              end
+            end)
+
           {:ok, objects, appearances, next}
         end
     end

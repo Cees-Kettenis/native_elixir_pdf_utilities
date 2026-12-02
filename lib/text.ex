@@ -517,6 +517,9 @@ defmodule NativeElixirPdfUtilities.Text do
           show(state, spans, operation.decoded, page)
         end
 
+      {"BI", []} ->
+        execute_form(operation.form, break_text_join(state), spans, page)
+
       {"Do", [{:name, _name}]} ->
         state = break_text_join(state)
 
@@ -599,6 +602,8 @@ defmodule NativeElixirPdfUtilities.Text do
           adds_to_clip_path?: state.render_mode in 4..7,
           joins_previous?: join_previous?
         }
+
+        span = if state.font.vertical, do: Map.put(span, :writing_mode, 1), else: span
 
         case state.replacement do
           nil ->
@@ -844,7 +849,8 @@ defmodule NativeElixirPdfUtilities.Text do
   # The first column of the text-to-page transform gives the baseline even
   # for zero-width operands. Display coordinates already include page rotation.
   defp baseline_turn(span, rotation) do
-    [a, b | _] = span.text_matrix
+    [a, b, c, d | _] = span.text_matrix
+    {a, b} = if span[:writing_mode] == 1, do: {-c, -d}, else: {a, b}
     [xx, xy, yx, yy | _] = span.ctm
     dx = a * xx + b * yx
     dy = -(a * xy + b * yy)

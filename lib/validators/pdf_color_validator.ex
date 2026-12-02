@@ -2,8 +2,14 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Pdf.{ObjectMapping, Reader}
-  alias NativeElixirPdfUtilities.Validators.{PdfValidator, PdfVersionValidator}
+  alias NativeElixirPdfUtilities.Pdf.{InfoCodec, ObjectMapping, Reader}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    IccProfileValidator,
+    PdfValidator,
+    PdfVersionValidator,
+    ResourceBudgetValidator
+  }
 
   @type intent :: %{
           subtype: binary(),
@@ -13,6 +19,122 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
         }
   @type page_intents :: %{local: [intent()], effective: [intent()]}
   @type intents :: %{catalog: [intent()], pages: %{PdfValidator.ref() => page_intents()}}
+
+  @intent_subtypes ~w(GTS_PDFX GTS_PDFA1 ISO_PDFE1)
+  @intent_keys [
+    :icc_profile,
+    :subtype,
+    :output_condition_identifier,
+    :description,
+    :registry_name
+  ]
+
+  @doc "Prepares generated output intents against the final page count and PDF target."
+  @spec prepare_authored_intents(keyword(), non_neg_integer(), PdfVersionValidator.target()) ::
+          {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def prepare_authored_intents(options, page_count, target) do
+    document = Keyword.get(options, :output_intent)
+    pages = Keyword.get(options, :page_output_intents, %{})
+
+    cond do
+      not is_map(pages) ->
+        authored_error("page_output_intents must map one-based page numbers to output intents")
+
+      Enum.any?(Map.keys(pages), &(not is_integer(&1) or &1 < 1 or &1 > page_count)) ->
+        authored_error(
+          "page_output_intents contains a page number outside the paginated document"
+        )
+
+      true ->
+        with :ok <-
+               if(map_size(pages) > 0,
+                 do:
+                   PdfVersionValidator.require_version(
+                     target,
+                     {2, 0},
+                     "page-level output intents"
+                   ),
+                 else: :ok
+               ),
+             {:ok, catalog} <-
+               if(is_nil(document), do: {:ok, nil}, else: authored_intent(document)),
+             {:ok, pages} <- authored_page_intents(pages) do
+          {:ok, %{catalog: catalog, pages: pages}}
+        end
+    end
+  end
+
+  defp authored_page_intents(pages) do
+    Enum.reduce_while(pages, {:ok, %{}}, fn {number, value}, {:ok, prepared} ->
+      case authored_intent(value) do
+        {:ok, intent} ->
+          {:cont, {:ok, Map.put(prepared, number, intent)}}
+
+        {:error, {reason, diagnostic}} ->
+          {:halt,
+           {:error, {reason, Diagnostics.with_context(diagnostic, source: "page #{number}")}}}
+      end
+    end)
+  end
+
+  defp authored_intent(intent) do
+    intent = if Keyword.keyword?(intent), do: Map.new(intent), else: intent
+
+    case intent do
+      %{icc_profile: bytes, subtype: subtype, output_condition_identifier: identifier}
+      when is_binary(bytes) ->
+        subtype = if is_atom(subtype), do: Atom.to_string(subtype), else: subtype
+        description = intent[:description]
+        registry = intent[:registry_name]
+
+        cond do
+          Enum.any?(Map.keys(intent), &(&1 not in @intent_keys)) or
+              subtype not in @intent_subtypes ->
+            authored_error("output intent requires supported options and subtype")
+
+          not intent_text?(identifier) or (description != nil and not intent_text?(description)) or
+              (registry != nil and not intent_text?(registry)) ->
+            authored_error(
+              "output intent identifier, description and registry must be non-empty UTF-8 text"
+            )
+
+          is_nil(registry) and is_nil(description) ->
+            authored_error("a custom output condition requires a human-readable description")
+
+          true ->
+            with :ok <-
+                   ResourceBudgetValidator.reserve(
+                     :max_input_bytes,
+                     byte_size(bytes),
+                     :output_intent
+                   ),
+                 {:ok, components} <- IccProfileValidator.validate(bytes) do
+              values =
+                [
+                  {"OutputConditionIdentifier", identifier},
+                  {"Info", description},
+                  {"RegistryName", registry}
+                ]
+                |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+                |> Map.new(fn {key, text} -> {key, InfoCodec.encode_text(text)} end)
+                |> Map.put("Type", {:name, "OutputIntent"})
+                |> Map.put("S", {:name, subtype})
+
+              {:ok, %{dictionary: values, profile: bytes, components: components}}
+            end
+        end
+
+      _ ->
+        authored_error(
+          "output intent requires ICC bytes, subtype and output_condition_identifier"
+        )
+    end
+  end
+
+  defp intent_text?(value),
+    do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
+
+  defp authored_error(message), do: Diagnostics.error(:output_intent, :invalid_options, message)
 
   @doc "Resolves a source's retained page output intents and keeps their original references."
   @spec prepare_output_intents(
@@ -392,7 +514,8 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
 
   defp validate_dictionary(dictionary, document, target, opts) do
     with :ok <- validate_shading_pattern(dictionary, document, target, opts),
-         :ok <- validate_typed_state(dictionary, document, target, opts) do
+         :ok <- validate_typed_state(dictionary, document, target, opts),
+         :ok <- validate_image_measurement(dictionary, document, target, opts) do
       case Map.fetch(dictionary, "Resources") do
         {:ok, entry} ->
           # ISO 32000-1, 7.8.3: the ExtGState category maps resource names to
@@ -408,6 +531,26 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
         :error ->
           :ok
       end
+    end
+  end
+
+  defp validate_image_measurement(dictionary, document, target, opts) do
+    if Map.has_key?(dictionary, "Subtype") and
+         (Map.has_key?(dictionary, "Measure") or Map.has_key?(dictionary, "PtData")) do
+      with {:ok, {:name, "Image"}} <- PdfValidator.resolve(document, dictionary["Subtype"], opts),
+           {:ok, measure} <- PdfValidator.resolve(document, dictionary["Measure"], opts),
+           {:ok, points} <- PdfValidator.resolve(document, dictionary["PtData"], opts) do
+        case {measure, points} do
+          {nil, nil} -> :ok
+          {nil, _} -> PdfVersionValidator.require_version(target, {2, 0}, "image /PtData", opts)
+          {_, _} -> PdfVersionValidator.require_version(target, {2, 0}, "image /Measure", opts)
+        end
+      else
+        {:ok, _} -> :ok
+        {:error, _} = error -> error
+      end
+    else
+      :ok
     end
   end
 

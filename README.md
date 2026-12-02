@@ -43,7 +43,8 @@ the [scheduler, memory and cancellation limits](docs/resource-limits.md#operatio
 8. [HTML to PDF](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-compatibility.md) - renders a strict, document-oriented HTML/CSS subset to native PDF bytes, with [examples](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-examples.md) for common workflows. It supports TrueType, CFF/CFF2, WOFF/WOFF2, selected variable-font instances and static color glyphs, with cross-platform discovery of installed system fonts. The compatibility guide lists the supported print features and deferred draft syntax. Rendering after compilation does not require Chromium, wkhtmltopdf, Node, SaaS calls, or a Rust toolchain. First-party runtime code is Elixir, including CSS colors, Unicode line breaking and HTML form-value validation. SVG images use the existing Resvg converter. Local asset loading works on Windows, macOS, and Linux.
 
 9. [PDF forms](docs/pdf-forms.md) - generates named AcroForm fields from HTML by default, inspects and fills existing fields, and flattens selected fields.
-10. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
+10. [Annotations](docs/pdf-annotations.md) - lists and edits PDF notes, replies, text markup and named stamps.
+11. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
 
 HTML rendering includes native [MathML equations](docs/html-to-pdf-compatibility.md#mathml-in-html),
 with the bundled STIX Two Math font, matrices and equation fragment links.
@@ -73,6 +74,6 @@ provide a compatible build of `elixir_font_discovery` or use a glibc runtime ima
 ## License
 
 The library source is MIT licensed. Bundled DejaVu font files use the Bitstream
-Vera license; WHATWG character-reference data and Adobe glyph-name data retain
-their respective BSD 3-Clause notices. Brotli dictionary and transform data retain Google's MIT notice. See the complete
-[license texts](docs/licenses.md).
+Vera license. WHATWG character references, Adobe glyph names and Adobe CMaps
+retain their BSD 3-Clause notices. Brotli dictionary and transform data retain
+Google's MIT notice. See the complete [license texts](docs/licenses.md).
