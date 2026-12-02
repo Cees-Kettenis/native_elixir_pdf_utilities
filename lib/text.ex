@@ -44,10 +44,13 @@ defmodule NativeElixirPdfUtilities.Text do
     :render_mode
   ]
 
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
+
   @typedoc "Options for reconstructed string extraction."
-  @type extract_option :: {:layout, boolean()}
+  @type extract_option :: {:layout, boolean()} | {:password, binary()}
   @typedoc "Options for positioned span extraction."
-  @type span_option :: {:order, :source | :visual} | {:actual_text, boolean()}
+  @type span_option ::
+          {:order, :source | :visual} | {:actual_text, boolean()} | {:password, binary()}
   @typedoc "A PDF text rendering mode from 0 through 7."
   @type render_mode :: 0..7
   @typedoc "A six-value PDF affine matrix in `[a, b, c, d, e, f]` order."
@@ -156,7 +159,8 @@ defmodule NativeElixirPdfUtilities.Text do
   def extract(pdf_binary, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract, fn ->
       with {:ok, request} <- TextValidator.validate_request(pdf_binary, opts, :extract),
-           {:ok, pdf_context} <- Reader.read_validated(request.pdf),
+           {:ok, pdf_context} <- Reader.read_context(request.pdf, Map.get(request, :password)),
+           :ok <- ProtectionValidator.require_permission(pdf_context, :extract),
            {:ok, text_context} <- TextValidator.prepare(pdf_context),
            {:ok, pages} <- extract_pages(text_context, true) do
         visible_pages =
@@ -205,7 +209,8 @@ defmodule NativeElixirPdfUtilities.Text do
   def extract_spans(pdf_binary, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract_spans, fn ->
       with {:ok, request} <- TextValidator.validate_request(pdf_binary, opts, :extract_spans),
-           {:ok, pdf_context} <- Reader.read_validated(request.pdf),
+           {:ok, pdf_context} <- Reader.read_context(request.pdf, Map.get(request, :password)),
+           :ok <- ProtectionValidator.require_permission(pdf_context, :extract),
            {:ok, spans} <- extract_context_spans(pdf_context, request.options) do
         {:ok, spans}
       else

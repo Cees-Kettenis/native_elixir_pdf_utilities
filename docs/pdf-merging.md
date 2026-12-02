@@ -57,14 +57,18 @@ different output intents, PDF 2.0 can carry them on individual pages. PDF 2.0
 also requires usable appearances for most annotation types. The merge returns
 a version diagnostic if it cannot preserve the retained result.
 
-Merging can retain unused source objects,
-so it is not a way to remove confidential content. Rebuilding changes the
-bytes covered by any original document signature.
+For a protected input, pass `{pdf, password: owner_password}` in the input list
+and supply explicit `encryption:` for the output. Plain binaries can appear in
+the same input list. See [document protection](pdf-reader.md#document-protection)
+for output settings.
+
+Merging can retain unused source objects. Use a dedicated redaction workflow
+to remove confidential content. Signed inputs return a diagnostic.
 
 ## Errors and limits
 
-An empty list returns `:empty_pdf_list`. Encrypted, malformed, or unsupported
-inputs return a [diagnostic](diagnostics.md). Reader and preparation failures
+An empty list returns `:empty_pdf_list`. Malformed or unsupported inputs and
+failed authentication return a [diagnostic](diagnostics.md). Reader and preparation failures
 retain their original reason, stage, and message, with `:operation` set to
 `:merge`. If the failure has no source, `:source` identifies the one-based input,
 such as `"merge input 2"`. No partial merged PDF is returned.

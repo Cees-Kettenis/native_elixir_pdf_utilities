@@ -13,7 +13,7 @@ defmodule NativeElixirPdfUtilities.Info do
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.InfoValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
-  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Validators.{PdfVersionValidator, ProtectionValidator}
 
   @typedoc "Common fields from the active PDF information dictionary."
   @type info :: InfoValidator.info()
@@ -39,11 +39,12 @@ defmodule NativeElixirPdfUtilities.Info do
   to `NaiveDateTime`; timezone suffixes are validated while the written
   wall-clock value is retained.
   """
-  @spec get(binary()) ::
+  @spec get(binary(), keyword()) ::
           {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def get(pdf) do
+  def get(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :get_info, fn ->
-      with {:ok, context} <- read_context(pdf, :get_info),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:get_info),
+           {:ok, context} <- read_context(pdf, :get_info, opts[:password]),
            {:ok, info} <- InfoValidator.prepare_info(context) |> own_error(:get_info) do
         {:ok, info}
       end
@@ -51,11 +52,12 @@ defmodule NativeElixirPdfUtilities.Info do
   end
 
   @doc "Returns the effective version declared by the PDF header and active catalog."
-  @spec version(binary()) ::
+  @spec version(binary(), keyword()) ::
           {:ok, String.t()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def version(pdf) do
+  def version(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :version, fn ->
-      with {:ok, context} <- read_context(pdf, :version) do
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:version),
+           {:ok, context} <- read_context(pdf, :version, opts[:password]) do
         {:ok, PdfVersionValidator.format(context.declaration.version)}
       end
     end)
@@ -83,7 +85,7 @@ defmodule NativeElixirPdfUtilities.Info do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_info, fn ->
       with {:ok, target} <- IncrementalValidator.target(opts) |> own_error(:put_info),
            {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
-           {:ok, context} <- read_context(pdf, :put_info) do
+           {:ok, context} <- read_context(pdf, :put_info, opts[:password]) do
         write_metadata(context, patch, target) |> own_error(:put_info)
       end
     end)
@@ -102,11 +104,12 @@ defmodule NativeElixirPdfUtilities.Info do
   @doc """
   Returns the validated number of pages in a PDF.
   """
-  @spec page_count(binary()) ::
+  @spec page_count(binary(), keyword()) ::
           {:ok, non_neg_integer()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def page_count(pdf) do
+  def page_count(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :page_count, fn ->
-      with {:ok, context} <- read_context(pdf, :page_count) do
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:page_count),
+           {:ok, context} <- read_context(pdf, :page_count, opts[:password]) do
         {:ok, length(context.pages)}
       end
     end)
@@ -119,11 +122,12 @@ defmodule NativeElixirPdfUtilities.Info do
   reflect page rotation. MediaBox coordinates remain in default user-space
   units. Page numbers begin at one.
   """
-  @spec page_sizes(binary()) ::
+  @spec page_sizes(binary(), keyword()) ::
           {:ok, [page_size()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def page_sizes(pdf) do
+  def page_sizes(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :page_sizes, fn ->
-      with {:ok, context} <- read_context(pdf, :page_sizes),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:page_sizes),
+           {:ok, context} <- read_context(pdf, :page_sizes, opts[:password]),
            {:ok, sizes} <- InfoValidator.prepare_page_sizes(context) |> own_error(:page_sizes) do
         {:ok, sizes}
       end
@@ -147,8 +151,8 @@ defmodule NativeElixirPdfUtilities.Info do
     end)
   end
 
-  defp read_context(pdf, operation) do
-    case Reader.read_validated(pdf) |> own_error(operation) do
+  defp read_context(pdf, operation, password) do
+    case Reader.read_context(pdf, password) |> own_error(operation) do
       {:ok, context} -> {:ok, context}
       {:error, _} = reader_error -> reader_error
     end

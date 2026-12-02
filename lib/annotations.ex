@@ -12,7 +12,7 @@ defmodule NativeElixirPdfUtilities.Annotations do
   alias NativeElixirPdfUtilities.Validators.{
     AnnotationEditValidator,
     IncrementalValidator,
-    ModificationValidator
+    ProtectionValidator
   }
 
   @type annotation_reference :: {:ref, {pos_integer(), non_neg_integer()}}
@@ -28,8 +28,21 @@ defmodule NativeElixirPdfUtilities.Annotations do
   @spec list(binary(), keyword()) :: result([map()])
   def list(pdf, opts \\ []) do
     run(:list, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
-           do: AnnotationEditValidator.list(context, opts)
+      with true <- Keyword.keyword?(opts),
+           {:ok, input} <- ProtectionValidator.input_options(Keyword.take(opts, [:password])),
+           {:ok, context} <- Reader.read_context(pdf, input[:password]) do
+        AnnotationEditValidator.list(context, Keyword.delete(opts, :password))
+      else
+        false ->
+          Diagnostics.error(
+            :options,
+            :invalid_options,
+            "annotation options must be a keyword list"
+          )
+
+        error ->
+          error
+      end
     end)
   end
 
@@ -69,10 +82,9 @@ defmodule NativeElixirPdfUtilities.Annotations do
   defp edit(pdf, operation, opts, prepare) do
     run(operation, fn ->
       with {:ok, target} <- IncrementalValidator.target(opts),
-           {:ok, context} <- Reader.read_validated(pdf),
-           :ok <- ModificationValidator.validate(context),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, objects} <- prepare.(context) do
-        IncrementalWriter.write(context, objects, target)
+        IncrementalWriter.write(Map.put(context, :protection_edit, :annotate), objects, target)
       end
     end)
   end

@@ -7,18 +7,21 @@ defmodule NativeElixirPdfUtilities.Forms do
   Set `appearance: :source` to use validated embedded HTML editor fonts and style
   when available.
   Flattening removes active interactivity, not historical data or revisions.
-  XFA and changes to signed documents are unsupported.
+  Existing PDFs accept `password:`. Certified PDFs permit incremental fills
+  where DocMDP, FieldMDP, and password permissions allow them. XFA is unsupported.
   """
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.{FormWriter, IncrementalWriter, Reader}
-  alias NativeElixirPdfUtilities.Validators.FormValidator
+  alias NativeElixirPdfUtilities.Validators.{FormValidator, ProtectionValidator}
 
   @doc "Returns field names, types, values, choices, read-only flags and widget page rectangles."
-  @spec fields(binary()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def fields(pdf) do
+  @spec fields(binary(), keyword()) ::
+          {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def fields(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :fields, fn ->
       result =
-        with {:ok, context} <- Reader.read_validated(pdf),
+        with {:ok, opts} <- ProtectionValidator.input_options(opts),
+             {:ok, context} <- Reader.read_context(pdf, opts[:password]),
              {:ok, form} <- FormValidator.inspect_document(context) do
           {:ok,
            Enum.map(form.fields, fn field ->
@@ -55,7 +58,16 @@ defmodule NativeElixirPdfUtilities.Forms do
       result =
         with {:ok, opts, target} <- FormValidator.options(opts, :fill),
              {:ok, values} <- FormValidator.prepare_values(values),
-             {:ok, context} <- Reader.read_validated(pdf),
+             {:ok, context} <- Reader.read_context(pdf, Map.get(opts, :password)),
+             context =
+               Map.put(
+                 context,
+                 :protection_edit,
+                 if(Map.get(opts, :flatten, false),
+                   do: :modify,
+                   else: {:fill_forms, Map.keys(values)}
+                 )
+               ),
              {:ok, form} <- FormValidator.inspect_document(context),
              {:ok, fields} <- FormValidator.prepare_write(context, form, values, opts, :fill) do
           case fields do
@@ -68,8 +80,9 @@ defmodule NativeElixirPdfUtilities.Forms do
                   do:
                     flatten_fields(
                       updated,
-                      [fields: Map.keys(values)] ++ Map.to_list(Map.take(opts, [:pdf_version])),
-                      &Reader.read_admitted/1
+                      [fields: Map.keys(values)] ++
+                        Map.to_list(Map.take(opts, [:pdf_version, :password])),
+                      &Reader.read_admitted/2
                     ),
                   else: {:ok, updated}
               end
@@ -93,13 +106,13 @@ defmodule NativeElixirPdfUtilities.Forms do
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def flatten(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :flatten, fn ->
-      own_error(flatten_fields(pdf, opts, &Reader.read_validated/1), :flatten)
+      own_error(flatten_fields(pdf, opts, &Reader.read_context/2), :flatten)
     end)
   end
 
   defp flatten_fields(pdf, opts, read) do
     with {:ok, opts, target} <- FormValidator.options(opts, :flatten),
-         {:ok, context} <- read.(pdf),
+         {:ok, context} <- read.(pdf, Map.get(opts, :password)),
          {:ok, form} <- FormValidator.inspect_document(context),
          {:ok, fields} <- FormValidator.prepare_write(context, form, %{}, opts, :flatten),
          {:ok, placements} <- FormValidator.prepare_flatten(context, fields, form) do

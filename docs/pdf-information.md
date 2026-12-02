@@ -109,8 +109,9 @@ Dimensions use the MediaBox, not the visible CropBox. For placing stamps, see
 {:ok, encrypted?} = Info.encrypted?(pdf)
 ```
 
-This checks encryption without decrypting the document. Other information
-operations require an unencrypted PDF.
+This checks encryption without decrypting the document. Pass `password:` to
+other information operations when opening a protected PDF. Metadata updates
+require permission to modify the document.
 
 Failures return the shared [diagnostic tuple](diagnostics.md). See
 [PDF input support](pdf-reader.md#supported-inputs) and

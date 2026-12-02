@@ -98,8 +98,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   def options(opts, operation) do
     allowed =
       if operation == :fill,
-        do: [:flatten, :appearance, :pdf_version],
-        else: [:fields, :pdf_version]
+        do: [:flatten, :appearance, :pdf_version, :password],
+        else: [:fields, :pdf_version, :password]
 
     with :ok <- validate_options(opts, operation, allowed),
          {:ok, target} <- IncrementalValidator.target(Keyword.take(opts, [:pdf_version])) do

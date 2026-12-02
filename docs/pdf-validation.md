@@ -35,7 +35,8 @@ intend to use and handle its result.
 | Input or processing limits exceeded | `:resource_limit_exceeded` |
 
 Failures include a [diagnostic](diagnostics.md) explaining the problem. The
-library does not repair damaged PDFs or decrypt them. To check encryption
+library does not repair damaged PDFs. For authenticated reading, see
+[document protection](pdf-reader.md#document-protection). To check encryption
 without loading encrypted content, use [Info.encrypted?/1](pdf-information.md#encryption-status).
 
 See [PDF reader](pdf-reader.md) for object inspection and supported structures,

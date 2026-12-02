@@ -17,13 +17,26 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
   @type request :: PdfVersionValidator.target() | nil
   @identifier_bytes 16
 
-  @doc "Validates version-only options and distinguishes omission from an explicit target."
+  @doc "Validates revision options and distinguishes omission from an explicit version target."
   @spec target(term()) :: {:ok, request()} | {:error, Diagnostics.detailed_error()}
   def target(options) do
-    case options do
-      [] -> {:ok, nil}
-      [pdf_version: _] -> PdfVersionValidator.target(options)
-      _ -> Diagnostics.error(:options, :invalid_options, "expected only the pdf_version option")
+    if Keyword.keyword?(options) and
+         Enum.all?(Keyword.keys(options), &(&1 in [:pdf_version, :password])) and
+         length(options) == length(Enum.uniq(Keyword.keys(options))) do
+      with :ok <-
+             NativeElixirPdfUtilities.Validators.ProtectionValidator.validate_password(
+               options[:password]
+             ) do
+        if Keyword.has_key?(options, :pdf_version),
+          do: PdfVersionValidator.target(options),
+          else: {:ok, nil}
+      end
+    else
+      Diagnostics.error(
+        :options,
+        :invalid_options,
+        "expected unique pdf_version and password options"
+      )
     end
   end
 

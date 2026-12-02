@@ -94,7 +94,9 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
       {pdf, opts, :extract} when is_binary(pdf) and is_list(opts) ->
         case Keyword.keyword?(opts) do
           true ->
-            unknown = opts |> Keyword.keys() |> Enum.reject(&(&1 == :layout)) |> Enum.uniq()
+            unknown =
+              opts |> Keyword.keys() |> Enum.reject(&(&1 in [:layout, :password])) |> Enum.uniq()
+
             layout = Keyword.get(opts, :layout, true)
 
             cond do
@@ -112,7 +114,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
                 )
 
               true ->
-                {:ok, %{pdf: pdf, options: %{layout: layout}}}
+                {:ok, put_password(%{pdf: pdf, options: %{layout: layout}}, opts)}
             end
 
           false ->
@@ -127,7 +129,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
             unknown =
               opts
               |> Keyword.keys()
-              |> Enum.reject(&(&1 in [:order, :actual_text]))
+              |> Enum.reject(&(&1 in [:order, :actual_text, :password]))
               |> Enum.uniq()
 
             order = Keyword.get(opts, :order, :source)
@@ -153,7 +155,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
                 )
 
               true ->
-                {:ok, %{pdf: pdf, options: %{order: order, actual_text: actual_text}}}
+                {:ok,
+                 put_password(
+                   %{pdf: pdf, options: %{order: order, actual_text: actual_text}},
+                   opts
+                 )}
             end
 
           false ->
@@ -405,6 +411,12 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def instructions(content, page_number, preparation) do
     parse_instructions(content, page_number, preparation, nil)
+  end
+
+  defp put_password(request, opts) do
+    if Keyword.has_key?(opts, :password),
+      do: Map.put(request, :password, opts[:password]),
+      else: request
   end
 
   defp parse_instructions(content, page_number, preparation, resource_scope) do

@@ -143,8 +143,9 @@ spaces resolve in the active page or Form XObject resources. Other filters
 and unresolved sample geometry need an explicit inline image length. An `ActualText` replacement
 for an inline image carries `image_resource: "inline"`.
 
-Unsupported font encodings, unresolvable inline image boundaries, and
-encrypted PDFs return a [diagnostic tuple](diagnostics.md).
+Pass `password:` to extract text from a protected PDF. A user password requires
+extraction permission. Unsupported font encodings, unresolvable inline image
+boundaries, and failed authentication return a [diagnostic tuple](diagnostics.md).
 
 Explicit ToUnicode mappings take precedence over glyph names. Without one,
 simple-font extraction uses known glyph mappings and Adobe's `uni`/`u` naming

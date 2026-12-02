@@ -573,7 +573,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           required(:declaration) => PdfVersionValidator.declaration(),
           required(:catalog_ref) => ref() | nil,
           required(:page_tree_ref) => ref(),
-          required(:pages) => [page_context()]
+          required(:pages) => [page_context()],
+          optional(:protection) => map(),
+          optional(:protection_edit) => :modify | :annotate | {:fill_forms, [binary()]}
         }
 
   @typedoc "A structurally validated indirect stream."

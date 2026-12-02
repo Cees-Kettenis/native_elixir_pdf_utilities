@@ -124,6 +124,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:metadata, pdf_metadata()}
           | {:outlines, outlines()}
           | {:pdf_version, 1 | 2}
+          | {:encryption, keyword() | map()}
           | {:output_intent, map() | keyword()}
           | {:page_output_intents, %{pos_integer() => map() | keyword()}}
           | {:page_furniture, page_furniture() | false | nil}
@@ -364,13 +365,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
             image_budget,
             fn _context ->
               NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.with_document(fn ->
-                with {:ok, prepared} <-
+                with {:ok, encryption} <-
+                       NativeElixirPdfUtilities.Validators.ProtectionValidator.output_options(
+                         opts[:encryption]
+                       ),
+                     {:ok, prepared} <-
                        NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.prepare_source(
                          html,
                          opts,
                          image_budget
                        ),
-                     {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options) do
+                     {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options),
+                     {:ok, pdf_binary} <-
+                       NativeElixirPdfUtilities.Pdf.ProtectionWriter.write(
+                         pdf_binary,
+                         if(encryption, do: {:new, encryption})
+                       ) do
                   {:ok, pdf_binary}
                 end
               end)

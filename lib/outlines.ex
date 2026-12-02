@@ -16,6 +16,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
 
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
+
   @typedoc "A supported PDF destination view."
   @type view :: OutlineValidator.view()
   @typedoc "A normalized outline item returned by this module."
@@ -50,11 +52,12 @@ defmodule NativeElixirPdfUtilities.Outlines do
   Unsupported actions are returned as destinationless items rather than being
   executed or copied.
   """
-  @spec get(binary()) ::
+  @spec get(binary(), keyword()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def get(pdf) do
+  def get(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :get_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, items} <- OutlineValidator.extract(context) do
         {:ok, items}
       else
@@ -80,7 +83,7 @@ defmodule NativeElixirPdfUtilities.Outlines do
   def put(pdf, items, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_outlines, fn ->
       with {:ok, target} <- IncrementalValidator.target(opts),
-           {:ok, context} <- Reader.read_validated(pdf),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, updated} <- write_items(context, items, target) do
         {:ok, updated}
       else
@@ -96,11 +99,12 @@ defmodule NativeElixirPdfUtilities.Outlines do
   painted, extractable text and relative font sizes to guess headings. This is
   deliberately best-effort and may require caller adjustment before `put/2`.
   """
-  @spec detect(binary()) ::
+  @spec detect(binary(), keyword()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def detect(pdf) do
+  def detect(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :detect_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, items} <- detect_items(context) do
         {:ok, items}
       else
@@ -120,7 +124,7 @@ defmodule NativeElixirPdfUtilities.Outlines do
   def automatic(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :automatic_outlines, fn ->
       with {:ok, target} <- IncrementalValidator.target(opts),
-           {:ok, context} <- Reader.read_validated(pdf),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            :ok <-
              if(target == {2, 0} and context.declaration.version < target,
                do: OutlineValidator.validate_pdf20_upgrade(context.document, context.catalog),
@@ -138,7 +142,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   defp detect_items(context) do
     case OutlineValidator.extract(context) do
       {:ok, []} ->
-        with {:ok, document} <-
+        with :ok <- ProtectionValidator.require_permission(context, :extract),
+             {:ok, document} <-
                NativeElixirPdfUtilities.Text.extract_context_spans(context, %{
                  order: :visual,
                  actual_text: false

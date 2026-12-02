@@ -8,14 +8,15 @@ defmodule NativeElixirPdfUtilities.Attachments do
   """
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.{AttachmentWriter, IncrementalWriter, Reader}
-  alias NativeElixirPdfUtilities.Validators.AttachmentValidator
+  alias NativeElixirPdfUtilities.Validators.{AttachmentValidator, ProtectionValidator}
 
   @doc "Lists embedded filenames, descriptions, MIME types and declared byte sizes without extracting files."
-  @spec list(binary()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def list(pdf) do
+  @spec list(binary(), keyword()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def list(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :list, fn ->
       result =
-        with {:ok, context} <- Reader.read_validated(pdf),
+        with {:ok, opts} <- ProtectionValidator.input_options(opts),
+             {:ok, context} <- Reader.read_context(pdf, opts[:password]),
              {:ok, existing} <- AttachmentValidator.inspect_document(context) do
           {:ok,
            Enum.map(
@@ -36,11 +37,14 @@ defmodule NativeElixirPdfUtilities.Attachments do
   end
 
   @doc "Returns decoded embedded bytes for a unique filename listed by list/1."
-  @spec extract(binary(), String.t()) :: {:ok, binary()} | {:error, Diagnostics.detailed_error()}
-  def extract(pdf, filename) do
+  @spec extract(binary(), String.t(), keyword()) ::
+          {:ok, binary()} | {:error, Diagnostics.detailed_error()}
+  def extract(pdf, filename, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract, fn ->
       result =
-        with {:ok, context} <- Reader.read_validated(pdf),
+        with {:ok, opts} <- ProtectionValidator.input_options(opts),
+             {:ok, context} <- Reader.read_context(pdf, opts[:password]),
+             :ok <- ProtectionValidator.require_permission(context, :extract),
              {:ok, existing} <- AttachmentValidator.inspect_document(context) do
           case existing.files
                |> Enum.filter(&(&1.filename == filename))
@@ -85,7 +89,7 @@ defmodule NativeElixirPdfUtilities.Attachments do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :embed, fn ->
       result =
         with {:ok, attachments, target} <- AttachmentValidator.prepare(attachments, opts, pdf),
-             {:ok, context} <- Reader.read_admitted(pdf),
+             {:ok, context} <- Reader.read_admitted(pdf, opts[:password]),
              {:ok, existing} <- AttachmentValidator.inspect_document(context),
              :ok <- AttachmentValidator.prepare_write(context, existing, attachments) do
           case attachments do

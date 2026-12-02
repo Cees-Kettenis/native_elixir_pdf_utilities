@@ -110,8 +110,13 @@ page reference.
 ## Preservation and limits
 
 Stamping appends a revision and preserves the target's original content,
-metadata, bookmarks, and form configuration. Existing signatures may not cover
-the new content. Stamping is not redaction.
+metadata, bookmarks, and form configuration. Signed targets return a diagnostic.
+Stamping is not redaction.
+
+Pass `password:` for a protected target and `overlay_password:` for protected
+overlay artwork. A user password requires permission to modify the target
+and permission to extract from the overlay. Supported edits preserve the
+target's protection. See [document protection](pdf-reader.md#document-protection).
 
 Stamp operations default to effective PDF 1.7. Pass `pdf_version: 2` to
 write a PDF 2.0 revision. A target below the source's effective version returns

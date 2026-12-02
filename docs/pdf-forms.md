@@ -219,14 +219,25 @@ the updated PDF must also have usable appearances for retained annotations that
 require them. Fill every field that needs a replacement appearance in the same
 call when upgrading an older form with missing widget appearances.
 
+## Document protection
+
+Pass `password:` to inspect or edit a protected form. User-password access
+requires permission to fill fields, or permission to modify the document for
+flattening. Supported edits preserve the source protection.
+
+An effective permission level of 2 or 3 allows supported incremental fills of
+unlocked fields. The strictest level from DocMDP and signed signature field
+locks applies. FieldMDP locks apply even with the owner password. The filled
+result retains the original signed bytes. See [document protection](pdf-reader.md#document-protection).
+
 ## Unsupported structures
 
 | Input | Result |
 | --- | --- |
-| XFA, pushbuttons, signatures, rich-text fields, comb fields with incompatible flags | Unsupported |
+| XFA, pushbuttons, filling signature fields, rich-text fields, comb fields with incompatible flags | Unsupported |
 | Field or widget actions, widget rotation outside integer multiples of 90 degrees | Unsupported |
-| Signed PDFs or signature permissions | Changes rejected |
-| Encrypted PDFs | Rejected by the reader |
+| Signed PDF without compatible edit permissions | Diagnostic error |
+| Protected PDF without applicable authentication or permissions | Diagnostic error |
 | Malformed trees, ambiguous names, widgets without a unique page | Diagnostic error |
 | Selected field/widget `/A` or `/AA` actions | Rejected, including indirect actions and chains |
 

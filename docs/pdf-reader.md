@@ -47,6 +47,8 @@ use [Info.page_sizes/1](pdf-information.md#page-count-and-geometry).
 `:catalog_ref`, `:declaration`, `:page_tree_ref`, and `:pages`. The declaration
 records the effective version and well-formed extensions. Its page entries
 also expose the page dictionary, CropBox, and inherited values.
+Pass `password:` to `read_validated/2` for protected documents. The same
+extraction permission governs both reader interfaces.
 
 ## Streams
 
@@ -66,18 +68,59 @@ another document operation shares that operation's allowance.
 
 The reader supports classic cross-reference tables, cross-reference streams,
 object streams, hybrid files, and incremental revisions. It reads the active
-revision, not the full edit history. Encrypted documents are rejected.
+revision. For password-protected input, pass `password:` to `Reader.read/2`.
+User-password access needs the extraction permission to return resolved objects.
 
 An unknown cross-reference stream entry resolves to `nil` and shadows any
 older entry for the same object. If a required object resolves to `nil`, the
 reader reports the missing structure. Operations that cannot preserve an
 unknown extension's effect return `:unsupported_pdf_feature`.
 
-Object zero must be a free entry with generation 65535. A qpdf 12.4.2
-object-stream export can use generation zero when there are no deleted objects.
-Reading that file returns `:invalid_pdf_input` at stage `:xref`. To export with
-a classic cross-reference table, use `qpdf --object-streams=disable input.pdf output.pdf`.
+Object zero is the free-list head. The reader also accepts the narrow free
+record written by qpdf 12.4.2 when all live generations fit in one byte.
 See [qpdf’s cross-reference stream documentation](https://qpdf.readthedocs.io/en/stable/object-streams.html#cross-reference-stream-data).
+
+## Document protection
+
+The standard password handler supports RC4 revisions 2 and 3, revision 4
+including AES-128, and AES-256 revisions 5 and 6. Revision 5 is read-only.
+Omitting `password:` tries the empty user password. Authentication failures
+return `:encrypted_pdf` without including credentials.
+
+```elixir
+{:ok, text} = NativeElixirPdfUtilities.Text.extract(pdf, password: user_password)
+
+{:ok, encrypted_pdf} =
+  NativeElixirPdfUtilities.HtmlToPdf.render("<p>Report</p>",
+    pdf_version: 2,
+    encryption: [
+      owner_password: owner_password,
+      user_password: user_password,
+      permissions: [:extract, :fill_forms]
+    ]
+  )
+```
+
+New encryption uses AES-128 revision 4 in PDF 1.7 and AES-256 revision 6 in
+PDF 2.0. Supply a distinct, non-empty owner password. The user password
+defaults to the empty string. Omitting `permissions:` allows all operations.
+An explicit list can include `:print`, `:modify`, `:extract`, `:annotate`,
+`:fill_forms`, and `:assemble`. Use `encrypt_metadata: false` to leave document
+metadata streams readable without a password.
+
+Single-source edits and rebuilds preserve compatible protection. Rebuilds can
+replace it using explicit `encryption:` and the source owner password. Merging
+protected inputs requires explicit output encryption and an owner password
+for each protected input. A user password allows only operations permitted
+by the source. An owner password removes password restrictions.
+
+Certified files allow supported incremental fills under effective permission
+level 2 or 3, and supported annotation edits under level 3, subject to
+FieldMDP locks. The strictest level from DocMDP and signed signature field
+locks applies. Allowed edits append to the original signed bytes. Rebuilds and
+catalog upgrades of signed PDFs return a diagnostic. Permission checks use the
+signed revision’s structure. Cryptographic signature verification is a
+separate feature.
 
 See [Checking a PDF](pdf-validation.md), [Diagnostics](diagnostics.md), and
 [Resource limits](resource-limits.md) for failure handling.

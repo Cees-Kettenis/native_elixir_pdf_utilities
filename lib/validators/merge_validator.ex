@@ -54,7 +54,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   Validates the public merge input boundary.
   """
   @spec validate_inputs(term()) ::
-          {:ok, [binary()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+          {:ok, [binary() | {binary(), keyword()}]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def validate_inputs(inputs) do
     result =
       case NativeElixirPdfUtilities.Validators.CollectionValidator.bounded_length(
@@ -74,6 +74,12 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
             )
 
           Enum.reduce_while(inputs, {:ok, 0}, fn input, {:ok, aggregate_bytes} ->
+            input =
+              case input do
+                {pdf, [password: password]} when is_binary(password) -> pdf
+                input -> input
+              end
+
             cond do
               not is_binary(input) ->
                 {:halt, :invalid}
@@ -119,9 +125,13 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   def prepare(pdf_context, selection \\ :all) do
     case pdf_context do
       %{document: document, pages: pages} ->
+        encryption_reference = get_in(document, [:trailer, "Encrypt"])
+
         objects =
           document.objects
-          |> Enum.reject(fn {_ref, object} -> structural_reader_object?(object.value) end)
+          |> Enum.reject(fn {ref, object} ->
+            structural_reader_object?(object.value) or {:ref, ref} == encryption_reference
+          end)
           |> Enum.map(fn {{object, generation}, parsed} ->
             %{obj: object, gen: generation, tokens: parsed.tokens, value: parsed.value}
           end)

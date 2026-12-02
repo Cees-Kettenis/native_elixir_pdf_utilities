@@ -4,15 +4,17 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
 
   The reader resolves direct and compressed objects, validates the final xref
   pointer, decodes the standard non-encryption stream filters, and walks the
-  page tree with inherited resources. It intentionally does not decrypt PDFs.
+  page tree with inherited resources. Password authentication is shared by PDF operations.
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
+  alias NativeElixirPdfUtilities.Pdf.EncryptedObjects
   alias NativeElixirPdfUtilities.Tokenizer
   alias NativeElixirPdfUtilities.Validators.FlateValidator
   alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
   import Bitwise
 
   # The 256-byte alphabet is fixed by LZW, not a configurable resource ceiling.
@@ -55,17 +57,22 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   @type error_reason ::
           :operation_worker_failed
           | :encrypted_pdf
+          | :invalid_options
           | :invalid_pdf_input
           | :unsupported_pdf_feature
           | :resource_limit_exceeded
 
   @doc """
   Parses a PDF binary into a resolver document.
+
+  Supply `password:` for protected PDFs. User-password access requires the
+  extraction permission because this API returns the resolved document objects.
   """
-  @spec read(binary()) :: {:ok, document()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def read(pdf) do
+  @spec read(binary(), keyword()) ::
+          {:ok, document()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def read(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :read, fn ->
-      with {:ok, context} <- read_validated(pdf) do
+      with {:ok, context} <- read_validated(pdf, opts) do
         {:ok, context.document}
       end
     end)
@@ -137,34 +144,50 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
 
   PDF-consuming operations can use this function to retain the shared catalog,
   page-tree, reference, and inherited-value work performed for `read/1`.
+  It accepts the same `password:` option and requires extraction permission.
   """
-  @spec read_validated(binary()) ::
+  @spec read_validated(binary(), keyword()) ::
           {:ok, PdfValidator.context()}
           | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def read_validated(pdf), do: read_validated(pdf, :new, false)
+  def read_validated(pdf, opts \\ []) do
+    with {:ok, opts} <- ProtectionValidator.input_options(opts),
+         {:ok, context} <- read_context(pdf, opts[:password]),
+         :ok <- ProtectionValidator.require_permission(context, :extract) do
+      {:ok, Map.delete(context, :protection)}
+    end
+  end
 
   @doc false
-  @spec read_admitted(binary()) ::
+  @spec read_context(binary(), binary() | nil) ::
           {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def read_admitted(pdf), do: read_validated(pdf, :admitted, false)
+  def read_context(pdf, password), do: read_validated(pdf, :new, false, password)
 
   @doc false
-  @spec read_for_import(binary(), :new | :admitted) ::
+  @spec read_admitted(binary(), binary() | nil) ::
           {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def read_for_import(pdf, admission \\ :new), do: read_validated(pdf, admission, true)
+  def read_admitted(pdf, password \\ nil), do: read_validated(pdf, :admitted, false, password)
 
-  defp read_validated(pdf, admission, import?) do
+  @doc false
+  @spec read_for_import(binary(), :new | :admitted, binary() | nil) ::
+          {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def read_for_import(pdf, admission, password),
+    do: read_validated(pdf, admission, true, password)
+
+  @doc false
+  @spec signing_revision(binary(), map() | nil) ::
+          {:ok, PdfValidator.context()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def signing_revision(pdf, protection) do
+    read_validated(pdf, :admitted, false, {:authenticated, protection})
+  end
+
+  defp read_validated(pdf, admission, import?, password) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :read, fn ->
       PdfValidator.with_reader_budget(fn ->
-        with {:ok, probe} <- probe(pdf, admission),
-             :ok <-
-               PdfValidator.validate_unencrypted(probe.trailer,
-                 operation: :read,
-                 module: __MODULE__
-               ),
+        with :ok <- validate_authentication(password),
+             {:ok, probe} <- probe(pdf, admission),
              xref = probe.xref,
              trailer = probe.trailer,
-             {:ok, objects} <- load_objects(pdf, xref),
+             {:ok, objects, protection} <- load_payload(pdf, probe, password),
              objects =
                if(import?,
                  do: OptionalContentValidator.import_objects(objects, xref, trailer),
@@ -182,13 +205,21 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
                  },
                  operation: :read,
                  module: __MODULE__
-               ) do
-          {:ok, context}
+               ),
+             :ok <- ProtectionValidator.source_version(context.declaration, protection) do
+          {:ok, if(protection, do: Map.put(context, :protection, protection), else: context)}
         else
           {:error, {_reason, _diagnostic}} = reader_error -> reader_error
         end
       end)
     end)
+  end
+
+  defp validate_authentication(authentication) do
+    case authentication do
+      {:authenticated, _} -> :ok
+      password -> ProtectionValidator.validate_password(password)
+    end
   end
 
   @doc false
@@ -701,8 +732,15 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
         record = binary_part(data, row * row_width, row_width)
 
         case xref_stream_entry(record, type_width, field_width, generation_width) do
-          {:ok, entry} -> {:cont, {:ok, Map.put(entries, object, entry)}}
-          {:error, _} = entry_error -> {:halt, entry_error}
+          {:ok, {:free, 0, 0}} when object == 0 and generation_width == 1 ->
+            # qpdf uses a one-byte generation field when every live generation fits.
+            {:cont, {:ok, Map.put(entries, 0, {:free, 0, 65_535})}}
+
+          {:ok, entry} ->
+            {:cont, {:ok, Map.put(entries, object, entry)}}
+
+          {:error, _} = entry_error ->
+            {:halt, entry_error}
         end
       end)
     else
@@ -888,16 +926,67 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
     end
   end
 
-  defp load_objects(pdf, xref) do
-    uncompressed =
-      xref
-      |> Enum.flat_map(fn
-        {object, {:uncompressed, offset, generation}} -> [{offset, object, generation}]
-        _ -> []
-      end)
-      |> Enum.sort()
+  defp load_payload(pdf, probe, password) do
+    if probe.encrypted? do
+      load_encrypted_objects(pdf, probe.xref, probe.trailer, password)
+    else
+      case password do
+        {:authenticated, security} when not is_nil(security) ->
+          error(:encryption, :invalid_pdf_input, "signed revision has different protection")
 
-    with {:ok, objects} <- load_uncompressed_objects(pdf, uncompressed, %{}),
+        _ ->
+          with {:ok, objects} <- load_objects(pdf, probe.xref), do: {:ok, objects, nil}
+      end
+    end
+  end
+
+  defp load_encrypted_objects(pdf, xref, trailer, password) do
+    object_stream? = &match?(%{value: %{"Type" => {:name, "ObjStm"}}}, &1)
+
+    with {:ok, objects} <- load_uncompressed_objects(pdf, uncompressed_entries(xref), %{}),
+         {:ok, security} <- authenticate(trailer, objects, password),
+         {:ok, objects} <- materialize_indirect_streams(pdf, objects, object_stream?),
+         {:ok, objects, security} <- EncryptedObjects.decrypt(objects, security, object_stream?),
+         {:ok, objects} <- load_compressed_objects(xref, objects),
+         {:ok, objects} <- materialize_indirect_streams(pdf, objects, fn _ -> true end) do
+      security = document_metadata_protection(security, trailer, objects)
+
+      EncryptedObjects.decrypt(objects, security, fn object ->
+        not is_nil(object.offset) and not object_stream?.(object)
+      end)
+    end
+  end
+
+  defp document_metadata_protection(security, trailer, objects) do
+    {:ref, root} = trailer["Root"]
+
+    case Map.get(objects, root) do
+      %{value: %{"Metadata" => metadata}} ->
+        EncryptedObjects.with_metadata_ref(security, metadata)
+
+      _ ->
+        EncryptedObjects.with_metadata_ref(security, nil)
+    end
+  end
+
+  defp authenticate(trailer, objects, authentication) do
+    case authentication do
+      {:authenticated, security} -> ProtectionValidator.resume(trailer, objects, security)
+      password -> ProtectionValidator.authenticate(trailer, objects, password)
+    end
+  end
+
+  defp uncompressed_entries(xref) do
+    xref
+    |> Enum.flat_map(fn
+      {object, {:uncompressed, offset, generation}} -> [{offset, object, generation}]
+      _ -> []
+    end)
+    |> Enum.sort()
+  end
+
+  defp load_objects(pdf, xref) do
+    with {:ok, objects} <- load_uncompressed_objects(pdf, uncompressed_entries(xref), %{}),
          {:ok, objects} <-
            materialize_indirect_streams(pdf, objects, fn parsed ->
              name?(Map.get(parsed.value, "Type"), "ObjStm")

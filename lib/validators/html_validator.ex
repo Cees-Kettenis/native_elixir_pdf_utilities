@@ -117,6 +117,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
     :metadata,
     :outlines,
     :pdf_version,
+    :encryption,
     :output_intent,
     :page_output_intents,
     :page_furniture,
