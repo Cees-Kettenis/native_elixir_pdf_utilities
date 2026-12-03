@@ -118,6 +118,38 @@ defmodule NativeElixirPdfUtilities.FormTextVersionTest do
     end
   end
 
+  test "merging two forms keeps named reset and submit actions with their own input" do
+    source = form_actions_pdf("2.0")
+
+    for options <- [[], [pdf_version: 2]] do
+      assert {:ok, merged} = Merge.merge([source, source], options)
+      assert {:ok, ctx} = Reader.read_validated(merged)
+      assert {:ok, form} = Reader.dictionary(ctx.document, ctx.catalog["AcroForm"])
+
+      for {{page, [field_ref, button_ref]}, index} <-
+            Enum.zip(ctx.pages, Enum.chunk_every(form["Fields"], 2)) |> Enum.with_index(1) do
+        [^field_ref, link_ref] = page.dictionary["Annots"]
+        assert {:ok, field} = Reader.dictionary(ctx.document, field_ref)
+        assert {:ok, link} = Reader.dictionary(ctx.document, link_ref)
+        name = "état_#{index}"
+        assert text_entry(ctx, field["T"]) == name
+
+        for entry <- [link["A"], page.dictionary["AA"]["O"] | field["AA"]["U"]["Next"]] do
+          assert {:ok, action} = Reader.dictionary(ctx.document, entry)
+          assert {:ok, targets} = Reader.resolve(ctx.document, action["Fields"])
+
+          if action["Flags"] == 5 do
+            # Both local fields were excluded, so this action must select none.
+            assert Enum.sort(Enum.map(targets, &text_entry(ctx, &1))) ==
+                     ["check_1", "check_2", "état_1", "état_2"]
+          else
+            assert targets == [field_ref, button_ref]
+          end
+        end
+      end
+    end
+  end
+
   test "current values stored in compressed streams survive inspection, filling and conversion" do
     source = form_actions_pdf("2.0")
     assert {:ok, ctx} = Reader.read_validated(source)

@@ -358,7 +358,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
          {:ok, profile} <- profile_signature(document, dictionary["DestOutputProfile"], opts),
          dictionary_signature = Map.drop(dictionary, ["Type", "DestOutputProfile"]),
          {:ok, signature} <-
-           intent_signature(document, dictionary_signature, %{}, opts) do
+           intent_signature(document, dictionary_signature, opts) do
       # ISO 32000-2, Table 401 introduced these output intent entries.
       pdf20 =
         for key <- ~w(DestOutputProfileRef MixingHints SpectralData),
@@ -391,12 +391,12 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
           {:ok, bytes} ->
             dictionary = Map.drop(profile, ["Length", "Filter", "DecodeParms"])
 
-            with {:ok, signature} <- intent_signature(document, dictionary, %{}, opts) do
+            with {:ok, signature} <- intent_signature(document, dictionary, opts) do
               {:ok, {:decoded_profile, signature, :crypto.hash(:sha256, bytes)}}
             end
 
           {:error, {:unsupported_pdf_feature, _}} ->
-            intent_signature(document, value, %{}, opts)
+            intent_signature(document, value, opts)
 
           {:error, {reason, diagnostic}} ->
             {:error, {reason, Diagnostics.with_context(diagnostic, opts)}}
@@ -405,53 +405,10 @@ defmodule NativeElixirPdfUtilities.Validators.PdfColorValidator do
     end
   end
 
-  defp intent_signature(document, value, seen, opts) do
-    PdfValidator.charge_reader_budget(:max_work, 1)
-
-    case value do
-      {:ref, ref} ->
-        with false <- Map.has_key?(seen, ref),
-             {:ok, object} <- Map.fetch(document.objects, ref) do
-          seen = Map.put(seen, ref, true)
-
-          if is_binary(object.stream) do
-            with {:ok, signature} <-
-                   intent_signature(
-                     document,
-                     Map.delete(object.value, "Length"),
-                     seen,
-                     opts
-                   ) do
-              {:ok, {:stream, signature, :crypto.hash(:sha256, object.stream)}}
-            end
-          else
-            intent_signature(document, object.value, seen, opts)
-          end
-        else
-          _ -> intent_error("unresolvable /OutputIntents dependency", opts)
-        end
-
-      collection when is_map(collection) or is_list(collection) ->
-        collection
-        |> Enum.reduce_while({:ok, []}, fn item, {:ok, result} ->
-          {key, child} = if is_map(collection), do: item, else: {nil, item}
-
-          case intent_signature(document, child, seen, opts) do
-            {:ok, signature} -> {:cont, {:ok, [{key, signature} | result]}}
-            {:error, _} = error -> {:halt, error}
-          end
-        end)
-        |> case do
-          {:ok, result} when is_map(collection) -> {:ok, Map.new(result)}
-          {:ok, result} -> {:ok, Enum.reverse(result)}
-          {:error, _} = error -> error
-        end
-
-      {kind, bytes} when kind in [:string, :hex] ->
-        {:ok, {:bytes, bytes}}
-
-      _ ->
-        {:ok, value}
+  defp intent_signature(document, value, opts) do
+    case PdfValidator.value_signature(document, value) do
+      {:ok, signature} -> {:ok, signature}
+      :unresolved -> intent_error("unresolvable /OutputIntents dependency", opts)
     end
   end
 

@@ -2,9 +2,10 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Pdf.ObjectMapping
+  alias NativeElixirPdfUtilities.Pdf.{InfoCodec, ObjectMapping}
 
   alias NativeElixirPdfUtilities.Validators.{
+    FormActionValidator,
     FormTextValidator,
     FormValidator,
     PdfValidator,
@@ -29,6 +30,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
   defp prepare_form(source, pages, overrides, target) do
     with {:ok, form} <- FormValidator.inspect_document(source.context),
          {:ok, resources} <- resources(source.document, form.form["DR"]),
+         {:ok, appearance} <- PdfValidator.optional_entry(source.document, form.form, "DA", nil),
          {:ok, order} <- PdfValidator.optional_entry(source.document, form.form, "CO", []),
          true <- is_list(order) do
       selected = Map.new(pages, fn {_, page, _} -> {page, true} end)
@@ -51,10 +53,11 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
         form_value =
           form.form
           |> Map.put("Fields", roots)
+          |> update_optional("DA", canonical_appearance(appearance))
           |> update_optional("DR", resources)
           |> update_optional("CO", Enum.filter(order, &Map.has_key?(kept, &1)))
 
-        names = for {ref, {name, _, _, _}} <- fields, Map.has_key?(kept, ref), do: name
+        named_roots = Map.take(form.named_roots, Map.keys(kept))
 
         with {:ok, {form_value, overrides}} <-
                FormTextValidator.prepare(
@@ -65,12 +68,33 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
                  target,
                  Enum.map(pages, fn {ref, _, _} -> {:page, ref} end)
                ) do
-          {:ok, {%{dictionary: form_value, names: names, retained: kept}, overrides}}
+          {:ok,
+           {%{
+              dictionary: form_value,
+              named_roots: named_roots,
+              retained: Map.take(form.field_names, Map.keys(kept)),
+              terminals:
+                for(
+                  field <- form.fields,
+                  Map.has_key?(kept, field.ref),
+                  into: %{},
+                  do: {field.ref, {field.type, field.flags}}
+                ),
+              resource_document: if(resources, do: source.document)
+            }, overrides}}
         end
       end
     else
       false -> invalid("AcroForm /CO must be an array")
       error -> error
+    end
+  end
+
+  # Default appearance strings contain PDF drawing operators. Compare their bytes.
+  defp canonical_appearance(value) do
+    case value do
+      {:hex, bytes} -> {:string, bytes}
+      other -> other
     end
   end
 
@@ -136,50 +160,204 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
     end
   end
 
+  @doc "Names independent field trees and confines reset and submit actions to their source form."
+  @spec prepare_merge_fields([map()], PdfVersionValidator.target()) ::
+          {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
+  def prepare_merge_fields(inputs, target) do
+    if length(inputs) > 1 and Enum.any?(inputs, &(&1[:form] || &1.action_pages != [])) do
+      PdfValidator.with_reader_budget(fn ->
+        names =
+          Enum.map(inputs, fn input ->
+            if input[:form], do: Enum.uniq(Map.values(input.form.named_roots)), else: []
+          end)
+
+        counts = names |> List.flatten() |> Enum.frequencies()
+
+        {renames, _} =
+          names
+          |> Enum.with_index(1)
+          |> Enum.map_reduce(MapSet.new(Map.keys(counts)), fn {roots, index}, used ->
+            Enum.reduce(Enum.sort(roots), {%{}, used}, fn name, {renames, used} ->
+              if counts[name] > 1 do
+                chosen = available_name("#{name}_#{index}", used, 1)
+                {Map.put(renames, name, chosen), MapSet.put(used, chosen)}
+              else
+                {renames, used}
+              end
+            end)
+          end)
+
+        planned = Enum.zip(inputs, renames)
+
+        all_fields =
+          for {input, changes} <- planned,
+              form = input[:form],
+              {ref, _type_and_flags} <- form.terminals do
+            name = form.retained[ref]
+            PdfValidator.charge_reader_budget(:max_work, byte_size(name) + 1)
+            InfoCodec.encode_text(renamed_name(name, changes))
+          end
+
+        Enum.reduce_while(planned, {:ok, []}, fn {input, changes}, {:ok, acc} ->
+          case prepare_input_actions(input, changes, target, all_fields) do
+            {:ok, input} -> {:cont, {:ok, [input | acc]}}
+            failure -> {:halt, failure}
+          end
+        end)
+        |> case do
+          {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+          failure -> failure
+        end
+      end)
+    else
+      {:ok, inputs}
+    end
+  end
+
+  defp available_name(base, used, attempt) do
+    PdfValidator.charge_reader_budget(:max_work, 1)
+    candidate = if attempt == 1, do: base, else: "#{base}_#{attempt}"
+
+    if MapSet.member?(used, candidate),
+      do: available_name(base, used, attempt + 1),
+      else: candidate
+  end
+
+  defp prepare_input_actions(input, renames, target, all_fields) do
+    form =
+      input[:form] ||
+        %{
+          dictionary: %{"Fields" => []},
+          named_roots: %{},
+          retained: %{},
+          terminals: %{}
+        }
+
+    # Read the retained object values after version conversion and page selection.
+    objects =
+      Map.new(input.objects, fn object ->
+        {{object.obj, object.gen}, %{value: Map.get(object, :value_override, object.value)}}
+      end)
+
+    document = %{objects: objects}
+
+    overrides =
+      for {{:ref, ref}, name} <- form.named_roots, renamed = renames[name], into: %{} do
+        {ref, Map.put(objects[ref].value, "T", InfoCodec.encode_text(renamed))}
+      end
+
+    owners = for {{:ref, ref}, _} <- form.retained, into: %{}, do: {ref, true}
+
+    convert =
+      if map_size(renames) == 0,
+        do: &{:ok, &1},
+        else: &rename_target(document, &1, renames, target, true)
+
+    with {:ok, overrides} <-
+           FormActionValidator.prepare(
+             document,
+             input.action_pages,
+             owners,
+             overrides,
+             convert,
+             rename_fields: map_size(renames) > 0,
+             field_scope: {form, target, all_fields}
+           ) do
+      objects =
+        Enum.map(input.objects, fn object ->
+          case Map.fetch(overrides, {object.obj, object.gen}) do
+            {:ok, value} -> Map.put(object, :value_override, value)
+            :error -> object
+          end
+        end)
+
+      {:ok, %{input | objects: objects}}
+    end
+  end
+
+  defp rename_target(document, entry, renames, target, allow_array) do
+    PdfValidator.charge_reader_budget(:max_work, 1)
+
+    with {:ok, value} <- PdfValidator.resolve(document, entry) do
+      case value do
+        {kind, bytes} when kind in [:string, :hex] ->
+          PdfValidator.charge_reader_budget(:max_work, byte_size(bytes))
+
+          with {:ok, name} <- InfoCodec.decode_text_for_version(bytes, target) do
+            replacement = renamed_name(name, renames)
+            {:ok, if(replacement == name, do: entry, else: InfoCodec.encode_text(replacement))}
+          else
+            :error -> invalid("invalid text encoding in named form action target")
+          end
+
+        entries when is_list(entries) and allow_array ->
+          Enum.reduce_while(entries, {:ok, []}, fn child, {:ok, acc} ->
+            case rename_target(document, child, renames, target, false) do
+              {:ok, child} -> {:cont, {:ok, [child | acc]}}
+              failure -> {:halt, failure}
+            end
+          end)
+          |> case do
+            {:ok, reversed} ->
+              updated = Enum.reverse(reversed)
+              {:ok, if(updated == entries, do: entry, else: updated)}
+
+            failure ->
+              failure
+          end
+
+        _ ->
+          {:ok, entry}
+      end
+    end
+  end
+
+  defp renamed_name(name, renames) do
+    [root | rest] = :binary.split(name, ".")
+
+    cond do
+      Map.has_key?(renames, name) -> renames[name]
+      Map.has_key?(renames, root) -> Enum.join([renames[root] | rest], ".")
+      true -> name
+    end
+  end
+
   @doc false
   @spec combine([{map(), pos_integer()}]) ::
           {:ok, map() | nil} | {:error, Diagnostics.detailed_error()}
   def combine(indexed) do
-    forms =
-      for {input, index} <- indexed, form = Map.get(input, :form) do
-        {ObjectMapping.remap(form.dictionary, input.map), form.names, index}
-      end
+    forms = for {input, index} <- indexed, input[:form], do: {input, index}
 
     case forms do
       [] -> {:ok, nil}
-      [{form, _, _}] -> {:ok, form}
-      forms -> combine_forms(forms)
+      [{input, _}] -> {:ok, ObjectMapping.remap(input.form.dictionary, input.map)}
+      _ -> PdfValidator.with_reader_budget(fn -> combine_forms(forms) end)
     end
   end
 
   defp combine_forms(forms) do
-    Enum.reduce_while(forms, {:ok, {%{"Fields" => []}, %{}}}, fn {form, names, index},
-                                                                 {:ok, {acc, seen}} ->
-      case Enum.find(names, &Map.has_key?(seen, &1)) do
-        nil ->
-          case combine_dictionaries(acc, Map.delete(form, "Q")) do
-            {:ok, acc} ->
-              {:cont, {:ok, {acc, Enum.reduce(names, seen, &Map.put(&2, &1, index))}}}
+    resources =
+      for {input, _index} <- forms,
+          {_category, aliases} <- input.form.dictionary["DR"] || %{},
+          is_map(aliases),
+          {_name, value} <- aliases,
+          into: %{},
+          do: {ObjectMapping.remap(value, input.map), {input.form.resource_document, value}}
 
-            {:conflict, key} ->
-              {:halt,
-               unsupported("merge input #{index} has incompatible AcroForm /#{key} settings")}
-          end
+    Enum.reduce_while(forms, {:ok, %{"Fields" => []}}, fn {input, index}, {:ok, acc} ->
+      form = ObjectMapping.remap(input.form.dictionary, input.map)
 
-        name ->
-          {:halt,
-           unsupported(
-             "field #{inspect(name)} occurs in merge input #{seen[name]} and merge input #{index}; rename one field before merging"
-           )}
+      case combine_dictionaries(acc, Map.delete(form, "Q"), resources) do
+        {:ok, combined} ->
+          {:cont, {:ok, combined}}
+
+        {:conflict, key} ->
+          {:halt, unsupported("merge input #{index} has incompatible AcroForm /#{key} settings")}
       end
     end)
-    |> case do
-      {:ok, {form, _seen}} -> {:ok, form}
-      error -> error
-    end
   end
 
-  defp combine_dictionaries(left, right) do
+  defp combine_dictionaries(left, right, resources) do
     Enum.reduce_while(right, {:ok, left}, fn {key, value}, {:ok, acc} ->
       case Map.fetch(acc, key) do
         {:ok, previous} when key in ["Fields", "CO"] ->
@@ -192,7 +370,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
           {:cont, {:ok, acc}}
 
         {:ok, previous} when key == "DR" ->
-          case merge_resources(previous, value) do
+          case merge_resources(previous, value, resources) do
             {:ok, resources} -> {:cont, {:ok, Map.put(acc, key, resources)}}
             :conflict -> {:halt, {:conflict, key}}
           end
@@ -206,7 +384,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
     end)
   end
 
-  defp merge_resources(previous, value) do
+  defp merge_resources(previous, value, resources) do
     Enum.reduce_while(value, {:ok, previous}, fn {key, value}, {:ok, acc} ->
       case Map.fetch(acc, key) do
         {:ok, ^value} ->
@@ -214,7 +392,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
 
         {:ok, existing} when is_map(existing) and is_map(value) ->
           if Enum.any?(value, fn {alias_name, resource} ->
-               Map.has_key?(existing, alias_name) and existing[alias_name] != resource
+               Map.has_key?(existing, alias_name) and
+                 not same_resource?(existing[alias_name], resource, resources)
              end) do
             {:halt, :conflict}
           else
@@ -228,6 +407,23 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
           {:cont, {:ok, Map.put(acc, key, value)}}
       end
     end)
+  end
+
+  defp same_resource?(left, right, resources) do
+    if left == right do
+      true
+    else
+      {left_document, left_value} = Map.fetch!(resources, left)
+      {right_document, right_value} = Map.fetch!(resources, right)
+
+      case PdfValidator.value_signature(left_document, left_value) do
+        {:ok, signature} ->
+          PdfValidator.value_signature(right_document, right_value) == {:ok, signature}
+
+        :unresolved ->
+          false
+      end
+    end
   end
 
   defp update_optional(dictionary, key, value) do

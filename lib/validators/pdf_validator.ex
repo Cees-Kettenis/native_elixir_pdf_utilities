@@ -1019,6 +1019,59 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
     end)
   end
 
+  @doc "Compares retained PDF resources by their resolved content, including encoded stream bytes."
+  @spec value_signature(document(), value()) :: {:ok, term()} | :unresolved
+  def value_signature(document, value), do: value_signature(document, value, %{})
+
+  defp value_signature(document, value, seen) do
+    charge_reader_budget(:max_work, 1)
+
+    case value do
+      {:ref, ref} ->
+        with false <- Map.has_key?(seen, ref),
+             {:ok, object} <- Map.fetch(document.objects, ref) do
+          seen = Map.put(seen, ref, true)
+
+          if is_binary(object.stream) do
+            with {:ok, signature} <-
+                   value_signature(
+                     document,
+                     Map.delete(object.value, "Length"),
+                     seen
+                   ) do
+              {:ok, {:stream, signature, :crypto.hash(:sha256, object.stream)}}
+            end
+          else
+            value_signature(document, object.value, seen)
+          end
+        else
+          _ -> :unresolved
+        end
+
+      collection when is_map(collection) or is_list(collection) ->
+        collection
+        |> Enum.reduce_while({:ok, []}, fn item, {:ok, result} ->
+          {key, child} = if is_map(collection), do: item, else: {nil, item}
+
+          case value_signature(document, child, seen) do
+            {:ok, signature} -> {:cont, {:ok, [{key, signature} | result]}}
+            :unresolved -> {:halt, :unresolved}
+          end
+        end)
+        |> case do
+          {:ok, result} when is_map(collection) -> {:ok, Map.new(result)}
+          {:ok, result} -> {:ok, Enum.reverse(result)}
+          :unresolved -> :unresolved
+        end
+
+      {kind, bytes} when kind in [:string, :hex] ->
+        {:ok, {:bytes, bytes}}
+
+      _ ->
+        {:ok, value}
+    end
+  end
+
   @doc "Overlays prepared indirect values for checks that must see the pending document."
   @spec with_object_values(document(), %{ref() => value()}) :: document()
   def with_object_values(document, overrides) do

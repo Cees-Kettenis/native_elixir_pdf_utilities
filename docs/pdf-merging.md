@@ -27,8 +27,18 @@ before all pages from the second. For only part of a document, use
   keeps it. The later destination gets an available numbered suffix, such as
   `Chapter~2`. See [bookmark behavior](pdf-outlines.md#merge-and-transform-behavior).
 - Interactive forms keep their retained fields, widgets, values, and
-  appearances. Each field retains its alignment. Independent forms with
-  the same field name or incompatible form-wide settings return a diagnostic.
+  appearances. When a top-level field name occurs in multiple inputs, each copy gets
+  the one-based input number as a suffix. For example, two copies of a five-page
+  form produce `customer_1` and `customer_2`. If `customer_1` already exists,
+  the generated name becomes `customer_1_2`. Child names follow their renamed
+  parent. Multiple widgets of one field continue to share its value and alignment.
+  Reset and submit actions select fields only from their own input, including
+  actions that originally selected every field. Named hide actions follow
+  renamed fields. A multi-input merge rejects submit actions that send the whole
+  PDF directly or embed it in FDF, or include all markup annotations or incremental
+  updates. If an input needs field renaming, retained FDF import and JavaScript
+  actions return a diagnostic because they can depend on the original names.
+  Incompatible form-wide settings also return a diagnostic.
 - Embedded files keep their bytes and filenames. Ambiguous attachment names
   return a diagnostic.
 - The first input with a non-empty information dictionary or a document-level

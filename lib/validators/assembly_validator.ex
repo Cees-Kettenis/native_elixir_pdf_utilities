@@ -6,6 +6,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator
   alias NativeElixirPdfUtilities.Validators.AssemblyFormValidator
+  alias NativeElixirPdfUtilities.Validators.FormActionValidator
   alias NativeElixirPdfUtilities.Validators.LinkActionValidator
   alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
@@ -38,6 +39,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     with {:ok, catalog, page_intents} <-
            PdfColorValidator.plan_output_intents(inputs, target, opts),
          inputs = Enum.zip_with(inputs, page_intents, &apply_page_intents/2),
+         {:ok, inputs} <- AssemblyFormValidator.prepare_merge_fields(inputs, target),
          {:ok, inputs} <-
            MergeValidator.prepare_remapping(
              inputs,
@@ -71,6 +73,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           {:ok, MergeValidator.input_context()} | {:error, Diagnostics.detailed_error()}
   def prepare_merge(context, target, opts) do
     with {:ok, input} <- MergeValidator.prepare(context) do
+      input = Map.put(input, :action_pages, FormActionValidator.page_roots(context.pages))
+
       if AssemblyCatalogValidator.relevant?(context) do
         source = selection_source(context, input)
         prepare_selection(source, Enum.to_list(1..length(context.pages)//1), %{}, target, opts)

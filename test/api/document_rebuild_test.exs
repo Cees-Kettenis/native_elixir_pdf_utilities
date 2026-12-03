@@ -27,13 +27,316 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     assert {:ok, []} = Forms.fields(cover)
   end
 
-  test "identifies duplicate fully qualified field names and combines compatible distinct fields" do
-    assert {:error, {:unsupported_pdf_feature, %{stage: :form, message: message}}} =
-             Merge.merge([shared_form(), shared_form()])
+  test "two copies of a five-page form keep separate field values and repeated widgets" do
+    assert {:ok, source} = Merge.merge([shared_form(), pdf(["", "", ""])])
+    assert {:ok, merged} = Merge.merge([source, source])
+    assert {:ok, "1.7"} = NativeElixirPdfUtilities.Info.version(merged)
+    assert {:ok, 10} = NativeElixirPdfUtilities.Info.page_count(merged)
+    assert {:ok, updated} = Forms.fill(merged, %{"Order_1" => "Bob", "Order_2" => "Alice"})
+    assert {:ok, [first, second]} = Forms.fields(updated)
 
-    assert message =~ ~s(field "Order")
-    assert message =~ "merge input 1 and merge input 2"
+    assert {first.name, first.value, Enum.map(first.widgets, & &1.page)} ==
+             {"Order_1", "Bob", [1, 2]}
 
+    assert {second.name, second.value, Enum.map(second.widgets, & &1.page)} ==
+             {"Order_2", "Alice", [6, 7]}
+  end
+
+  test "suffixes use input positions and reserve names already owned by other inputs" do
+    make = fn names ->
+      fields = Enum.with_index(names, 20)
+      refs = Enum.map_join(fields, " ", fn {_, id} -> "#{id} 0 R" end)
+
+      pdf([""],
+        catalog: "/AcroForm << /Fields [#{refs}] >>",
+        objects:
+          Enum.map(fields, fn {name, id} -> {id, "<< /FT /Tx /T (#{name}) /V (same) >>"} end)
+      )
+    end
+
+    source = make.(["customer"])
+    reserved = make.(["customer_1"])
+    assert {:ok, merged} = Merge.merge([source, reserved, pdf([""]), source])
+    assert {:ok, fields} = Forms.fields(merged)
+    assert Enum.map(fields, & &1.name) == ["customer_1_2", "customer_1", "customer_4"]
+
+    assert {:error, {:invalid_form, %{source: "merge input 2"}}} =
+             Merge.merge([source, make.(["customer_1", "customer_1"])])
+  end
+
+  test "reset and submit scope stays with the source across omissions, exclusions and field trees" do
+    source =
+      pdf(["/AA << /O 27 0 R /C 28 0 R >>"],
+        catalog: "/AcroForm << /Fields [20 0 R 23 0 R 24 0 R] >>",
+        objects: [
+          {20, "<< /T (Customer) /Kids [21 0 R 22 0 R] >>"},
+          {21, "<< /FT /Tx /Parent 20 0 R /T (Name) /V (Alice) >>"},
+          {22, "<< /FT /Tx /Parent 20 0 R /T (Local) /Ff 4 >>"},
+          {23, "<< /FT /Btn /T (Go) /Ff 65536 >>"},
+          {24, "<< /FT /Tx /T (Order) >>"},
+          {27,
+           "<< /S /ResetForm /Flags 1 /Next [<< /S /ResetForm /Fields [20 0 R] >> << /S /ResetForm /Flags 1 /Fields [(Customer)] >>] >>"},
+          {28,
+           "<< /S /SubmitForm /F (example.invalid) /Flags 31 0 R /Fields null /Next << /S /SubmitForm /F (example.invalid) /Fields [(Foreign) 23 0 R 22 0 R] >> >>"},
+          {31, "3"}
+        ]
+      )
+
+    other =
+      pdf(["/AA << /O << /S /ResetForm >> >>"],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (Foreign) >>"}]
+      )
+
+    plain = pdf(["/AA << /O << /S /ResetForm >> >>"])
+
+    for target <- [1, 2] do
+      assert {:ok, merged} = Merge.merge([source, other, plain], pdf_version: target)
+      {doc, catalog} = opened(merged)
+
+      assert {:ok, %{"Fields" => [parent, go, order, foreign]}} =
+               Reader.dictionary(doc, catalog["AcroForm"])
+
+      assert {:ok, %{"Kids" => [name, local]}} = Reader.dictionary(doc, parent)
+      [a, b, c] = Enum.map(doc.pages, &page_dictionary(doc, &1)["AA"])
+      assert {:ok, reset} = Reader.dictionary(doc, a["O"])
+
+      assert %{
+               "Flags" => 0,
+               "Fields" => [^name, ^local, ^go, ^order],
+               "Next" => [inclusion, exclusion]
+             } = reset
+
+      assert inclusion["Fields"] == [name, local]
+      assert %{"Flags" => 0, "Fields" => [^go, ^order]} = exclusion
+      assert {:ok, submit} = Reader.dictionary(doc, a["C"])
+
+      assert %{
+               "Flags" => 2,
+               "Fields" => [^name, ^order],
+               "F" => {:string, "example.invalid"},
+               "Next" => explicit
+             } = submit
+
+      assert explicit["Fields"] == [go]
+      assert b["O"]["Fields"] == [foreign]
+      assert c["O"]["Flags"] == 1
+
+      assert Enum.sort(c["O"]["Fields"]) ==
+               Enum.map(~w(Customer.Local Customer.Name Foreign Go Order), &{:string, &1})
+    end
+  end
+
+  test "shared reset action reached directly and via Next keeps an empty selection" do
+    source =
+      pdf(["/AA << /O 21 0 R /C << /S /Named /N /FirstPage /Next 21 0 R >> >>"],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [
+          {20, "<< /FT /Tx /T (Customer) >>"},
+          {21, "<< /S /ResetForm /Fields [(Customer)] /Flags 1 >>"}
+        ]
+      )
+
+    assert {:ok, merged} = Merge.merge([source, source])
+    {doc, _} = opened(merged)
+
+    for page <- doc.pages do
+      actions = page_dictionary(doc, page)["AA"]
+      assert actions["C"]["Next"] == actions["O"]
+
+      assert {:ok,
+              %{"Flags" => 1, "Fields" => [{:string, "Customer_1"}, {:string, "Customer_2"}]}} =
+               Reader.dictionary(doc, actions["O"])
+    end
+  end
+
+  test "multi-input form merges diagnose invalid selection operands and document-wide submissions" do
+    make = fn action ->
+      pdf(["/AA << /O #{action} >>"],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (Name) >>"}]
+      )
+    end
+
+    for flags <- [64, 128, 256] do
+      source = make.("<< /S /SubmitForm /F (example.invalid) /Flags #{flags} >>")
+      assert {:ok, _} = Merge.merge([source])
+
+      assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+               Merge.merge([source, source])
+
+      assert message =~ "document-wide SubmitForm"
+    end
+
+    for bad <- ["/Flags (wrong)", "/Fields (Name)", "/Fields [<FEFF01>]"] do
+      source = make.("<< /S /ResetForm #{bad} >>")
+      assert {:error, {:invalid_pdf_input, %{stage: :form}}} = Merge.merge([source, source])
+    end
+  end
+
+  test "FDF EmbedForm is document-wide even when the submit action selects one field" do
+    make = fn flags, fields ->
+      pdf(["/AA << /C << /S /Named /N /FirstPage /Next 21 0 R >> >>"],
+        catalog: if(fields, do: "/AcroForm << /Fields [20 0 R] >>"),
+        objects: [
+          {20, "<< /FT /Tx /T (customer) >>"},
+          {21,
+           "<< /S /SubmitForm /F << /FS /URL /F (https://example.invalid/forms) >> /Fields [(customer)] /Flags 22 0 R >>"},
+          {22, Integer.to_string(flags)}
+        ]
+      )
+    end
+
+    for target <- [1, 2] do
+      for has_fields <- [true, false] do
+        source = make.(8192, has_fields)
+        assert {:ok, _} = Merge.merge([source], pdf_version: target)
+
+        assert {:error,
+                {:unsupported_pdf_feature, %{stage: :form, operation: :merge, message: message}}} =
+                 Merge.merge([source, pdf([""])], pdf_version: target)
+
+        assert message =~ "document-wide SubmitForm"
+      end
+
+      assert {:ok, plain} = Merge.merge([make.(0, false), pdf([""])], pdf_version: target)
+      {plain_doc, _} = opened(plain)
+      next = page_dictionary(plain_doc, hd(plain_doc.pages))["AA"]["C"]["Next"]
+      assert {:ok, %{"Fields" => [{:string, "customer"}]}} = Reader.dictionary(plain_doc, next)
+
+      for flags <- [8192 + 4, 8192 + 32] do
+        source = make.(flags, true)
+        assert {:ok, merged} = Merge.merge([source, source], pdf_version: target)
+        {doc, catalog} = opened(merged)
+        assert {:ok, form} = Reader.dictionary(doc, catalog["AcroForm"])
+
+        for {page, field} <- Enum.zip(doc.pages, form["Fields"]) do
+          action_ref = page_dictionary(doc, page)["AA"]["C"]["Next"]
+
+          assert {:ok, %{"Fields" => [^field], "Flags" => bits}} =
+                   Reader.dictionary(doc, action_ref)
+
+          assert {:ok, ^flags} = Reader.resolve(doc, bits)
+        end
+      end
+    end
+  end
+
+  test "FDF import survives a merge only when field names in its own input are preserved" do
+    importing =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [
+          {20,
+           "<< /FT /Tx /T (customer) /AA << /K << /S /Named /N /FirstPage /Next [21 0 R] >> >> >>"},
+          {21, "<< /S /ImportData /F (customer-data.fdf) >>"}
+        ]
+      )
+
+    other =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [{20, "<< /FT /Tx /T (order) >>"}]
+      )
+
+    for target <- [1, 2] do
+      assert {:error,
+              {:unsupported_pdf_feature, %{stage: :form, operation: :merge, message: message}}} =
+               Merge.merge([importing, importing], pdf_version: target)
+
+      assert message =~ "ImportData"
+
+      for inputs <- [[importing], [importing, other, other]] do
+        assert {:ok, merged} = Merge.merge(inputs, pdf_version: target)
+        {doc, catalog} = opened(merged)
+        assert {:ok, %{"Fields" => [customer | _]}} = Reader.dictionary(doc, catalog["AcroForm"])
+
+        assert {:ok, %{"T" => {:string, "customer"}, "AA" => %{"K" => %{"Next" => [entry]}}}} =
+                 Reader.dictionary(doc, customer)
+
+        assert {:ok, %{"S" => {:name, "ImportData"}, "F" => {:string, "customer-data.fdf"}}} =
+                 Reader.dictionary(doc, entry)
+      end
+    end
+  end
+
+  test "form default appearance compatibility uses operator bytes across direct and indirect strings" do
+    make = fn entry, object ->
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] /DA #{entry} >>",
+        objects: [{20, "<< /FT /Tx /T (Name) >>"}, {21, object}]
+      )
+    end
+
+    operators = "/Helv 10 Tf 0 g"
+    literal = "(#{operators})"
+    indirect = make.("21 0 R", literal)
+    hex = make.("21 0 R", "<#{Base.encode16(operators)}>")
+    direct = make.(literal, "null")
+
+    for target <- [1, 2], copy <- [indirect, direct, hex] do
+      assert {:ok, result} = Merge.merge([indirect, copy], pdf_version: target)
+      {doc, catalog} = opened(result)
+      assert {:ok, form} = Reader.dictionary(doc, catalog["AcroForm"])
+      assert {:ok, {:string, ^operators}} = Reader.resolve(doc, form["DA"])
+      assert {:ok, [%{name: "Name_1"}, %{name: "Name_2"}]} = Forms.fields(result)
+    end
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([indirect, make.("21 0 R", "(/Helv 20 Tf 0 g)")])
+
+    assert message =~ "incompatible AcroForm /DA"
+  end
+
+  test "renamed field trees preserve nested hide targets and reject opaque or malformed actions" do
+    make = fn action ->
+      pdf(["/AA << /O #{action} >>"],
+        catalog: "/AcroForm << /Fields [20 0 R] >>",
+        objects: [
+          {20, "<< /T (Contact) /Kids [21 0 R] >>"},
+          {21, "<< /FT /Tx /T (Name) /Parent 20 0 R /V (Ada) >>"}
+        ]
+      )
+    end
+
+    source = make.("<< /S /Hide /T [(Contact.Name) (external) 21 0 R] >>")
+    assert {:ok, merged} = Merge.merge([source, source])
+    assert {:ok, fields} = Forms.fields(merged)
+    assert Enum.map(fields, & &1.name) == ["Contact_1.Name", "Contact_2.Name"]
+    {document, _catalog} = opened(merged)
+
+    for {page, index} <- Enum.with_index(document.pages, 1) do
+      name = "Contact_#{index}.Name"
+
+      assert [{:string, ^name}, {:string, "external"}, {:ref, _}] =
+               page_dictionary(document, page)["AA"]["O"]["T"]
+    end
+
+    malformed = make.("<< /S /Hide /T [<FEFF01>] >>")
+    assert {:error, {:invalid_pdf_input, %{stage: :form}}} = Merge.merge([source, malformed])
+    script = make.("<< /S /JavaScript /JS (example) >>")
+    assert {:ok, _} = Merge.merge([script])
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([source, script])
+
+    assert message =~ "JavaScript"
+  end
+
+  test "unresolved resource cycles cannot establish that two default fonts are interchangeable" do
+    source =
+      pdf([""],
+        catalog: "/AcroForm << /Fields [20 0 R] /DR << /Font << /F 21 0 R >> >> >>",
+        objects: [{20, "<< /FT /Tx /T (Name) >>"}, {21, "<< /Type /Font /Related 21 0 R >>"}]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([source, source])
+
+    assert message =~ "AcroForm /DR"
+  end
+
+  test "combines compatible distinct fields without changing their names" do
     first =
       pdf([""],
         catalog: "/AcroForm << /Fields [20 0 R] >>",

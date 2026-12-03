@@ -1,12 +1,19 @@
 defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
   @moduledoc false
 
+  import Bitwise
+
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Pdf.InfoCodec
   alias NativeElixirPdfUtilities.Validators.PdfValidator
 
   # ResetForm and SubmitForm use the same /Fields array of fully qualified
   # names and indirect field references (ISO 32000-2, 12.7.6.2 and 12.7.6.3).
   @field_list_actions [{:name, "ResetForm"}, {:name, "SubmitForm"}]
+
+  # ISO 32000-1, Table 237. IncludeAppendSaves, IncludeAnnotations and
+  # EmbedForm can carry document data outside the selected fields in FDF.
+  @fdf_document_flags 64 ||| 128 ||| 8192
 
   @edges %{
     catalog: [
@@ -21,33 +28,189 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
     outline: [{"First", :outline}, {"Next", :outline}, {"A", :action}],
     page: [{"Annots", :annotations}, {"AA", :additional}, {"PresSteps", :navigation}],
     owner: [{"A", :action}, {"AA", :additional}],
-    action: [{"Next", :next}]
+    action: [{"Next", :action}]
   }
 
   @element_role %{
     annotations: :owner,
-    next: :action,
+    action: :action,
     branches: :name_tree,
     named_actions: :action
   }
 
-  @doc "Converts named reset and submit targets reached from retained pages, fields and catalog actions."
-  @spec prepare(map(), [{atom(), PdfValidator.ref()}], map(), map(), (PdfValidator.value() ->
-                                                                        {:ok,
-                                                                         PdfValidator.value()}
-                                                                        | {:error,
-                                                                           Diagnostics.detailed_error()})) ::
-          {:ok, map()} | {:error, Diagnostics.detailed_error()}
-  def prepare(document, roots, fields, overrides, convert) do
+  @doc "Identifies pages with entries that can lead to form actions during assembly."
+  @spec page_roots([map()]) :: [{:page, PdfValidator.ref()}]
+  def page_roots(pages) do
+    for page <- pages,
+        Enum.any?(@edges.page, fn {key, _} -> Map.has_key?(page.dictionary, key) end),
+        do: {:page, page.ref}
+  end
+
+  @doc "Updates named action targets reached from retained pages, fields and catalog actions."
+  @spec prepare(
+          map(),
+          [{atom(), PdfValidator.ref()}],
+          map(),
+          map(),
+          (PdfValidator.value() ->
+             {:ok, PdfValidator.value()} | {:error, Diagnostics.detailed_error()}),
+          keyword()
+        ) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def prepare(document, roots, fields, overrides, convert, opts \\ []) do
     pending = Enum.reduce(fields, roots, fn {ref, _}, acc -> [{:owner, ref} | acc] end)
-    {:ok, visit_pending(document, pending, %{}, overrides, convert)}
+
+    scope = opts[:field_scope]
+
+    update_action = fn dictionary ->
+      case result!(PdfValidator.resolve(document, dictionary["S"])) do
+        action when action in @field_list_actions and not is_nil(scope) ->
+          scope_fields(document, scope, action, dictionary)
+
+        action when action in @field_list_actions and is_map_key(dictionary, "Fields") ->
+          Map.update!(dictionary, "Fields", &result!(convert.(&1)))
+
+        {:name, "Hide"} when is_map_key(dictionary, "T") ->
+          Map.update!(dictionary, "T", &result!(convert.(&1)))
+
+        {:name, name} when name in ["JavaScript", "ImportData"] ->
+          if opts[:rename_fields] do
+            fail_action!(
+              :unsupported_pdf_feature,
+              "cannot rename form fields while retaining the #{name} action"
+            )
+          else
+            dictionary
+          end
+
+        _ ->
+          dictionary
+      end
+    end
+
+    {:ok, visit_pending(document, pending, %{}, overrides, update_action)}
   catch
     {:form_action_error, error} -> error
   end
 
+  defp scope_fields(document, scope, action, dictionary) do
+    flags = result!(PdfValidator.optional_entry(document, dictionary, "Flags", 0))
+
+    unless is_integer(flags) and flags >= 0 do
+      fail_action!(:invalid_pdf_input, "form action requires a non-negative integer /Flags")
+    end
+
+    submit = action == {:name, "SubmitForm"}
+    fdf = (flags &&& (4 ||| 32 ||| 256)) == 0
+
+    if submit and ((flags &&& 256) != 0 or (fdf and (flags &&& @fdf_document_flags) != 0)) do
+      fail_action!(
+        :unsupported_pdf_feature,
+        "document-wide SubmitForm data cannot be confined to its merge input"
+      )
+    end
+
+    case scope do
+      {_, _, []} -> dictionary
+      _ -> select_fields(document, scope, dictionary, flags, submit, fdf)
+    end
+  end
+
+  defp select_fields(document, {form, target, all_fields}, dictionary, flags, submit, fdf) do
+    entries = result!(PdfValidator.optional_entry(document, dictionary, "Fields", nil))
+
+    unless is_nil(entries) or is_list(entries) do
+      fail_action!(:invalid_pdf_input, "form action requires an array /Fields")
+    end
+
+    selectors =
+      MapSet.new(entries || [], fn entry ->
+        PdfValidator.charge_reader_budget(:max_work, 1)
+
+        case result!(PdfValidator.resolve(document, entry)) do
+          {kind, bytes} when kind in [:string, :hex] ->
+            PdfValidator.charge_reader_budget(:max_work, byte_size(bytes))
+
+            case InfoCodec.decode_text_for_version(bytes, target) do
+              {:ok, name} ->
+                name
+
+              :error ->
+                fail_action!(
+                  :invalid_pdf_input,
+                  "invalid text encoding in named form action target"
+                )
+            end
+
+          _ ->
+            entry
+        end
+      end)
+
+    exclude = entries != nil and (flags &&& 1) != 0
+
+    select = fn matched, type, field_flags ->
+      matched != exclude and
+        (not submit or
+           ((field_flags &&& 4) == 0 and (entries != nil or not fdf or type != :pushbutton)))
+    end
+
+    refs =
+      collect_fields(
+        form.dictionary["Fields"],
+        form,
+        document,
+        selectors,
+        is_nil(entries),
+        select,
+        []
+      )
+
+    # Some viewers treat an empty inclusion array as "all fields". Excluding
+    # every output terminal also preserves an empty selection in those viewers.
+    {fields, bits} =
+      if refs == [] do
+        Enum.each(all_fields, fn {_, bytes} ->
+          PdfValidator.charge_reader_budget(:max_work, byte_size(bytes) + 1)
+        end)
+
+        {all_fields, flags ||| 1}
+      else
+        {Enum.reverse(refs), flags &&& bnot(1)}
+      end
+
+    updated = Map.put(dictionary, "Fields", fields)
+    if bits == flags, do: updated, else: Map.put(updated, "Flags", bits)
+  end
+
+  defp collect_fields(refs, form, document, selectors, inherited, select, acc) do
+    Enum.reduce(refs, acc, fn {:ref, ref} = field, acc ->
+      PdfValidator.charge_reader_budget(:max_work, 1)
+
+      matched =
+        inherited or MapSet.member?(selectors, field) or
+          MapSet.member?(selectors, form.retained[field])
+
+      case form.terminals[field] do
+        {type, flags} ->
+          if select.(matched, type, flags), do: [field | acc], else: acc
+
+        nil ->
+          collect_fields(
+            document.objects[ref].value["Kids"],
+            form,
+            document,
+            selectors,
+            matched,
+            select,
+            acc
+          )
+      end
+    end)
+  end
+
   # Indirect edges are queued. Long sibling lists and shared or cyclic action
   # graphs do not recurse on the call stack or expand the output.
-  defp visit_pending(document, pending, seen, overrides, convert) do
+  defp visit_pending(document, pending, seen, overrides, update_action) do
     case pending do
       [] ->
         overrides
@@ -56,21 +219,21 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
         PdfValidator.charge_reader_budget(:max_work, 1)
 
         if Map.has_key?(seen, node) do
-          visit_pending(document, rest, seen, overrides, convert)
+          visit_pending(document, rest, seen, overrides, update_action)
         else
           value =
             Map.get_lazy(overrides, ref, fn ->
               result!(PdfValidator.resolve(document, {:ref, ref}, missing_reference: :null))
             end)
 
-          {updated, rest} = visit(document, value, role, rest, convert, 0)
+          {updated, rest} = visit(document, value, role, rest, update_action, 0)
           overrides = if updated == value, do: overrides, else: Map.put(overrides, ref, updated)
-          visit_pending(document, rest, Map.put(seen, node, true), overrides, convert)
+          visit_pending(document, rest, Map.put(seen, node, true), overrides, update_action)
         end
     end
   end
 
-  defp visit(document, value, role, pending, convert, depth) do
+  defp visit(document, value, role, pending, update_action, depth) do
     PdfValidator.charge_reader_budget(:max_work, 1)
 
     case value do
@@ -80,19 +243,12 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
       list when is_list(list) and is_map_key(@element_role, role) ->
         # Name-tree keys are strings and therefore pass through unchanged.
         child = Map.fetch!(@element_role, role)
-        Enum.map_reduce(list, pending, &visit(document, &1, child, &2, convert, depth + 1))
+        Enum.map_reduce(list, pending, &visit(document, &1, child, &2, update_action, depth + 1))
 
       dictionary when is_map(dictionary) ->
         result!(PdfValidator.validate_value_depth(depth))
-        role = if role == :next, do: :action, else: role
 
-        dictionary =
-          if role == :action and Map.has_key?(dictionary, "Fields") and
-               result!(PdfValidator.resolve(document, dictionary["S"])) in @field_list_actions do
-            Map.update!(dictionary, "Fields", &result!(convert.(&1)))
-          else
-            dictionary
-          end
+        dictionary = if role == :action, do: update_action.(dictionary), else: dictionary
 
         edges =
           if role == :additional,
@@ -102,7 +258,9 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
         Enum.reduce(edges, {dictionary, pending}, fn {key, child}, {acc, pending} ->
           case Map.fetch(acc, key) do
             {:ok, entry} ->
-              {updated, pending} = visit(document, entry, child, pending, convert, depth + 1)
+              {updated, pending} =
+                visit(document, entry, child, pending, update_action, depth + 1)
+
               {Map.put(acc, key, updated), pending}
 
             :error ->
@@ -113,6 +271,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
       _ ->
         {value, pending}
     end
+  end
+
+  defp fail_action!(reason, message) do
+    throw({:form_action_error, Diagnostics.error(:form, reason, message)})
   end
 
   defp result!(result) do

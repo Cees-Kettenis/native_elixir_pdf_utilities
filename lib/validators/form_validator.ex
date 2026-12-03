@@ -14,6 +14,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   @typep walk_state :: %{
            fields: [map()],
            nodes: map(),
+           named_roots: map(),
            seen: map(),
            widgets: map(),
            version: PdfVersionValidator.version() | nil
@@ -77,13 +78,22 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
              walk(context.document, roots, Map.take(form, @inherited), "", 0, %{
                fields: [],
                nodes: %{},
+               named_roots: %{},
                seen: %{},
                widgets: widgets,
                version: context.declaration.version
              }),
            fields <- Enum.reverse(state.fields),
            true <- length(Enum.uniq_by(fields, & &1.name)) == length(fields) do
-        {:ok, %{form: form, roots: roots, fields: fields, nodes: state.nodes}}
+        {:ok,
+         %{
+           form: form,
+           roots: roots,
+           fields: fields,
+           nodes: state.nodes,
+           named_roots: state.named_roots,
+           field_names: state.seen
+         }}
       else
         true ->
           error(:unsupported_form, "XFA forms are unsupported; supply an AcroForm PDF")
@@ -703,8 +713,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
                 state = %{
                   state
-                  | seen: Map.put(state.seen, ref, true),
-                    nodes: Map.put(state.nodes, ref, Map.put(dictionary, "Kids", kids))
+                  | seen: Map.put(state.seen, ref, name),
+                    nodes: Map.put(state.nodes, ref, Map.put(dictionary, "Kids", kids)),
+                    named_roots:
+                      if(prefix == "" and partial != "",
+                        do: Map.put(state.named_roots, ref, partial),
+                        else: state.named_roots
+                      )
                 }
 
                 result =
@@ -734,7 +749,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                        %{
                          state
                          | fields: [field | state.fields],
-                           seen: Enum.reduce(kids, state.seen, &Map.put(&2, &1, true)),
+                           seen: Enum.reduce(kids, state.seen, &Map.put(&2, &1, nil)),
                            nodes:
                              Enum.reduce(child_dicts, state.nodes, fn {ref, dict}, acc ->
                                Map.put(acc, ref, dict)

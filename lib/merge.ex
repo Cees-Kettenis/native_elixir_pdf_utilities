@@ -35,7 +35,9 @@ defmodule NativeElixirPdfUtilities.Merge do
   The rebuild retains page labels, named destinations, annotations, AcroForms,
   embedded files, and one retained tag tree. Optional-content layers retain
   their visibility settings. The first input with document metadata supplies
-  the output metadata and viewer preferences.
+  the output metadata and viewer preferences. When form field trees share a
+  top-level name across inputs, their names gain an input-number suffix such
+  as `customer_1` and `customer_2`.
 
   Set `:pdf_version` to `1` for PDF 1.7, the default, or `2` for PDF 2.0.
   Incompatible retained features return a version diagnostic.
