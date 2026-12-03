@@ -248,6 +248,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          catalog_features: features,
          form: form,
          tags: tags,
+         attachment_document: if(features.attachments != [], do: source.document),
          metadata_document: if(features.metadata, do: source.document),
          source_version: source.declaration.version
        })}

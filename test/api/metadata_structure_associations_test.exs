@@ -300,7 +300,8 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
           {[document, page], ["document", "page"]},
           {[page, page], ["page", "page"]},
           {[page, named], ["page", "named"]},
-          {[named, document], ["named", "document"]}
+          {[named, document], ["named", "document"]},
+          {[named, document, named], ["named", "document", "named"]}
         ] do
       assert {:ok, merged} = Merge.merge(inputs, pdf_version: 2)
 

@@ -3,27 +3,32 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
-  alias NativeElixirPdfUtilities.Validators.PdfValidator
+
+  alias NativeElixirPdfUtilities.Validators.{EmbeddedTargetValidator, PdfValidator}
 
   @doc "Reserves authored attachment names and disambiguates independent inputs before remapping their objects."
-  @spec prepare([map()]) :: {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
+  @spec prepare([map()]) ::
+          {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
   def prepare(inputs) do
     PdfValidator.with_reader_budget(fn ->
       indexed = Enum.with_index(inputs, 1)
 
       with {:ok, counts} <- count_names(indexed) do
-        if Enum.any?(counts, fn {_, count} -> count > 1 end) do
-          used = MapSet.new(Map.keys(counts), &elem(&1, 1))
+        inputs =
+          if Enum.any?(counts, fn {_, count} -> count > 1 end) do
+            used = MapSet.new(Map.keys(counts), &elem(&1, 1))
 
-          {inputs, _} =
-            Enum.map_reduce(indexed, used, fn {input, index}, used ->
-              rename_input(input, index, counts, used)
-            end)
+            {inputs, _} =
+              Enum.map_reduce(indexed, used, fn {input, index}, used ->
+                rename_input(input, index, counts, used)
+              end)
 
-          {:ok, inputs}
-        else
-          {:ok, inputs}
-        end
+            inputs
+          else
+            inputs
+          end
+
+        plan_keys(inputs)
       end
     end)
   end
@@ -78,15 +83,15 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
     if map_size(changes) == 0 do
       {input, used}
     else
-      {entries, {specs, keys}} =
-        Enum.map_reduce(entries, {%{}, %{}}, fn entry, {specs, keys} ->
-          {entry, keys} =
+      {entries, specs} =
+        Enum.map_reduce(entries, %{}, fn entry, specs ->
+          entry =
             if entry.key && counts[{:name, entry.name}] > 1 do
               name = Map.fetch!(changes, entry.name)
               bytes = renamed_key(entry.key, entry.name, name)
-              {%{entry | name: name, key: bytes}, Map.put(keys, entry.key, bytes)}
+              %{entry | name: name, key: bytes}
             else
-              {entry, keys}
+              entry
             end
 
           if counts[{:filename, entry.filename}] > 1 do
@@ -94,11 +99,11 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
             entry = %{entry | filename: name}
 
             case entry.value do
-              {:ref, id} -> {entry, {Map.put(specs, id, name), keys}}
-              spec -> {%{entry | value: rename_spec(spec, name)}, {specs, keys}}
+              {:ref, id} -> {entry, Map.put(specs, id, name)}
+              spec -> {%{entry | value: rename_spec(spec, name)}, specs}
             end
           else
-            {entry, {specs, keys}}
+            {entry, specs}
           end
         end)
 
@@ -115,9 +120,93 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
         end)
 
       input = put_in(input.catalog_features.attachments, entries)
-      {Map.merge(input, %{objects: objects, attachment_keys: keys}), used}
+      {%{input | objects: objects}, used}
     end
   end
+
+  # Name-tree keys are independent of file-specification filenames. A child
+  # PDF can refer to an exact key in its parent even though its bytes are opaque
+  # to the writer. Preserve those bindings when resolving name collisions.
+  defp plan_keys(inputs) do
+    entries =
+      for {input, index} <- Enum.with_index(inputs),
+          entry <- get_in(input, [:catalog_features, :attachments]) || [],
+          entry.key,
+          do: {index, entry}
+
+    if Enum.all?(entries, fn {_, entry} -> entry.key == entry.source_key end) do
+      {:ok, inputs}
+    else
+      with {:ok, fixed} <- fixed_keys(inputs),
+           {:ok, planned} <- compatible_keys(entries, fixed) do
+        {:ok,
+         Enum.with_index(inputs)
+         |> Enum.map(fn {input, index} ->
+           case get_in(input, [:catalog_features, :attachments]) do
+             entries when is_list(entries) ->
+               {entries, changes} =
+                 Enum.map_reduce(entries, %{}, fn entry, changes ->
+                   case Map.fetch(planned, {index, entry.source_key}) do
+                     {:ok, {name, key}} ->
+                       changes =
+                         if key == entry.source_key,
+                           do: changes,
+                           else: Map.put(changes, entry.source_key, key)
+
+                       {%{entry | name: name, key: key}, changes}
+
+                     :error ->
+                       {entry, changes}
+                   end
+                 end)
+
+               input
+               |> put_in([:catalog_features, :attachments], entries)
+               |> Map.put(:attachment_keys, changes)
+
+             nil ->
+               input
+           end
+         end)}
+      end
+    end
+  end
+
+  defp fixed_keys(inputs) do
+    inputs
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, MapSet.new()}, fn {input, index}, {:ok, fixed} ->
+      case EmbeddedTargetValidator.required_keys(input) do
+        {:ok, keys} -> {:cont, {:ok, Enum.reduce(keys, fixed, &MapSet.put(&2, {index, &1}))}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp compatible_keys(entries, fixed) do
+    rows =
+      Enum.map(entries, fn {index, entry} ->
+        id = {index, entry.source_key}
+
+        if MapSet.member?(fixed, id) do
+          {:ok, name} = InfoCodec.decode_text(entry.source_key)
+          {id, name, entry.source_key}
+        else
+          {id, entry.name, entry.key}
+        end
+      end)
+
+    if length(Enum.uniq_by(rows, &elem(&1, 1))) == length(rows) do
+      {:ok, Map.new(rows, fn {id, name, key} -> {id, {name, key}} end)}
+    else
+      unsupported(
+        "embedded PDFs require the same original attachment lookup key from different merge inputs"
+      )
+    end
+  end
+
+  defp unsupported(message),
+    do: Diagnostics.error(:document_structure, :unsupported_pdf_feature, message)
 
   defp available_name(base, extension, used, attempt) do
     PdfValidator.charge_reader_budget(:max_work, byte_size(base) + byte_size(extension) + 1)

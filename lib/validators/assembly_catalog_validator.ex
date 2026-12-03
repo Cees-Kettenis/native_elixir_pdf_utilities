@@ -502,7 +502,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
              target,
              opts
            ) do
-      {:ok, %{key: key, name: name, filename: filename, value: reference}}
+      {:ok, %{key: key, name: name, source_key: key, filename: filename, value: reference}}
     end
   end
 

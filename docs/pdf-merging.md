@@ -44,9 +44,15 @@ before all pages from the second. For only part of a document, use
   two attachments named `invoice.pdf` become `invoice_1.pdf` and
   `invoice_2.pdf`. If `invoice_1.pdf` is already in use, the first copy becomes
   `invoice_1_2.pdf`. Unique filenames keep their names. The same rule applies
-  to duplicate attachment lookup keys. Local embedded-file links follow the
-  new keys. Ambiguity within one input, or renaming keys used by a PDF with
-  retained JavaScript actions, returns a diagnostic.
+  to duplicate attachment lookup keys, with one exception. If an embedded PDF
+  links to a sibling, merge keeps the original key for that sibling. Its
+  extractable filename still receives the suffix. Links in the containing PDF
+  follow any key changes.
+
+  Merge returns a diagnostic if two inputs need the same original key or if
+  an input has ambiguous names. An unreadable embedded PDF or one with JavaScript requires its
+  parent's original keys. Retained JavaScript in the containing PDF also
+  prevents changes to its lookup keys.
 - The first input with a non-empty information dictionary or a document-level
   XMP stream supplies both the output metadata and viewer preferences. If that
   input has no preferences, the output uses PDF defaults. If no input supplies

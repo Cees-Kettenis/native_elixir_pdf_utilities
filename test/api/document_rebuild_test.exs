@@ -1025,6 +1025,113 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
              )
   end
 
+  test "an unchanged child or grandchild can still open its original sibling after merge" do
+    for version <- [1, 2], nested? <- [false, true] do
+      key = if version == 2, do: <<0xEF, 0xBB, 0xBF, "sibling.pdf">>, else: "sibling.pdf"
+      parent = if nested?, do: "<< /R /P /T 22 0 R >>", else: "22 0 R"
+
+      child =
+        pdf(["/AA << /O << /S /GoToE /D [0 /Fit] /T #{parent} >> >>"],
+          objects: [
+            {22, "<< /R /P /T << /R /C /N 23 0 R >> >>"},
+            {23, "<#{Base.encode16(key)}>"}
+          ]
+        )
+
+      child = if nested?, do: embedded("grandchild.pdf", child), else: child
+      sibling = pdf(["/Rotate 90"])
+      other_sibling = pdf(["/Rotate 180"])
+
+      bundle = fn bytes, children ->
+        assert {:ok, result} =
+                 Attachments.embed(
+                   pdf([""]),
+                   [%{filename: "sibling.pdf", bytes: bytes} | children],
+                   pdf_version: version
+                 )
+
+        result
+      end
+
+      first = bundle.(sibling, [%{filename: "child.pdf", bytes: child}])
+      second = bundle.(other_sibling, [])
+
+      for {inputs, index} <- [{[first, second], 1}, {[second, first], 2}] do
+        assert {:ok, merged} = Merge.merge(inputs, pdf_version: version)
+        assert attachment_key_contents(merged)[key] == sibling
+        assert {:ok, ^child} = Attachments.extract(merged, "child.pdf")
+        assert {:ok, ^sibling} = Attachments.extract(merged, "sibling_#{index}.pdf")
+        assert {:ok, ^other_sibling} = Attachments.extract(merged, "sibling_#{3 - index}.pdf")
+      end
+
+      competing = bundle.(other_sibling, [%{filename: "another.pdf", bytes: child}])
+
+      assert {:error, {:unsupported_pdf_feature, diagnostic}} =
+               Merge.merge([first, competing], pdf_version: version)
+
+      assert diagnostic.message =~ "same original attachment lookup key"
+    end
+  end
+
+  test "embedded external targets do not reserve local keys, while opaque children do" do
+    actions = [
+      "<< /S /GoToE /F << /Type /Filespec /F (external.pdf) /EF null >> /T << /R /P /T << /R /C /N (child.pdf) >> >> >>",
+      "<< /S /GoToE /T << /R /C /N (own-child.pdf) >> >>",
+      "<< /S /GoToE /T << /R /P /T << /R /P >> >> >>",
+      "<< /S /GoTo >>"
+    ]
+
+    other = embedded("child.pdf", "other")
+
+    for action <- actions do
+      bytes = pdf(["/AA << /O #{action} >>"])
+      assert {:ok, merged} = Merge.merge([embedded("child.pdf", bytes), other])
+
+      assert attachment_key_contents(merged) == %{
+               "child_1.pdf" => bytes,
+               "child_2.pdf" => "other"
+             }
+    end
+
+    for bytes <- ["%PDF-1.7 incomplete", pdf(["/AA << /O << /S /JavaScript /JS () >> >>"])] do
+      assert {:ok, merged} = Merge.merge([embedded("child.pdf", bytes), other])
+      assert attachment_key_contents(merged) == %{"child.pdf" => bytes, "child_2.pdf" => "other"}
+      assert {:ok, ^bytes} = Attachments.extract(merged, "child_1.pdf")
+    end
+  end
+
+  test "embedded parsing shares the input budget" do
+    first = embedded("z", "%PDF-1.7 incomplete")
+    other = embedded("z", "other")
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             NativeElixirPdfUtilities.Operation.run(Merge, :merge, fn ->
+               allowed = byte_size(first) + byte_size(other)
+               alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
+
+               :ok =
+                 ResourceBudgetValidator.reserve(
+                   :max_input_bytes,
+                   ResourceBudgetValidator.remaining(:max_input_bytes) - allowed,
+                   :limits
+                 )
+
+               Merge.merge([first, other])
+             end)
+
+    assert diagnostic.message =~ "max_input_bytes"
+  end
+
+  defp attachment_key_contents(pdf) do
+    {document, catalog} = opened(pdf)
+
+    Map.new(Enum.chunk_every(catalog["Names"]["EmbeddedFiles"]["Names"], 2), fn [{_, key}, ref] ->
+      assert {:ok, %{"EF" => %{"F" => data}}} = Reader.resolve(document, ref)
+      assert {:ok, bytes} = Reader.decoded_stream(document, data)
+      {key, bytes}
+    end)
+  end
+
   test "renamed files retain their file specification identity and local embedded go-to targets" do
     make = fn bytes, file_entry, action ->
       pdf(["/AA << /O #{action} >> /Annots [24 0 R]"],
