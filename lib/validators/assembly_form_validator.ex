@@ -261,6 +261,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
              overrides,
              convert,
              rename_fields: map_size(renames) > 0,
+             attachment_keys: Map.get(input, :attachment_keys, %{}),
              field_scope: {form, target, all_fields}
            ) do
       objects =

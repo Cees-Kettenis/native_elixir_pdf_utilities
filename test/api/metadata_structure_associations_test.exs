@@ -296,23 +296,35 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     assert {:ok, merged} = Merge.merge([document, empty], pdf_version: 2)
     assert {:ok, "document"} = Attachments.extract(merged, "shared.bin")
 
-    for inputs <- [[document, page], [page, page], [page, named], [named, document]] do
-      assert {:error, {:unsupported_pdf_feature, %{stage: :document_structure, message: message}}} =
-               Merge.merge(inputs, pdf_version: 2)
+    for {inputs, expected} <- [
+          {[document, page], ["document", "page"]},
+          {[page, page], ["page", "page"]},
+          {[page, named], ["page", "named"]},
+          {[named, document], ["named", "document"]}
+        ] do
+      assert {:ok, merged} = Merge.merge(inputs, pdf_version: 2)
 
-      assert message =~ "shared.bin"
-      assert message =~ "merge input 1 and merge input 2"
+      for {bytes, index} <- Enum.with_index(expected, 1) do
+        assert {:ok, ^bytes} = Attachments.extract(merged, "shared_#{index}.bin")
+      end
     end
+
+    assert {:ok, both} = Merge.merge([document, page], pdf_version: 2)
+    assert {:ok, associated} = Attachments.list(both)
+
+    assert Enum.sort(Enum.map(associated, &{&1.filename, &1.relationship, &1.associations})) ==
+             [{"shared_1.bin", :data, [:document]}, {"shared_2.bin", :data, [{:page, 4}]}]
 
     shared_ref =
       pdf(
         version: "2.0",
-        catalog: "/Names << /EmbeddedFiles << /Names [(alias.bin) 5 0 R] >> >> /AF [5 0 R 7 0 R]",
+        catalog: "/Names << /EmbeddedFiles << /Names [(alias.bin) 8 0 R] >> >> /AF [5 0 R 7 0 R]",
         second_page: "/AF [5 0 R]",
         objects: [
           "<< /Type /Filespec /F (shared.bin) /AFRelationship /Data /EF << /F 6 0 R >> >>",
           stream("single payload"),
-          "<< /Type /Filespec /F (shared.bin) /AFRelationship /Supplement >>"
+          "<< /Type /Filespec /F (shared.bin) /AFRelationship /Supplement >>",
+          "5 0 R"
         ]
       )
 
@@ -590,6 +602,11 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
 
     assert {:error, {:invalid_attachment, %{message: "embedded filename is ambiguous"}}} =
              Attachments.extract(source, "same.txt")
+
+    assert {:error, {:unsupported_pdf_feature, %{source: "merge input 2", message: message}}} =
+             Merge.merge([pdf(), source])
+
+    assert message =~ "same.txt"
 
     source =
       pdf(

@@ -144,7 +144,6 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
 
     with :ok <- validate_preferences(preferences, target, opts),
          {:ok, tagging} <- TaggedStructureValidator.combine(indexed, owner, target, opts),
-         {:ok, attachments} <- combine_attachments(indexed),
          {:ok, form} <- AssemblyFormValidator.combine(indexed) do
       destinations = combine_destinations(indexed)
 
@@ -153,6 +152,13 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
 
       legacy = Map.new(legacy, fn {{:name, name}, value} -> {name, value} end)
       modern = Map.new(modern, fn {{:text, name}, value} -> {name, value} end)
+
+      attachments =
+        for {input, _} <- indexed,
+            entry <- feature(input, :attachments) || [],
+            entry.key,
+            into: %{},
+            do: {entry.key, ObjectMapping.remap(entry.value, input.map)}
 
       names =
         %{}
@@ -462,26 +468,26 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
          {:ok, entries} <- PdfTreeValidator.entries(document, names["EmbeddedFiles"], "Names"),
          {:ok, named} <-
            reduce_pairs(entries, [], fn {key, value}, acc ->
-             with {:ok, spec} <- PdfValidator.dictionary(document, value),
-                  {:ok, tree_name} <- attachment_name({:hex, key}),
+             with {:ok, tree_name} <- attachment_name({:hex, key}),
                   {:ok, entry} <-
-                    attachment_entry(document, spec, value, key, tree_name, version, target, opts) do
+                    attachment_entry(document, value, key, tree_name, version, target, opts) do
                {:ok, [entry | acc]}
              end
            end),
          named_refs = MapSet.new(named, & &1.value),
          other_refs = associated |> Enum.uniq() |> Enum.reject(&MapSet.member?(named_refs, &1)),
          {:ok, embedded} <- AssociatedFileValidator.embedded_specs(document, other_refs) do
-      reduce_pairs(embedded, Enum.reverse(named), fn {value, spec}, acc ->
+      reduce_pairs(embedded, Enum.reverse(named), fn {value, _spec}, acc ->
         with {:ok, entry} <-
-               attachment_entry(document, spec, value, nil, nil, version, target, opts),
+               attachment_entry(document, value, nil, nil, version, target, opts),
              do: {:ok, [entry | acc]}
       end)
     end
   end
 
-  defp attachment_entry(document, spec, value, key, name, version, target, opts) do
-    with {:ok, filename} <- PdfValidator.optional_entry(document, spec, "UF", spec["F"]),
+  defp attachment_entry(document, value, key, name, version, target, opts) do
+    with {:ok, reference, spec} <- PdfValidator.dictionary_with_ref(document, value),
+         {:ok, filename} <- PdfValidator.optional_entry(document, spec, "UF", spec["F"]),
          {:ok, filename} <- PdfValidator.resolve(document, filename),
          {:ok, filename} <- attachment_name(filename),
          :ok <-
@@ -496,7 +502,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
              target,
              opts
            ) do
-      {:ok, %{key: key, name: name, filename: filename, value: value}}
+      {:ok, %{key: key, name: name, filename: filename, value: reference}}
     end
   end
 
@@ -588,41 +594,6 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     if Map.has_key?(combined, key) or Map.has_key?(reserved, key),
       do: unique_destination(kind, name, suffix + 1, combined, reserved),
       else: key
-  end
-
-  defp combine_attachments(indexed) do
-    reduce_pairs(indexed, {%{}, %{}}, fn {input, index}, state ->
-      entries = feature(input, :attachments) || []
-
-      reduce_pairs(entries, state, fn entry, {combined, identities} ->
-        keys = [{:filename, entry.filename} | Enum.map(List.wrap(entry.name), &{:name, &1})]
-
-        case Enum.find_value(keys, &Map.get(identities, &1)) do
-          nil ->
-            combined =
-              if entry.key,
-                do: Map.put(combined, entry.key, ObjectMapping.remap(entry.value, input.map)),
-                else: combined
-
-            {:ok, {combined, Enum.reduce(keys, identities, &Map.put(&2, &1, index))}}
-
-          first ->
-            collision(entry.key || entry.filename, first, index)
-        end
-      end)
-    end)
-    |> case do
-      {:ok, {combined, _identities}} -> {:ok, combined}
-      error -> error
-    end
-  end
-
-  defp collision(name, first, second) do
-    Diagnostics.error(
-      :document_structure,
-      :unsupported_pdf_feature,
-      "ambiguous embedded file #{inspect(name)} in merge input #{first} and merge input #{second}"
-    )
   end
 
   defp name_tree(entries) do

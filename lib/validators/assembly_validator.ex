@@ -4,6 +4,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator
   alias NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator
   alias NativeElixirPdfUtilities.Validators.AssemblyFormValidator
   alias NativeElixirPdfUtilities.Validators.FormActionValidator
@@ -39,6 +40,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     with {:ok, catalog, page_intents} <-
            PdfColorValidator.plan_output_intents(inputs, target, opts),
          inputs = Enum.zip_with(inputs, page_intents, &apply_page_intents/2),
+         {:ok, inputs} <- AssemblyAttachmentValidator.prepare(inputs),
          {:ok, inputs} <- AssemblyFormValidator.prepare_merge_fields(inputs, target),
          {:ok, inputs} <-
            MergeValidator.prepare_remapping(

@@ -54,9 +54,9 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
       Enum.reduce_while(values, {:ok, []}, fn value, {:ok, refs} ->
         with :ok <- ResourceBudgetValidator.reserve(:max_work, 1, :attachments),
              {:ref, _} <- value,
-             {:ok, spec} <- PdfValidator.dictionary(document, value),
+             {:ok, reference, spec} <- PdfValidator.dictionary_with_ref(document, value),
              {:ok, {:name, _}} <- PdfValidator.resolve(document, spec["AFRelationship"]) do
-          {:cont, {:ok, [value | refs]}}
+          {:cont, {:ok, [reference | refs]}}
         else
           {:error, _} = failure ->
             {:halt, failure}

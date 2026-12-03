@@ -411,7 +411,7 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     refute Map.has_key?(catalog, "Dests")
   end
 
-  test "preserves attachment bytes and catches key or filename collisions" do
+  test "preserves attachment bytes and reserves authored names before renaming duplicates" do
     source = embedded("item.xml", <<0, 1, 255>>)
     assert {:ok, picked} = Transform.pick_pages(source, [1])
 
@@ -430,11 +430,30 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
              {name, bytes}
            end) == [{"item.xml", <<0, 1, 255>>}, {"other.txt", "other"}]
 
-    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
-             Merge.merge([source, source])
+    for version <- [1, 2] do
+      assert {:ok, merged} =
+               Merge.merge(
+                 [
+                   source,
+                   embedded("item_1.xml", "reserved"),
+                   pdf([""]),
+                   embedded("item.xml", "fourth")
+                 ],
+                 pdf_version: version
+               )
 
-    assert message =~ "embedded file"
-    assert message =~ "merge input 1 and merge input 2"
+      assert {:ok, 4} = NativeElixirPdfUtilities.Info.page_count(merged)
+
+      expected = %{
+        "item_1_2.xml" => <<0, 1, 255>>,
+        "item_1.xml" => "reserved",
+        "item_4.xml" => "fourth"
+      }
+
+      assert {:ok, files} = Attachments.list(merged)
+      assert MapSet.new(files, & &1.filename) == MapSet.new(Map.keys(expected))
+      for {name, bytes} <- expected, do: assert({:ok, ^bytes} = Attachments.extract(merged, name))
+    end
   end
 
   test "one metadata donor supplies Info, XMP, and remapped viewer preferences" do
@@ -969,10 +988,111 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
       )
     end
 
-    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+    assert {:ok, output} =
              Merge.merge([make.("(key)", "one"), make.("<FEFF006B00650079>", "two")])
 
-    assert message =~ "merge input 1 and merge input 2"
+    {_, catalog} = opened(output)
+
+    assert [{:hex, "key_1"}, _, {:hex, <<0xFE, 0xFF, 0, ?k, 0, ?e, 0, ?y, 0, ?_, 0, ?2>>}, _] =
+             catalog["Names"]["EmbeddedFiles"]["Names"]
+
+    for name <- ["one", "two"], do: assert({:ok, "payload"} = Attachments.extract(output, name))
+  end
+
+  test "PDF 2.0 attachment keys keep their UTF-8 marker and byte ordering after suffixing" do
+    make = fn name ->
+      assert {:ok, source} =
+               Attachments.embed(pdf([""]), [%{filename: name, bytes: "payload"}], pdf_version: 2)
+
+      source
+    end
+
+    repeated = make.("invoice.pdf")
+
+    assert {:ok, merged} =
+             Merge.merge([repeated, make.("invoice_1.pdf"), repeated], pdf_version: 2)
+
+    {_, catalog} = opened(merged)
+
+    keys =
+      for [{:hex, bytes}, _] <- Enum.chunk_every(catalog["Names"]["EmbeddedFiles"]["Names"], 2),
+          do: bytes
+
+    assert keys ==
+             Enum.map(
+               ["invoice_1.pdf", "invoice_1_2.pdf", "invoice_3.pdf"],
+               &<<0xEF, 0xBB, 0xBF, &1::binary>>
+             )
+  end
+
+  test "renamed files retain their file specification identity and local embedded go-to targets" do
+    make = fn bytes, file_entry, action ->
+      pdf(["/AA << /O #{action} >> /Annots [24 0 R]"],
+        catalog: "/Names << /EmbeddedFiles << /Names [(item) #{file_entry}] >> >>",
+        objects: [
+          {20, "23 0 R"},
+          {21, stream(bytes, "/Type /EmbeddedFile")},
+          {22,
+           "<< /R /C /N (item) /T << /R /C /N (item) /T << /R /P /T << /R /P /T << /R /C /N (item) >> >> >> >> >>"},
+          {23, "<< /Type /Filespec /F (item) /EF << /F 21 0 R >> >>"},
+          {24, "<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 20 20] /FS 23 0 R >>"}
+        ]
+      )
+    end
+
+    goto = "<< /S /GoToE /D [0 /Fit] /T 22 0 R >>"
+    file = "<< /Type /Filespec /F (item) /EF << /F 21 0 R >> >>"
+    first = make.("first", "20 0 R", goto)
+    external = "<< /S /GoToE /F (external.pdf) /D [0 /Fit] /T 22 0 R >>"
+    second = make.("second", file, external)
+    assert {:ok, merged} = Merge.merge([first, second])
+    assert {:ok, "first"} = Attachments.extract(merged, "item_1")
+    assert {:ok, "second"} = Attachments.extract(merged, "item_2")
+    {doc, catalog} = opened(merged)
+    [a, b] = Enum.map(doc.pages, &page_dictionary(doc, &1))
+    assert %{"N" => {:hex, "item_1"}, "T" => %{"N" => {:string, "item"}}} = a["AA"]["O"]["T"]
+    assert get_in(a["AA"]["O"]["T"], ["T", "T", "T", "T", "N"]) == {:hex, "item_1"}
+    assert {:ok, %{"N" => {:string, "item"}}} = Reader.resolve(doc, b["AA"]["O"]["T"])
+
+    assert [{:hex, "item_1"}, first_ref, {:hex, "item_2"}, direct] =
+             catalog["Names"]["EmbeddedFiles"]["Names"]
+
+    assert {:ok, spec} = Reader.resolve(doc, first_ref)
+    assert {:ok, annotation} = Reader.resolve(doc, hd(a["Annots"]))
+    assert {:ok, ^spec} = Reader.resolve(doc, annotation["FS"])
+    assert spec["F"] == {:hex, "item_1"}
+    assert direct["F"] == {:hex, "item_2"}
+
+    short = make.("second", "20 0 R", "<< /S /GoToE /D [0 /Fit] /T << >> >>")
+    assert {:ok, short_merge} = Merge.merge([first, short])
+    {doc, _} = opened(short_merge)
+    assert page_dictionary(doc, List.last(doc.pages))["AA"]["O"]["T"] == %{}
+
+    script = make.("second", "20 0 R", "<< /S /JavaScript /JS () >>")
+
+    assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+             Merge.merge([first, script])
+
+    assert message =~ "embedded file keys"
+  end
+
+  test "Unicode filenames and extensionless files survive a second rebuild" do
+    for {original, expected} <- [
+          {"請求書.pdf", ["請求書_1.pdf", "請求書_2.pdf"]},
+          {".profile", [".profile_1", ".profile_2"]}
+        ] do
+      for target <- [1, 2] do
+        assert {:ok, merged} =
+                 Merge.merge([embedded(original, "A"), embedded(original, "B")],
+                   pdf_version: target
+                 )
+
+        assert {:ok, picked} = Transform.pick_pages(merged, [2, 1], pdf_version: target)
+
+        for {name, bytes} <- Enum.zip(expected, ["A", "B"]),
+            do: assert({:ok, ^bytes} = Attachments.extract(picked, name))
+      end
+    end
   end
 
   test "retains annotation references through indirect aliases" do

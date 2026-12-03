@@ -358,7 +358,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
                {:ok, kids} <-
                  PdfValidator.optional_entry(document, node, "Kids", [], missing_reference: :null) do
             case {pairs, kids} do
-              {pairs, []} -> collect_pairs(pairs, state)
+              {pairs, []} -> collect_pairs(document, pairs, state)
               {[], kids} -> collect_children(document, kids, depth + 1, state)
               _ -> invalid_tree()
             end
@@ -381,7 +381,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
     end
   end
 
-  defp collect_pairs(pairs, state) do
+  defp collect_pairs(document, pairs, state) do
     case pairs do
       [] ->
         {:ok, state}
@@ -390,8 +390,9 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
         with true <- MapSet.size(state.names) < Limits.get(:max_entries),
              :ok <- ResourceBudgetValidator.reserve(:max_work, 1, :limits),
              {:ok, name} <- text(key),
-             false <- MapSet.member?(state.names, name) do
-          collect_pairs(rest, %{
+             false <- MapSet.member?(state.names, name),
+             {:ok, ref, _spec} <- PdfValidator.dictionary_with_ref(document, ref) do
+          collect_pairs(document, rest, %{
             state
             | names: MapSet.put(state.names, name),
               entries: [{name, ref} | state.entries]

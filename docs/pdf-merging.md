@@ -39,8 +39,14 @@ before all pages from the second. For only part of a document, use
   updates. If an input needs field renaming, retained FDF import and JavaScript
   actions return a diagnostic because they can depend on the original names.
   Incompatible form-wide settings also return a diagnostic.
-- Embedded files keep their bytes and filenames. Ambiguous attachment names
-  return a diagnostic.
+- Embedded files keep their bytes and associations. When filenames collide
+  across inputs, merge inserts the input number before the last extension:
+  two attachments named `invoice.pdf` become `invoice_1.pdf` and
+  `invoice_2.pdf`. If `invoice_1.pdf` is already in use, the first copy becomes
+  `invoice_1_2.pdf`. Unique filenames keep their names. The same rule applies
+  to duplicate attachment lookup keys. Local embedded-file links follow the
+  new keys. Ambiguity within one input, or renaming keys used by a PDF with
+  retained JavaScript actions, returns a diagnostic.
 - The first input with a non-empty information dictionary or a document-level
   XMP stream supplies both the output metadata and viewer preferences. If that
   input has no preferences, the output uses PDF defaults. If no input supplies

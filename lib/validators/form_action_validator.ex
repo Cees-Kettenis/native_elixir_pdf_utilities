@@ -60,6 +60,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
     pending = Enum.reduce(fields, roots, fn {ref, _}, acc -> [{:owner, ref} | acc] end)
 
     scope = opts[:field_scope]
+    attachment_keys = Keyword.get(opts, :attachment_keys, %{})
 
     update_action = fn dictionary ->
       case result!(PdfValidator.resolve(document, dictionary["S"])) do
@@ -71,6 +72,15 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
 
         {:name, "Hide"} when is_map_key(dictionary, "T") ->
           Map.update!(dictionary, "T", &result!(convert.(&1)))
+
+        {:name, "GoToE"} when map_size(attachment_keys) > 0 ->
+          rename_embedded_target(document, dictionary, attachment_keys)
+
+        {:name, "JavaScript"} when map_size(attachment_keys) > 0 ->
+          fail_action!(
+            :unsupported_pdf_feature,
+            "cannot rename embedded file keys while retaining a JavaScript action"
+          )
 
         {:name, name} when name in ["JavaScript", "ImportData"] ->
           if opts[:rename_fields] do
@@ -90,6 +100,55 @@ defmodule NativeElixirPdfUtilities.Validators.FormActionValidator do
     {:ok, visit_pending(document, pending, %{}, overrides, update_action)}
   catch
     {:form_action_error, error} -> error
+  end
+
+  # A /GoToE target names a child in its parent's EmbeddedFiles tree. Only
+  # rename a step taken from this PDF, including after returning from a child.
+  defp rename_embedded_target(document, action, keys) do
+    if is_nil(result!(PdfValidator.resolve(document, action["F"], missing_reference: :null))) and
+         Map.has_key?(action, "T") do
+      Map.update!(action, "T", &rename_target_path(document, &1, keys, 0, 0))
+    else
+      action
+    end
+  end
+
+  defp rename_target_path(document, entry, keys, level, depth) do
+    result!(PdfValidator.validate_value_depth(depth))
+    PdfValidator.charge_reader_budget(:max_work, 1)
+
+    with target when is_map(target) <- result!(PdfValidator.resolve(document, entry)),
+         {:name, direction} when direction in ["C", "P"] <-
+           result!(PdfValidator.resolve(document, target["R"])) do
+      child = direction == "C"
+
+      updated =
+        with true <- child and level == 0,
+             {kind, bytes} when kind in [:hex, :string] <-
+               result!(PdfValidator.resolve(document, target["N"])),
+             {:ok, replacement} <- Map.fetch(keys, bytes) do
+          Map.put(target, "N", {:hex, replacement})
+        else
+          _ -> target
+        end
+
+      next_level = if child, do: level + 1, else: level - 1
+
+      updated =
+        if next_level >= 0 and Map.has_key?(updated, "T") do
+          Map.update!(
+            updated,
+            "T",
+            &rename_target_path(document, &1, keys, next_level, depth + 1)
+          )
+        else
+          updated
+        end
+
+      if updated == target, do: entry, else: updated
+    else
+      _ -> entry
+    end
   end
 
   defp scope_fields(document, scope, action, dictionary) do

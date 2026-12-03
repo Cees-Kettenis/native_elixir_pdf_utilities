@@ -1019,6 +1019,21 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
     end)
   end
 
+  @doc "Returns the canonical reference (or inline value) together with its resolved dictionary."
+  @spec dictionary_with_ref(document(), value()) ::
+          {:ok, value(), map()} | {:error, Diagnostics.detailed_error()}
+  def dictionary_with_ref(document, value) do
+    case value do
+      {:ref, ref} ->
+        with {:ok, id, dictionary} <-
+               with_reference_resolution([], &referenced_dictionary(document, ref, &1)),
+             do: {:ok, {:ref, id}, dictionary}
+
+      _ ->
+        with {:ok, dictionary} <- dictionary(document, value), do: {:ok, dictionary, dictionary}
+    end
+  end
+
   @doc "Compares retained PDF resources by their resolved content, including encoded stream bytes."
   @spec value_signature(document(), value()) :: {:ok, term()} | :unresolved
   def value_signature(document, value), do: value_signature(document, value, %{})
