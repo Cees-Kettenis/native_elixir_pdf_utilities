@@ -3,24 +3,30 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
-  alias NativeElixirPdfUtilities.Validators.{FormValidator, PdfValidator}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    FormTextValidator,
+    FormValidator,
+    PdfValidator,
+    PdfVersionValidator
+  }
 
   @doc false
-  @spec prepare(map(), list(), map()) ::
+  @spec prepare(map(), list(), map(), PdfVersionValidator.target()) ::
           {:ok, {map() | nil, map()}} | {:error, Diagnostics.detailed_error()}
-  def prepare(source, pages, overrides) do
+  def prepare(source, pages, overrides, target) do
     with {:ok, value} <-
            PdfValidator.resolve(source.document, source.catalog["AcroForm"],
              missing_reference: :null
            ) do
       case value do
         nil -> {:ok, {nil, overrides}}
-        _ -> prepare_form(source, pages, overrides)
+        _ -> prepare_form(source, pages, overrides, target)
       end
     end
   end
 
-  defp prepare_form(source, pages, overrides) do
+  defp prepare_form(source, pages, overrides, target) do
     with {:ok, form} <- FormValidator.inspect_document(source.context),
          {:ok, resources} <- resources(source.document, form.form["DR"]),
          {:ok, order} <- PdfValidator.optional_entry(source.document, form.form, "CO", []),
@@ -49,7 +55,18 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
           |> update_optional("CO", Enum.filter(order, &Map.has_key?(kept, &1)))
 
         names = for {ref, {name, _, _, _}} <- fields, Map.has_key?(kept, ref), do: name
-        {:ok, {%{dictionary: form_value, names: names, retained: kept}, overrides}}
+
+        with {:ok, {form_value, overrides}} <-
+               FormTextValidator.prepare(
+                 source.document,
+                 form_value,
+                 overrides,
+                 source.declaration.version,
+                 target,
+                 Enum.map(pages, fn {ref, _, _} -> {:page, ref} end)
+               ) do
+          {:ok, {%{dictionary: form_value, names: names, retained: kept}, overrides}}
+        end
       end
     else
       false -> invalid("AcroForm /CO must be an array")

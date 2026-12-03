@@ -5,12 +5,19 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   alias NativeElixirPdfUtilities.HtmlToPdf.Font
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.FormInspectionValidator
   alias NativeElixirPdfUtilities.Validators.CollectionValidator
 
   @inherited ~w(FT Ff V DV DA Q Opt MaxLen)
-  @typep walk_state :: %{fields: [map()], nodes: map(), seen: map(), widgets: map()}
+  @typep walk_state :: %{
+           fields: [map()],
+           nodes: map(),
+           seen: map(),
+           widgets: map(),
+           version: PdfVersionValidator.version() | nil
+         }
 
   @doc false
   @spec initial_choice_field(map()) :: %{
@@ -71,7 +78,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                fields: [],
                nodes: %{},
                seen: %{},
-               widgets: widgets
+               widgets: widgets,
+               version: context.declaration.version
              }),
            fields <- Enum.reverse(state.fields),
            true <- length(Enum.uniq_by(fields, & &1.name)) == length(fields) do
@@ -682,7 +690,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
               with {:ok, dictionary} <- PdfValidator.dictionary(document, ref),
                    {:ok, partial_value} <-
                      PdfValidator.optional_entry(document, dictionary, "T", {:string, ""}),
-                   {:ok, partial} <- text(partial_value),
+                   {:ok, partial} <- text(partial_value, state.version),
                    {:ok, kids} <- PdfValidator.resolve(document, Map.get(dictionary, "Kids", [])),
                    true <-
                      is_list(kids) and
@@ -719,7 +727,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                              effective,
                              name,
                              widgets,
-                             state.widgets
+                             state.widgets,
+                             state.version
                            ) do
                       {:ok,
                        %{
@@ -782,7 +791,16 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end
   end
 
-  defp prepare_field(document, ref, dictionary, effective, name, widget_dicts, page_widgets) do
+  defp prepare_field(
+         document,
+         ref,
+         dictionary,
+         effective,
+         name,
+         widget_dicts,
+         page_widgets,
+         version
+       ) do
     resolved_metadata =
       effective
       |> Map.take(~w(FT Ff Q MaxLen))
@@ -797,7 +815,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
          flags = Map.get(effective, "Ff", 0),
          true <- name != "" and is_integer(flags) and flags >= 0,
          :ok <- field_metadata(effective),
-         {:ok, choices} <- choices(document, Map.get(effective, "Opt", [])),
+         {:ok, choices} <- choices(document, Map.get(effective, "Opt", []), version),
          {:ok, widgets} <- widgets(document, widget_dicts, page_widgets),
          type <-
            (case effective["FT"] do
@@ -820,7 +838,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
               _ ->
                 :unsupported
             end),
-         {:ok, value} <- read_value(document, Map.get(effective, "V"), type),
+         {:ok, value} <- read_value(document, Map.get(effective, "V"), type, version),
          :ok <-
            FormInspectionValidator.reserve(
              :max_decoded_bytes,
@@ -955,7 +973,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end
   end
 
-  defp choices(document, value) do
+  defp choices(document, value, version) do
     with {:ok, values} <- PdfValidator.resolve(document, value), true <- is_list(values) do
       Enum.reduce_while(values, {:ok, []}, fn value, {:ok, choices} ->
         with :ok <- FormInspectionValidator.reserve(:max_entries, 1, "Opt"),
@@ -966,9 +984,9 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                   text -> {text, text}
                 end),
              {:ok, export} <- PdfValidator.resolve(document, export),
-             {:ok, export} <- text(export),
+             {:ok, export} <- text(export, version),
              {:ok, display} <- PdfValidator.resolve(document, display),
-             {:ok, display} <- text(display),
+             {:ok, display} <- text(display, version),
              :ok <-
                FormInspectionValidator.reserve(
                  :max_decoded_bytes,
@@ -990,7 +1008,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end
   end
 
-  defp read_value(document, value, type) do
+  defp read_value(document, value, type, version) do
     case {type, value} do
       {:signature, value} when is_nil(value) or is_map(value) ->
         {:ok, value}
@@ -998,6 +1016,11 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       {:signature, {:ref, _} = value} ->
         # Signature inspection preserves the opaque value; modification is unsupported.
         {:ok, value}
+
+      {:text, entry} ->
+        with {:ok, resolved} <- PdfValidator.resolve_text_or_stream(document, entry) do
+          if is_nil(resolved), do: {:ok, nil}, else: text(resolved, version)
+        end
 
       _ ->
         with {:ok, value} <- PdfValidator.resolve(document, value) do
@@ -1013,7 +1036,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                 with :ok <-
                        FormInspectionValidator.reserve(:max_entries, 1, "V"),
                      {:ok, value} <- PdfValidator.resolve(document, value),
-                     {:ok, value} <- text(value),
+                     {:ok, value} <- text(value, version),
                      :ok <-
                        FormInspectionValidator.reserve(
                          :max_decoded_bytes,
@@ -1033,8 +1056,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
             {:unsupported, value} when is_map(value) ->
               {:ok, value}
 
-            {type, value} when type in [:text, :choice, :pushbutton, :unsupported] ->
-              text(value)
+            {type, value} when type in [:choice, :pushbutton, :unsupported] ->
+              text(value, version)
 
             _ ->
               error(:invalid_form, "field V value does not match its #{type} field type")
@@ -1043,10 +1066,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end
   end
 
-  defp text(value) do
+  defp text(value, version) do
     case value do
       {kind, bytes} when kind in [:string, :hex] ->
-        case InfoCodec.decode_text(bytes) do
+        case InfoCodec.decode_text_for_version(bytes, version) do
           {:ok, text} -> {:ok, text}
           :error -> error(:invalid_form, "form text encoding is invalid")
         end

@@ -28,6 +28,8 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
   end
 
   @doc false
+  @spec decode_text_for_version(binary(), PdfVersionValidator.version() | nil) ::
+          {:ok, String.t()} | :error
   def decode_text_for_version(bytes, version) do
     case bytes do
       <<0xEF, 0xBB, 0xBF, _::binary>> when version < {2, 0} -> decode_pdf_doc(bytes)

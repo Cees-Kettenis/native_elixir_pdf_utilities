@@ -82,7 +82,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
 
   defp prepare_plain_merge(context, input, target, opts) do
     with pages = retained_pages(Enum.with_index(context.pages, 1), %{}),
-         {:ok, intents} <- prepare_page_features(context, pages, target, opts) do
+         {:ok, intents} <- prepare_page_features(context, context.document, pages, target, opts) do
       resources = Map.new(context.pages, &{&1.ref, &1.resources})
 
       case validate_object_features(context.document, input.objects, resources, target, opts) do
@@ -204,10 +204,16 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
              source.page_tree_refs
            ),
          pages = retained_pages(Enum.zip(selected_pages, page_numbers), overrides),
-         {:ok, intents} <- prepare_page_features(source, pages, target, opts),
+         {:ok, {form, overrides}} <-
+           AssemblyFormValidator.prepare(source, pages, overrides, target),
+         annotation_document =
+           if(form && source.declaration.version != target,
+             do: PdfValidator.with_object_values(source.document, overrides),
+             else: source.document
+           ),
+         {:ok, intents} <- prepare_page_features(source, annotation_document, pages, target, opts),
          {:ok, features} <- AssemblyCatalogValidator.prepare(source, pages, target, opts),
          features = Map.put(features, :open_action, open_action),
-         {:ok, {form, overrides}} <- AssemblyFormValidator.prepare(source, pages, overrides),
          {:ok, {tags, overrides}} <-
            TaggedStructureValidator.prepare(source, pages, form, overrides, target, opts),
          feature_values = [
@@ -248,10 +254,10 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     end)
   end
 
-  defp prepare_page_features(source, pages, target, opts) do
+  defp prepare_page_features(source, document, pages, target, opts) do
     with :ok <-
            PdfAnnotationValidator.validate_for_target(
-             source.document,
+             document,
              pages,
              source.declaration.version,
              target,

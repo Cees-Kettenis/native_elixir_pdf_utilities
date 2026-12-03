@@ -1019,6 +1019,52 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
     end)
   end
 
+  @doc "Overlays prepared indirect values for checks that must see the pending document."
+  @spec with_object_values(document(), %{ref() => value()}) :: document()
+  def with_object_values(document, overrides) do
+    objects =
+      Enum.reduce(overrides, document.objects, fn {ref, value}, objects ->
+        Map.update!(objects, ref, &%{&1 | value: value})
+      end)
+
+    %{document | objects: objects}
+  end
+
+  @doc "Resolves a field value, reading decoded bytes for a text stream (ISO 32000, 7.9.3)."
+  @spec resolve_text_or_stream(document(), value()) ::
+          {:ok, value()} | {:error, Diagnostics.detailed_error()}
+  def resolve_text_or_stream(document, entry) do
+    case entry do
+      {:ref, ref} ->
+        with_reference_resolution([], fn opts ->
+          with {:ok, value, terminal, _} <- resolve_reference(document, ref, %{}, 0, opts) do
+            if match?(%{stream: bytes} when is_binary(bytes), document.objects[terminal]) do
+              with {:ok, nil} <- resolve(document, value["F"], opts),
+                   {:ok, prepared} <- prepare_decoded_stream(document, {:ref, terminal}, opts),
+                   {:ok, bytes} <- Reader.decode_prepared_stream(prepared) do
+                {:ok, {:string, bytes}}
+              else
+                {:ok, _file} ->
+                  Diagnostics.error(
+                    :forms,
+                    :unsupported_pdf_feature,
+                    "external-file text streams cannot be read"
+                  )
+
+                error ->
+                  error
+              end
+            else
+              {:ok, value}
+            end
+          end
+        end)
+
+      value ->
+        {:ok, value}
+    end
+  end
+
   @doc "Checks selected artwork and retained annotations against the layer configuration available to the output."
   @spec validate_artwork_import(context()) :: :ok | {:error, {atom(), Diagnostics.diagnostic()}}
   @spec validate_artwork_import(context(), :all | Enumerable.t()) ::

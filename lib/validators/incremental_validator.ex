@@ -7,6 +7,7 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
 
   alias NativeElixirPdfUtilities.Validators.{
     AttachmentValidator,
+    FormTextValidator,
     InfoValidator,
     OutlineValidator,
     PdfAnnotationValidator,
@@ -56,7 +57,7 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
            :ok <- validate_extensions(context.declaration, target),
            {:ok, identifier} <- resolve_identifier(context.document),
            :ok <- validate_identifier_size(identifier, source, target),
-           :ok <- validate_revision_features(context, objects, target) do
+           {:ok, objects} <- prepare_revision_features(context, objects, target) do
         repair_identifier? = target == {2, 0} and is_nil(identifier)
 
         if objects == [] and source == target and not repair_identifier? do
@@ -106,7 +107,7 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     end
   end
 
-  defp validate_revision_features(context, objects, target) do
+  defp prepare_revision_features(context, objects, target) do
     if target == {2, 0} do
       changes =
         Map.new(objects, fn {id, generation, body} ->
@@ -132,18 +133,56 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
 
       source = context.declaration.version
 
-      with :ok <- validate_upgrade_text(context, document, changes) do
-        PdfAnnotationValidator.validate_for_target(document, pages, source, target, [])
+      catalog = Map.get(changes, context.catalog_ref, %{value: context.catalog}).value
+
+      with :ok <- validate_upgrade_text(context, document, catalog),
+           {:ok, {objects, document}} <-
+             if(source != target and catalog["AcroForm"] != nil,
+               do: prepare_form_upgrade(context, catalog, document, objects, source),
+               else: {:ok, {objects, document}}
+             ),
+           :ok <- PdfAnnotationValidator.validate_for_target(document, pages, source, target, []) do
+        {:ok, objects}
       end
     else
-      :ok
+      {:ok, objects}
     end
   end
 
-  defp validate_upgrade_text(context, document, changes) do
-    if context.declaration.version < {2, 0} do
-      catalog = Map.get(changes, context.catalog_ref, %{value: context.catalog}).value
+  defp prepare_form_upgrade(context, catalog, document, objects, source) do
+    catalog_ref = context.catalog_ref
+    roots = [{:catalog, catalog_ref} | Enum.map(context.pages, &{:page, &1.ref})]
 
+    with {:ok, form} <-
+           PdfValidator.optional_entry(document, catalog, "AcroForm", %{},
+             missing_reference: :null
+           ),
+         {:ok, form} <- PdfValidator.dictionary(document, form),
+         {:ok, {updated, patches}} <-
+           FormTextValidator.prepare(document, form, %{}, source, {2, 0}, roots) do
+      patches =
+        if updated == form,
+          do: patches,
+          else:
+            Map.update(
+              patches,
+              catalog_ref,
+              Map.put(catalog, "AcroForm", updated),
+              &Map.put(&1, "AcroForm", updated)
+            )
+
+      # Patches were prepared from the pending revision, including any new field values.
+      entries = for {{id, gen}, value} <- patches, do: {id, gen, {:value, value}}
+
+      objects =
+        entries ++ Enum.reject(objects, fn {id, gen, _} -> Map.has_key?(patches, {id, gen}) end)
+
+      {:ok, {objects, PdfValidator.with_object_values(document, patches)}}
+    end
+  end
+
+  defp validate_upgrade_text(context, document, catalog) do
+    if context.declaration.version < {2, 0} do
       with :ok <- InfoValidator.validate_pdf20_upgrade(document),
            :ok <- OutlineValidator.validate_pdf20_upgrade(document, catalog) do
         # Attachment writes retain the existing file specifications when they
