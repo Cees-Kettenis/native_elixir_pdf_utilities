@@ -47,10 +47,12 @@ before all pages from the second. For only part of a document, use
   to duplicate attachment lookup keys, with one exception. If an embedded PDF
   links to a sibling, merge keeps the original key for that sibling. Its
   extractable filename still receives the suffix. Links in the containing PDF
-  follow any key changes.
+  follow any key changes. Merge adjusts key encodings when raw-byte order and
+  decoded-name order would disagree.
 
-  Merge returns a diagnostic if two inputs need the same original key or if
-  an input has ambiguous names. An unreadable embedded PDF or one with JavaScript requires its
+  Merge returns a diagnostic if two inputs need the same original key, if
+  required keys cannot be ordered compatibly, or if an input has ambiguous
+  names. An unreadable embedded PDF or one with JavaScript requires its
   parent's original keys. Retained JavaScript in the containing PDF also
   prevents changes to its lookup keys.
 - The first input with a non-empty information dictionary or a document-level

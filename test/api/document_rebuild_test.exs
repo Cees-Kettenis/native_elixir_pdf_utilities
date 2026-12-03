@@ -1073,6 +1073,52 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     end
   end
 
+  test "mixed key encodings retain raw and decoded order and local link destinations" do
+    make = fn key, name, bytes, version ->
+      hex = "<#{Base.encode16(key)}>"
+
+      pdf(["/AA << /O << /S /GoToE /D [0 /Fit] /T << /R /C /N #{hex} >> >> >>"],
+        version: version,
+        catalog: "/Names << /EmbeddedFiles << /Names [#{hex} 20 0 R] >> >>",
+        objects: [
+          {20, "<< /Type /Filespec /F (#{name}) /EF << /F 21 0 R /UF 22 0 R >> >>"},
+          {21, stream(bytes, "/Type /EmbeddedFile")},
+          {22, "null"}
+        ]
+      )
+    end
+
+    for {new_name, old_name} <- [{"invoice.txt", "invoice.txt"}, {"alpha", "zebra"}] do
+      new = make.(<<0xEF, 0xBB, 0xBF, new_name::binary>>, new_name, "new", "2.0")
+      old = make.(old_name, old_name, "old", "1.7")
+
+      for {inputs, expected} <- [{[new, old], ["new", "old"]}, {[old, new], ["old", "new"]}] do
+        assert {:ok, merged} = Merge.merge(inputs, pdf_version: 2)
+        {document, catalog} = opened(merged)
+        contents = attachment_key_contents(merged)
+
+        keys =
+          for [{:hex, key}, _ref] <-
+                Enum.chunk_every(catalog["Names"]["EmbeddedFiles"]["Names"], 2),
+              do: key
+
+        names =
+          Enum.map(keys, fn key ->
+            assert {:ok, name} = NativeElixirPdfUtilities.Pdf.InfoCodec.decode_text(key)
+            name
+          end)
+
+        assert keys == Enum.sort(keys)
+        assert names == Enum.sort(names)
+
+        for {page, bytes} <- Enum.zip(document.pages, expected) do
+          assert {_, key} = get_in(page_dictionary(document, page), ["AA", "O", "T", "N"])
+          assert contents[key] == bytes
+        end
+      end
+    end
+  end
+
   test "embedded external targets do not reserve local keys, while opaque children do" do
     actions = [
       "<< /S /GoToE /F << /Type /Filespec /F (external.pdf) /EF null >> /T << /R /P /T << /R /C /N (child.pdf) >> >> >>",
@@ -1100,8 +1146,18 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     end
   end
 
-  test "embedded parsing shares the input budget" do
-    first = embedded("z", "%PDF-1.7 incomplete")
+  test "incompatible immutable key orders are diagnosed and embedded parsing shares the input budget" do
+    child = "%PDF-1.7 incomplete"
+    first = embedded("z", child)
+
+    assert {:ok, second} =
+             Attachments.embed(pdf([""]), [%{filename: "a", bytes: child}], pdf_version: 2)
+
+    assert {:error, {:unsupported_pdf_feature, diagnostic}} =
+             Merge.merge([first, second], pdf_version: 2)
+
+    assert diagnostic.message =~ "order attachment lookup keys"
+
     other = embedded("z", "other")
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =

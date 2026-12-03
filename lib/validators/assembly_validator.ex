@@ -40,7 +40,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
     with {:ok, catalog, page_intents} <-
            PdfColorValidator.plan_output_intents(inputs, target, opts),
          inputs = Enum.zip_with(inputs, page_intents, &apply_page_intents/2),
-         {:ok, inputs} <- AssemblyAttachmentValidator.prepare(inputs),
+         {:ok, inputs} <- AssemblyAttachmentValidator.prepare(inputs, target),
          {:ok, inputs} <- AssemblyFormValidator.prepare_merge_fields(inputs, target),
          {:ok, inputs} <-
            MergeValidator.prepare_remapping(

@@ -4,12 +4,16 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
 
-  alias NativeElixirPdfUtilities.Validators.{EmbeddedTargetValidator, PdfValidator}
+  alias NativeElixirPdfUtilities.Validators.{
+    EmbeddedTargetValidator,
+    PdfValidator,
+    PdfVersionValidator
+  }
 
   @doc "Reserves authored attachment names and disambiguates independent inputs before remapping their objects."
-  @spec prepare([map()]) ::
+  @spec prepare([map()], PdfVersionValidator.target()) ::
           {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
-  def prepare(inputs) do
+  def prepare(inputs, target) do
     PdfValidator.with_reader_budget(fn ->
       indexed = Enum.with_index(inputs, 1)
 
@@ -28,7 +32,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
             inputs
           end
 
-        plan_keys(inputs)
+        plan_keys(inputs, target)
       end
     end)
   end
@@ -126,19 +130,22 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
 
   # Name-tree keys are independent of file-specification filenames. A child
   # PDF can refer to an exact key in its parent even though its bytes are opaque
-  # to the writer. Preserve those bindings when resolving name collisions.
-  defp plan_keys(inputs) do
+  # to the writer. Preserve those bindings before choosing an interoperable order.
+  defp plan_keys(inputs, target) do
     entries =
       for {input, index} <- Enum.with_index(inputs),
           entry <- get_in(input, [:catalog_features, :attachments]) || [],
           entry.key,
           do: {index, entry}
 
-    if Enum.all?(entries, fn {_, entry} -> entry.key == entry.source_key end) do
+    names = Enum.map(entries, fn {_, entry} -> {entry.name, entry.key} end)
+
+    if length(inputs) == 1 or
+         (Enum.all?(entries, fn {_, e} -> e.key == e.source_key end) and ordered?(names)) do
       {:ok, inputs}
     else
       with {:ok, fixed} <- fixed_keys(inputs),
-           {:ok, planned} <- compatible_keys(entries, fixed) do
+           {:ok, planned} <- compatible_keys(entries, fixed, target) do
         {:ok,
          Enum.with_index(inputs)
          |> Enum.map(fn {input, index} ->
@@ -183,7 +190,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
     end)
   end
 
-  defp compatible_keys(entries, fixed) do
+  defp compatible_keys(entries, fixed, target) do
     rows =
       Enum.map(entries, fn {index, entry} ->
         id = {index, entry.source_key}
@@ -196,13 +203,59 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
         end
       end)
 
-    if length(Enum.uniq_by(rows, &elem(&1, 1))) == length(rows) do
-      {:ok, Map.new(rows, fn {id, name, key} -> {id, {name, key}} end)}
-    else
-      unsupported(
-        "embedded PDFs require the same original attachment lookup key from different merge inputs"
-      )
+    names = Enum.map(rows, fn {_id, name, key} -> {name, key} end)
+
+    cond do
+      length(Enum.uniq_by(names, &elem(&1, 0))) != length(names) ->
+        unsupported(
+          "embedded PDFs require the same original attachment lookup key from different merge inputs"
+        )
+
+      ordered?(names) ->
+        {:ok, Map.new(rows, fn {id, name, key} -> {id, {name, key}} end)}
+
+      true ->
+        # In decoded-name order, choose the smallest available byte string
+        # above the previous key. This leaves every feasible choice open for
+        # later entries, including exact keys needed by embedded PDFs.
+        rows
+        |> Enum.sort_by(&elem(&1, 1))
+        |> Enum.reduce_while({:ok, %{}, nil}, fn {id, name, key}, {:ok, planned, previous} ->
+          choices =
+            if MapSet.member?(fixed, id) do
+              [key]
+            else
+              utf16 = <<0xFE, 0xFF>> <> :unicode.characters_to_binary(name, :utf8, {:utf16, :big})
+
+              [
+                key,
+                elem(InfoCodec.encode_text(name, target), 1),
+                elem(InfoCodec.encode_text(name), 1),
+                utf16
+              ]
+            end
+
+          case choices |> Enum.sort() |> Enum.find(&(previous == nil or &1 > previous)) do
+            nil ->
+              {:halt,
+               unsupported(
+                 "cannot order attachment lookup keys compatibly while preserving embedded PDF links"
+               )}
+
+            next ->
+              {:cont, {:ok, Map.put(planned, id, {name, next}), next}}
+          end
+        end)
+        |> case do
+          {:ok, planned, _last} -> {:ok, planned}
+          error -> error
+        end
     end
+  end
+
+  defp ordered?(names) do
+    keys = names |> Enum.sort() |> Enum.map(&elem(&1, 1))
+    keys == Enum.sort(keys)
   end
 
   defp unsupported(message),
