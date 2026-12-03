@@ -1073,6 +1073,64 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     end
   end
 
+  test "adding attachments to a merged PDF preserves its exact embedded link targets" do
+    sibling = pdf(["/Rotate 90"])
+
+    child =
+      pdf([
+        "/AA << /O << /S /GoToE /D [0 /Fit] /T << /R /P /T << /R /C /N (sibling.pdf) >> >> >> >>"
+      ])
+
+    assert {:ok, bundle} =
+             Attachments.embed(pdf([""]), [
+               %{filename: "sibling.pdf", bytes: sibling},
+               %{filename: "child.pdf", bytes: child}
+             ])
+
+    assert {:ok, other} =
+             Attachments.embed(pdf([""]), [%{filename: "sibling.pdf", bytes: pdf([""])}],
+               pdf_version: 2
+             )
+
+    assert {:ok, merged} = Merge.merge([bundle, other], pdf_version: 2)
+    bindings = attachment_key_contents(merged)
+    assert bindings["sibling.pdf"] == sibling
+
+    for {source, opts} <- [{merged, []}, {bundle, [pdf_version: 2]}] do
+      original = attachment_key_contents(source)
+
+      updated =
+        Enum.reduce(["added.txt", "zz.txt"], source, fn filename, current ->
+          assert {:ok, output} =
+                   Attachments.embed(current, [%{filename: filename, bytes: filename}], opts)
+
+          assert {:ok, ^filename} = Attachments.extract(output, filename)
+          assert Map.take(attachment_key_contents(output), Map.keys(original)) == original
+          {_document, catalog} = opened(output)
+
+          keys =
+            for [{_, key}, _] <- Enum.chunk_every(catalog["Names"]["EmbeddedFiles"]["Names"], 2),
+                do: key
+
+          assert keys == Enum.sort(keys)
+
+          names =
+            Enum.map(keys, fn raw ->
+              {:ok, name} = NativeElixirPdfUtilities.Pdf.InfoCodec.decode_text(raw)
+              name
+            end)
+
+          assert names == Enum.sort(names)
+          output
+        end)
+
+      assert {:ok, ^child} = Attachments.extract(updated, "child.pdf")
+
+      assert {:error, {:invalid_attachment, _}} =
+               Attachments.embed(updated, [%{filename: "sibling.pdf", bytes: "duplicate"}])
+    end
+  end
+
   test "PDF 1.7 retains distinct Unicode names when UTF-16 and decoded ordering disagree" do
     names = ["\uE000.txt", "🧾.txt"]
     inputs = Enum.map(names, &embedded(&1, &1))

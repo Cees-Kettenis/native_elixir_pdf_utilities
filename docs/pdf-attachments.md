@@ -27,8 +27,9 @@ Each input map requires binary `:bytes` and a UTF-8 `:filename`. Optional
 `..`, or contain path separators or NUL. Unknown metadata keys and duplicate
 names are rejected, including collisions with existing attachments.
 
-Existing attachments and unrelated catalog name trees are preserved. Writes
-are incremental and reject signed documents. They keep PDF 2.0 inputs at 2.0
+Adding a file preserves existing attachments, their exact lookup keys, and
+unrelated catalog name trees. Links from embedded PDFs can still resolve
+their original targets. Writes are incremental and reject signed documents. They keep PDF 2.0 inputs at 2.0
 and otherwise default to 1.7. Filenames and
 descriptions use Unicode text strings in the selected version. Empty input
 follows the [incremental version rules](pdf-information.md#updating-information).

@@ -89,7 +89,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
       with {:ok, names} <- PdfValidator.optional_entry(document, catalog, "Names", %{}, opts),
            {:ok, names} <- PdfValidator.dictionary(document, names, opts),
            {:ok, tree} <- PdfValidator.optional_entry(document, names, "EmbeddedFiles", nil, opts),
-           {:ok, entries} <- name_tree(document, tree) do
+           {:ok, entries, _keys} <- name_tree(document, tree) do
         Enum.reduce_while(entries, :ok, fn {_name, spec}, :ok ->
           case validate_file_spec_text(document, spec, "/Names /EmbeddedFiles", opts) do
             :ok -> {:cont, :ok}
@@ -127,7 +127,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
     with {:ok, names_value} <-
            PdfValidator.optional_entry(document, context.catalog, "Names", %{}),
          {:ok, names} <- PdfValidator.dictionary(document, names_value),
-         {:ok, entries} <- name_tree(document, Map.get(names, "EmbeddedFiles")),
+         {:ok, entries, keys} <- name_tree(document, Map.get(names, "EmbeddedFiles")),
          {:ok, associations} <- associations(context),
          locations = index_locations(associations),
          {:ok, inspected_entries} <- inspect_entries(document, entries, locations) do
@@ -178,6 +178,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
            %{
              names: names,
              entries: entries,
+             keys: keys,
              files: Enum.reverse(files),
              stored_bytes: total,
              associations: associations
@@ -324,12 +325,12 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
 
   defp name_tree(document, root) do
     if is_nil(root) do
-      {:ok, []}
+      {:ok, [], %{}}
     else
-      state = %{nodes: 0, seen: MapSet.new(), names: MapSet.new(), entries: []}
+      state = %{nodes: 0, seen: MapSet.new(), keys: %{}, entries: []}
 
       with {:ok, state} <- collect_node(document, root, 0, state),
-           do: {:ok, Enum.reverse(state.entries)}
+           do: {:ok, Enum.reverse(state.entries), state.keys}
     end
   end
 
@@ -387,14 +388,14 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
         {:ok, state}
 
       [key, ref | rest] ->
-        with true <- MapSet.size(state.names) < Limits.get(:max_entries),
+        with true <- map_size(state.keys) < Limits.get(:max_entries),
              :ok <- ResourceBudgetValidator.reserve(:max_work, 1, :limits),
              {:ok, name} <- text(key),
-             false <- MapSet.member?(state.names, name),
+             false <- Map.has_key?(state.keys, name),
              {:ok, ref, _spec} <- PdfValidator.dictionary_with_ref(document, ref) do
           collect_pairs(document, rest, %{
             state
-            | names: MapSet.put(state.names, name),
+            | keys: Map.put(state.keys, name, elem(key, 1)),
               entries: [{name, ref} | state.entries]
           })
         else

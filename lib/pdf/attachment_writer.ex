@@ -1,17 +1,17 @@
 defmodule NativeElixirPdfUtilities.Pdf.AttachmentWriter do
   @moduledoc false
   alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, InfoCodec}
-  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Validators.{AttachmentKeyValidator, PdfVersionValidator}
 
   @doc false
   @spec write(map(), map(), [map()], PdfVersionValidator.target()) ::
           {:ok, binary()} | {:error, {atom(), map()}}
   def write(context, existing, attachments, version) do
-    {entries, objects, associations, _next} =
+    {entries, keys, objects, associations, _next} =
       Enum.reduce(
         attachments,
-        {existing.entries, [], %{}, context.document.trailer["Size"]},
-        fn file, {entries, objects, associations, id} ->
+        {existing.entries, existing.keys, [], %{}, context.document.trailer["Size"]},
+        fn file, {entries, keys, objects, associations, id} ->
           stream = %{
             "Type" => {:name, "EmbeddedFile"},
             "Subtype" => {:name, file.mime_type},
@@ -41,17 +41,25 @@ defmodule NativeElixirPdfUtilities.Pdf.AttachmentWriter do
                 {stream, spec, associations}
             end
 
-          {[{file.filename, ref} | entries],
+          keys = Map.put(keys, file.filename, elem(spec["UF"], 1))
+
+          {[{file.filename, ref} | entries], keys,
            [{id, 0, {:stream, stream, file.bytes}}, {id + 1, 0, {:value, spec}} | objects],
            associations, id + 2}
         end
       )
 
+    # An existing key may be the exact byte string in an unchanged GoToE target.
+    keys = AttachmentKeyValidator.encodings(keys, existing.keys, version)
+
     pairs =
       entries
-      |> Enum.map(fn {name, ref} -> {InfoCodec.encode_text(name, version), ref} end)
+      |> Enum.map(fn {name, ref} ->
+        bytes = Map.fetch!(keys, name)
+        {{if(bytes == name, do: :string, else: :hex), bytes}, ref}
+      end)
       |> Enum.sort_by(fn {{_, bytes}, _} -> bytes end)
-      |> Enum.flat_map(fn {name, ref} -> [name, ref] end)
+      |> Enum.flat_map(fn {key, ref} -> [key, ref] end)
 
     names = Map.put(existing.names, "EmbeddedFiles", %{"Names" => pairs})
     catalog = Map.put(context.catalog, "Names", names)
