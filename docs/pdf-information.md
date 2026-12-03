@@ -63,7 +63,8 @@ Updates preserve unrelated XML properties and metadata. An XMP packet that
 cannot be safely updated returns a diagnostic. Earlier revisions still
 contain their original metadata.
 
-Incremental edits default to effective PDF 1.7. Use `pdf_version: 1` to
+Incremental edits keep PDF 2.0 when the header or active catalog declares it.
+Edits to 1.x inputs default to PDF 1.7. Use `pdf_version: 1` to
 select 1.7 explicitly or `pdf_version: 2` to select 2.0. A revision that
 would lower the effective version returns a diagnostic. The original header
 stays in place and an upgrade is declared in the active catalog.

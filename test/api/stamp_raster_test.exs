@@ -129,8 +129,10 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
                 {:value, Map.put(context.catalog, "Version", {:name, "2.0"})}}
              ])
 
-    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} = Stamp.overlay(newer, hidden)
-    assert {:ok, revised} = Stamp.overlay(newer, hidden, pdf_version: 2)
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Stamp.overlay(newer, hidden, pdf_version: 1)
+
+    assert {:ok, revised} = Stamp.overlay(newer, hidden)
     assert {:ok, revised_context} = Reader.read_validated(revised)
     assert revised_context.catalog["Version"] == {:name, "2.0"}
     assert {:ok, combined} = Merge.merge(layers)

@@ -69,7 +69,7 @@ Detection reuses existing bookmarks. Otherwise it guesses headings from text
 size and position. Review the result for your document. It does not perform OCR.
 `Outlines.automatic(pdf)` combines detection and writing when no review is needed.
 `Outlines.put/3` and `Outlines.automatic/2` accept `pdf_version: 2` for PDF 2.0
-revisions. The default is effective PDF 1.7. See the
+revisions. By default they keep PDF 2.0 inputs at 2.0 and use 1.7 for 1.x inputs. See the
 [incremental version rules](pdf-information.md#updating-information).
 
 If no suitable text or existing bookmarks are found, detection returns a

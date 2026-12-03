@@ -49,9 +49,17 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
 
       assert message =~ "PDF 2.0" and message =~ "PDF 1.7"
     end
+  end
 
-    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
-             Info.put(version_two, %{title: "Edited"})
+  test "a title edit detects PDF 2.0 from the header or active catalog and writes XMP" do
+    for source <- [pdf("2.0"), pdf("1.7", catalog: "/Version /2.0")] do
+      assert {:ok, edited} = Info.put(source, %{title: "Révision"})
+      assert_revision(source, edited, "2.0")
+      assert {:ok, %{title: "Révision"}} = Info.get(edited)
+      assert {:ok, context} = Reader.read_validated(edited)
+      assert {:ref, _} = context.catalog["Metadata"]
+      assert is_nil(context.document.trailer["Info"])
+    end
   end
 
   test "a matching PDF 2.0 target repairs missing identifiers in one minimal revision" do
@@ -417,7 +425,9 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
       assert_revision(source, ordinary, "1.7")
       assert {:ok, explicit} = stamp.(source, pdf_version: 2)
       assert_revision(source, explicit, "2.0")
-      assert {:ok, text} = Text.extract(explicit, layout: false)
+      assert {:ok, restamped} = stamp.(explicit, [])
+      assert_revision(explicit, restamped, "2.0")
+      assert {:ok, text} = Text.extract(restamped, layout: false)
       assert text =~ fragment
 
       assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
@@ -443,7 +453,9 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
 
     assert {:ok, updated} = Stamp.overlay(source, artwork, pdf_version: 2, opacity: 0.5)
     assert_revision(source, updated, "2.0")
-    assert {:ok, document} = Reader.read(updated)
+    assert {:ok, restamped} = Stamp.overlay(updated, artwork)
+    assert_revision(updated, restamped, "2.0")
+    assert {:ok, document} = Reader.read(restamped)
 
     assert Enum.any?(document.objects, fn {_, object} ->
              object.value == %{"UseBlackPtComp" => {:name, "ON"}}
@@ -503,6 +515,15 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
       assert {:ok, ^updated} = Attachments.embed(updated, [], pdf_version: family)
     end
 
+    source20 = pdf("1.7", catalog: "/Version /2.0")
+    associated = Map.merge(file, %{association: :document, relationship: :data})
+    assert {:ok, updated} = Attachments.embed(source20, [associated])
+    assert_revision(source20, updated, "2.0")
+
+    assert {:ok, [%{filename: ^filename, description: ^description, relationship: :data}]} =
+             Attachments.list(updated)
+
+    assert {:ok, ^bytes} = Attachments.extract(updated, filename)
     assert {:ok, ordinary} = Attachments.embed(source, [file])
     assert_revision(source, ordinary, "1.7")
   end
@@ -519,16 +540,18 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
     assert {:ok, filled} = Forms.fill(source, %{"approver" => "Approved"}, pdf_version: 2)
     assert_revision(source, filled, "2.0")
     assert {:ok, [%{name: "approver", value: "Approved"}]} = Forms.fields(filled)
-    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} = Forms.flatten(filled)
 
-    assert {:ok, flattened} = Forms.flatten(filled, pdf_version: 2)
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Forms.flatten(filled, pdf_version: 1)
+
+    assert {:ok, flattened} = Forms.flatten(filled)
     assert_revision(filled, flattened, "2.0")
     assert {:ok, []} = Forms.fields(flattened)
     assert {:ok, text} = Text.extract(flattened)
     assert text =~ "Approved"
 
     assert {:ok, combined} =
-             Forms.fill(source, %{"approver" => "Signed"}, flatten: true, pdf_version: 2)
+             Forms.fill(empty_upgrade, %{"approver" => "Signed"}, flatten: true)
 
     assert {:ok, %{trailer: %{"Prev" => previous}}} = Reader.probe(combined)
 
@@ -536,7 +559,7 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
       :binary.match(combined, "\n%%EOF\n", scope: {previous, byte_size(combined) - previous})
 
     intermediate = binary_part(combined, 0, end_of_fill + size)
-    assert_revision(source, intermediate, "2.0")
+    assert_revision(empty_upgrade, intermediate, "2.0")
     assert_revision(intermediate, combined, "2.0")
     assert {:ok, []} = Forms.fields(combined)
     assert {:ok, text} = Text.extract(combined)
@@ -548,9 +571,11 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
     assert {:ok, updated} = Outlines.put(source, [{"Chapter", 1}], pdf_version: 2)
     assert_revision(source, updated, "2.0")
     assert {:ok, [%{title: "Chapter", page: 1}]} = Outlines.get(updated)
-    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} = Outlines.put(updated, [])
 
-    assert {:ok, removed} = Outlines.put(updated, [], pdf_version: 2)
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Outlines.put(updated, [], pdf_version: 1)
+
+    assert {:ok, removed} = Outlines.put(updated, [])
     assert_revision(updated, removed, "2.0")
     assert {:ok, []} = Outlines.get(removed)
     assert {:ok, ^removed} = Outlines.put(removed, [], pdf_version: 2)

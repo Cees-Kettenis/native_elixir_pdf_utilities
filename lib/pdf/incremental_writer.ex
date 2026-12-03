@@ -47,15 +47,15 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
           {:ok, :unchanged} ->
             {:ok, pdf}
 
-          {:ok, {trailer, objects}} ->
-            with :ok <- ModificationValidator.revision(context, objects, target),
+          {:ok, {trailer, objects, version}} ->
+            with :ok <- ModificationValidator.revision(context, objects, version),
                  :ok <- IncrementalValidator.validate_revision_capacity(context),
                  :ok <- IncrementalValidator.validate_root(trailer),
                  {protection, objects} = revision_protection(context, objects),
                  :ok <-
                    ProtectionValidator.preserve(
                      protection,
-                     target || {1, 7},
+                     version,
                      Map.get(context, :declaration)
                    ) do
               write_increment(pdf, trailer, previous_xref_offset, objects, protection)
@@ -108,7 +108,7 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
 
   defp prepare_revision(context, objects, target) do
     case target do
-      :preserve -> {:ok, {context.document.trailer, objects}}
+      :preserve -> {:ok, {context.document.trailer, objects, :preserve}}
       target -> IncrementalValidator.prepare_revision(context, objects, target)
     end
   end

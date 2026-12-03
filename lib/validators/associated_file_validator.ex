@@ -19,8 +19,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
     unspecified: "Unspecified"
   ]
 
-  @spec prepare(map(), tuple() | nil) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
-  def prepare(file, target) do
+  @spec prepare(map()) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def prepare(file) do
     case {Map.fetch(file, :association), Map.fetch(file, :relationship)} do
       {:error, :error} ->
         {:ok, %{}}
@@ -28,16 +28,9 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
       {{:ok, location}, {:ok, relationship}} ->
         with true <-
                location == :document or match?({:page, n} when is_integer(n) and n > 0, location),
-             {:ok, name} <- Map.fetch(Map.new(@relationships), relationship),
-             :ok <-
-               PdfVersionValidator.require_version(
-                 target || {1, 7},
-                 {2, 0},
-                 "associated files (/AF)"
-               ) do
+             {:ok, name} <- Map.fetch(Map.new(@relationships), relationship) do
           {:ok, %{association: location, relationship: name}}
         else
-          {:error, {_reason, _diagnostic}} = failure -> failure
           _ -> invalid_options()
         end
 

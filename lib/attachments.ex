@@ -8,7 +8,12 @@ defmodule NativeElixirPdfUtilities.Attachments do
   """
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.{AttachmentWriter, IncrementalWriter, Reader}
-  alias NativeElixirPdfUtilities.Validators.{AttachmentValidator, ProtectionValidator}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    AttachmentValidator,
+    IncrementalValidator,
+    ProtectionValidator
+  }
 
   @doc "Lists embedded filenames, descriptions, MIME types and declared byte sizes without extracting files."
   @spec list(binary(), keyword()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
@@ -78,8 +83,8 @@ defmodule NativeElixirPdfUtilities.Attachments do
   Optional `:description` and `:mime_type` describe the file. Recognized magic
   bytes take precedence over extension inference; clear conflicts return a
   diagnostic. Unknown types use `application/octet-stream`. Duplicate filenames
-  are rejected. Revisions default to effective PDF 1.7. Pass `pdf_version: 2`
-  to select PDF 2.0. With that target, set `:association` to `:document` or
+  are rejected. Revisions keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
+  For PDF 2.0 output, set `:association` to `:document` or
   `{:page, one_based_number}` and provide an explicit `:relationship`
   such as `:data` or `:supplement`.
   """
@@ -88,12 +93,13 @@ defmodule NativeElixirPdfUtilities.Attachments do
   def embed(pdf, attachments, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :embed, fn ->
       result =
-        with {:ok, attachments, target} <- AttachmentValidator.prepare(attachments, opts, pdf),
+        with {:ok, attachments, request} <- AttachmentValidator.prepare(attachments, opts, pdf),
              {:ok, context} <- Reader.read_admitted(pdf, opts[:password]),
              {:ok, existing} <- AttachmentValidator.inspect_document(context),
-             :ok <- AttachmentValidator.prepare_write(context, existing, attachments) do
+             target = IncrementalValidator.effective_target(context, request),
+             :ok <- AttachmentValidator.prepare_write(context, existing, attachments, target) do
           case attachments do
-            [] -> IncrementalWriter.write(context, [], target)
+            [] -> IncrementalWriter.write(context, [], request)
             _ -> AttachmentWriter.write(context, existing, attachments, target)
           end
         end

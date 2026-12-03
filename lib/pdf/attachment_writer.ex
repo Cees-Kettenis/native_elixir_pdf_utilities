@@ -1,14 +1,12 @@
 defmodule NativeElixirPdfUtilities.Pdf.AttachmentWriter do
   @moduledoc false
   alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, InfoCodec}
-  alias NativeElixirPdfUtilities.Validators.IncrementalValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @doc false
-  @spec write(map(), map(), [map()], IncrementalValidator.request()) ::
+  @spec write(map(), map(), [map()], PdfVersionValidator.target()) ::
           {:ok, binary()} | {:error, {atom(), map()}}
-  def write(context, existing, attachments, target) do
-    version = target || {1, 7}
-
+  def write(context, existing, attachments, version) do
     {entries, objects, associations, _next} =
       Enum.reduce(
         attachments,
@@ -73,6 +71,6 @@ defmodule NativeElixirPdfUtilities.Pdf.AttachmentWriter do
         end
       end)
 
-    IncrementalWriter.write(context, [{id, generation, {:value, catalog}} | objects], target)
+    IncrementalWriter.write(context, [{id, generation, {:value, catalog}} | objects], version)
   end
 end

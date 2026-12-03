@@ -18,12 +18,12 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
           {:ok, [map()], IncrementalValidator.request()} | {:error, {atom(), map()}}
   def prepare(attachments, opts, pdf \\ <<>>) do
     with {:ok, target} <- IncrementalValidator.target(opts),
-         {:ok, files} <- prepare_input(attachments, pdf, target) do
+         {:ok, files} <- prepare_input(attachments, pdf) do
       {:ok, files, target}
     end
   end
 
-  defp prepare_input(attachments, pdf, target) do
+  defp prepare_input(attachments, pdf) do
     count =
       NativeElixirPdfUtilities.Validators.CollectionValidator.bounded_length(
         attachments,
@@ -43,7 +43,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
       true ->
         with {:ok, bytes} <- source_bytes(attachments, byte_size(pdf)),
              :ok <- ResourceBudgetValidator.reserve(:max_input_bytes, bytes, :limits) do
-          prepare_files(attachments, target)
+          prepare_files(attachments)
         end
     end
   end
@@ -59,9 +59,9 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
     end)
   end
 
-  defp prepare_files(attachments, target) do
+  defp prepare_files(attachments) do
     Enum.reduce_while(attachments, {:ok, [], MapSet.new()}, fn attachment, {:ok, acc, names} ->
-      with {:ok, prepared} <- prepare_attachment(attachment, target),
+      with {:ok, prepared} <- prepare_attachment(attachment),
            false <- MapSet.member?(names, prepared.filename) do
         {:cont, {:ok, [prepared | acc], MapSet.put(names, prepared.filename)}}
       else
@@ -248,8 +248,9 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
   end
 
   @doc false
-  @spec prepare_write(PdfValidator.context(), map(), [map()]) :: :ok | {:error, {atom(), map()}}
-  def prepare_write(context, existing, attachments) do
+  @spec prepare_write(PdfValidator.context(), map(), [map()], PdfVersionValidator.target()) ::
+          :ok | {:error, {atom(), map()}}
+  def prepare_write(context, existing, attachments, target) do
     existing_names = MapSet.new(Enum.flat_map(existing.files, &[&1.name, &1.filename]))
 
     with :ok <- NativeElixirPdfUtilities.Validators.ModificationValidator.validate(context),
@@ -260,6 +261,9 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
       page_count = length(context.pages)
 
       cond do
+        target == {1, 7} and Enum.any?(attachments, &Map.has_key?(&1, :association)) ->
+          PdfVersionValidator.require_version(target, {2, 0}, "associated files (/AF)")
+
         Enum.any?(attachments, &match?(%{association: {:page, n}} when n > page_count, &1)) ->
           error("associated file page number is outside the document")
 
@@ -278,7 +282,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
     end
   end
 
-  defp prepare_attachment(input, target) do
+  defp prepare_attachment(input) do
     case input do
       %{filename: filename, bytes: bytes} when is_binary(filename) and is_binary(bytes) ->
         description = Map.get(input, :description, "")
@@ -301,7 +305,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
             limit("attachment metadata exceeds max_decoded_bytes")
 
           true ->
-            with {:ok, association} <- AssociatedFileValidator.prepare(input, target),
+            with {:ok, association} <- AssociatedFileValidator.prepare(input),
                  {:ok, mime} <- MimeValidator.prepare(bytes, filename, Map.get(input, :mime_type)) do
               {:ok,
                Map.merge(association, %{

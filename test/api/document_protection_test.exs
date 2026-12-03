@@ -223,8 +223,8 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
   end
 
   test "preserves encrypted attachment bytes, outlines and annotation updates" do
-    opts = [password: "reader", pdf_version: 2]
-    owner = [password: "owner", pdf_version: 2]
+    opts = [password: "reader"]
+    owner = [password: "owner"]
 
     assert {:ok, pdf} =
              HtmlToPdf.render("<p>Report</p>",

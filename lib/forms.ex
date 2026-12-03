@@ -12,7 +12,12 @@ defmodule NativeElixirPdfUtilities.Forms do
   """
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.{FormWriter, IncrementalWriter, Reader}
-  alias NativeElixirPdfUtilities.Validators.{FormValidator, ProtectionValidator}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    FormValidator,
+    IncrementalValidator,
+    ProtectionValidator
+  }
 
   @doc "Returns field names, types, values, choices, read-only flags and widget page rectangles."
   @spec fields(binary(), keyword()) ::
@@ -48,8 +53,7 @@ defmodule NativeElixirPdfUtilities.Forms do
   style and clipping rules instead. Fields without a supported source template
   still use the default fitted appearance. `appearance: :fit` selects the
   default explicitly. `flatten: true` removes interactivity for the supplied
-  fields after filling. Revisions default to effective PDF 1.7. Use
-  `pdf_version: 2` for PDF 2.0.
+  fields after filling. Revisions keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
   """
   @spec fill(binary(), map(), keyword()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
@@ -75,6 +79,8 @@ defmodule NativeElixirPdfUtilities.Forms do
               IncrementalWriter.write(context, [], target)
 
             _ ->
+              target = IncrementalValidator.effective_target(context, target)
+
               with {:ok, updated} <- FormWriter.fill(context, form, fields, target) do
                 if Map.get(opts, :flatten, false),
                   do:
@@ -99,8 +105,8 @@ defmodule NativeElixirPdfUtilities.Forms do
   Uses current screen appearances. Hidden and NoView widgets are removed without
   painting. The Print flag does not affect flattening, so print-only widgets are
   omitted and screen-only widgets become page content. Flattened appearances retain
-  their optional-content membership when a layer controls visibility. Use
-  `pdf_version: 2` to select PDF 2.0 for the revision. The default is PDF 1.7.
+  their optional-content membership when a layer controls visibility. Version selection
+  follows the same rules as `fill/3`.
   """
   @spec flatten(binary(), keyword()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}

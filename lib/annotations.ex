@@ -60,7 +60,7 @@ defmodule NativeElixirPdfUtilities.Annotations do
   pairs per quadrilateral, starting at bottom-left and continuing bottom-right,
   top-right, top-left. Without quads the rectangle supplies one quadrilateral.
 
-  Edits default to PDF 1.7. Pass `pdf_version: 2` to write PDF 2.0.
+  Edits keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
   """
   @spec add(binary(), pos_integer(), map(), keyword()) :: result(binary())
   def add(pdf, page, annotation, opts \\ []) do

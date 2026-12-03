@@ -41,15 +41,22 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     end
   end
 
+  @doc "Selects the write version of an incremental edit from its request and the effective source declaration."
+  @spec effective_target(map(), request()) :: PdfVersionValidator.target()
+  def effective_target(context, request) do
+    request || if(match?(%{declaration: %{version: {2, 0}}}, context), do: {2, 0}, else: {1, 7})
+  end
+
   @doc "Prepares the catalog and trailer for a versioned incremental edit."
   @spec prepare_revision(PdfValidator.context(), [IncrementalWriter.object_entry()], request()) ::
-          {:ok, :unchanged | {map(), [IncrementalWriter.object_entry()]}}
+          {:ok,
+           :unchanged | {map(), [IncrementalWriter.object_entry()], PdfVersionValidator.target()}}
           | {:error, Diagnostics.detailed_error()}
   def prepare_revision(context, objects, requested) do
     if objects == [] and is_nil(requested) do
       {:ok, :unchanged}
     else
-      target = requested || {1, 7}
+      target = effective_target(context, requested)
       source = context.declaration.version
 
       with :ok <-
@@ -65,7 +72,7 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
         else
           identifier = identifier || PdfValidator.fresh_file_identifier(target)
           trailer = Map.put(context.document.trailer, "ID", identifier)
-          {:ok, {trailer, revise_catalog(context, objects, target)}}
+          {:ok, {trailer, revise_catalog(context, objects, target), target}}
         end
       end
     end

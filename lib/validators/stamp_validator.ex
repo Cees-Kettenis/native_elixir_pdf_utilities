@@ -9,7 +9,6 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
   alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
-  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.TransformValidator
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
 
@@ -88,7 +87,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
 
     with {:ok, text} <- validate_text(text),
          {:ok, options} <- normalize_options(options, @text_option_keys),
-         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
+         {:ok, target} <- stamp_target(context, options),
          {:ok, settings} <- text_settings(options, defaults),
          {:ok, target_pages} <- selected_target_pages(context, Map.get(options, :pages, :all)),
          :ok <-
@@ -115,7 +114,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     defaults = %{position: :bottom_center, margin: 24.0, size: 9.0, opacity: 1.0, rotation: 0.0}
 
     with {:ok, options} <- normalize_options(options, @page_number_option_keys),
-         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
+         {:ok, target} <- stamp_target(context, options),
          {:ok, format} <-
            page_number_format(Map.get(options, :format, "Page {{page}} of {{pages}}")),
          {:ok, numbering} <- numbering_mode(Map.get(options, :numbering, :document)),
@@ -133,7 +132,7 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_overlay(target_context, overlay_context, options) do
     with {:ok, options} <- normalize_options(options, @overlay_option_keys),
-         {:ok, target} <- PdfVersionValidator.target(Map.to_list(options)),
+         {:ok, target} <- stamp_target(target_context, options),
          {:ok, fit} <- fit_mode(Map.get(options, :fit, :exact)),
          {:ok, opacity} <- opacity(Map.get(options, :opacity, 1.0)),
          {:ok, target_pages} <-
@@ -796,6 +795,13 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
 
     with :ok <- PdfColorValidator.validate_values_for_target(source.document, values, target, []),
          do: PdfColorValidator.validate_overlay_intents(source, destination, page_pairs, target)
+  end
+
+  defp stamp_target(context, options) do
+    with {:ok, request} <-
+           IncrementalValidator.target(Map.to_list(Map.take(options, [:pdf_version]))) do
+      {:ok, IncrementalValidator.effective_target(context, request)}
+    end
   end
 
   defp source_pages(context, requested_numbers) do

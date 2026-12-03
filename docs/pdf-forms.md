@@ -120,8 +120,8 @@ IO.inspect(fields)
 ```
 
 Use exact names from `Forms.fields/1`, including any parent names and periods.
-Fill and flatten operations default to effective PDF 1.7. Pass `pdf_version: 2`
-to write PDF 2.0, including when filling and flattening in one call.
+Filling and flattening keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
+Pass `pdf_version: 2` to upgrade a 1.x document.
 See the [incremental version rules](pdf-information.md#updating-information).
 
 Filling a field updates all its widgets. Other fields, annotations, metadata and

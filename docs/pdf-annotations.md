@@ -39,6 +39,6 @@ after merging or selecting pages. A directly stored annotation has no reference
 for updates. Edits generate usable normal appearances. Text-only edits keep
 existing usable appearances. Edited visible markup gets a new one.
 
-Edits default to PDF 1.7. Use `pdf_version: 2` for PDF 2.0. If another
+Edits keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7. If another
 retained annotation needs an appearance for PDF 2.0, the edit returns an
 [unsupported feature diagnostic](diagnostics.md).

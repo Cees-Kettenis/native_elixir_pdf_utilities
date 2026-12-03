@@ -75,8 +75,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   for a destinationless grouping item. Leaf items normalize `:open` to `true`
   because they have no children to expand or collapse.
 
-  Incremental revisions default to effective PDF 1.7. Pass `pdf_version: 2`
-  to select PDF 2.0, or `pdf_version: 1` to select PDF 1.7 explicitly.
+  Revisions keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
+  Pass `pdf_version: 2` to upgrade a 1.x document.
   """
   @spec put(binary(), [item_input()], keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}

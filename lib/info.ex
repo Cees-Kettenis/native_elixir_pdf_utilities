@@ -75,8 +75,8 @@ defmodule NativeElixirPdfUtilities.Info do
   fields to XMP, removes patched descriptive fields from the Info dictionary,
   and synchronizes dates in the legacy dictionary when applicable.
 
-  Set `pdf_version: 2` to write at effective PDF 2.0. Ordinary edits default to
-  1.7, also selected by `pdf_version: 1`. An empty patch with an explicit
+  Edits keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7. Pass
+  `pdf_version: 2` to upgrade a 1.x document. An empty patch with an explicit
   target can update the version or supply missing PDF 2.0 file identifiers.
   """
   @spec put(binary(), map() | keyword(), keyword()) ::
@@ -96,6 +96,8 @@ defmodule NativeElixirPdfUtilities.Info do
       with {:ok, _prepared} <- InfoValidator.prepare_write(context, patch),
            do: IncrementalWriter.write(context, [], target)
     else
+      target = IncrementalValidator.effective_target(context, target)
+
       with {:ok, prepared} <- InfoValidator.prepare_metadata_revision(context, patch, target),
            do: InfoWriter.write_metadata(context, prepared, target)
     end

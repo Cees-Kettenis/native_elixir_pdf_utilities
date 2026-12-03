@@ -28,8 +28,8 @@ Each input map requires binary `:bytes` and a UTF-8 `:filename`. Optional
 names are rejected, including collisions with existing attachments.
 
 Existing attachments and unrelated catalog name trees are preserved. Writes
-are incremental, reject signed documents, and default to effective PDF 1.7.
-Pass `pdf_version: 2` to embed into a PDF 2.0 revision. Filenames and
+are incremental and reject signed documents. They keep PDF 2.0 inputs at 2.0
+and otherwise default to 1.7. Filenames and
 descriptions use Unicode text strings in the selected version. Empty input
 follows the [incremental version rules](pdf-information.md#updating-information).
 

@@ -118,8 +118,8 @@ overlay artwork. A user password requires permission to modify the target
 and permission to extract from the overlay. Supported edits preserve the
 target's protection. See [document protection](pdf-reader.md#document-protection).
 
-Stamp operations default to effective PDF 1.7. Pass `pdf_version: 2` to
-write a PDF 2.0 revision. A target below the source's effective version returns
+Stamp operations keep PDF 2.0 destinations at 2.0 and otherwise default to 1.7.
+Pass `pdf_version: 2` to upgrade a 1.x destination. A target below the source's effective version returns
 a diagnostic. See the [incremental version rules](pdf-information.md#updating-information).
 
 Text and overlays are bounded by [stamping limits](resource-limits.md#shared-processing-budgets).
