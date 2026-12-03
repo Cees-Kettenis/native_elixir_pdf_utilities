@@ -47,8 +47,10 @@ before all pages from the second. For only part of a document, use
   to duplicate attachment lookup keys, with one exception. If an embedded PDF
   links to a sibling, merge keeps the original key for that sibling. Its
   extractable filename still receives the suffix. Links in the containing PDF
-  follow any key changes. Merge adjusts key encodings when raw-byte order and
-  decoded-name order would disagree.
+  follow any key changes. Merge chooses key encodings that also sort by decoded
+  name when possible.
+  Some Unicode names in PDF 1.7 can only use UTF-16 and have a different
+  byte order. Merge retains those names in PDF name-tree byte order.
 
   Merge returns a diagnostic if two inputs need the same original key, if
   required keys cannot be ordered compatibly, or if an input has ambiguous

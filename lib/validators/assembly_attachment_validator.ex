@@ -5,6 +5,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
 
   alias NativeElixirPdfUtilities.Validators.{
+    AttachmentKeyValidator,
     EmbeddedTargetValidator,
     PdfValidator,
     PdfVersionValidator
@@ -138,10 +139,11 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
           entry.key,
           do: {index, entry}
 
-    names = Enum.map(entries, fn {_, entry} -> {entry.name, entry.key} end)
+    names = Map.new(entries, fn {_, entry} -> {entry.name, entry.key} end)
 
     if length(inputs) == 1 or
-         (Enum.all?(entries, fn {_, e} -> e.key == e.source_key end) and ordered?(names)) do
+         (Enum.all?(entries, fn {_, e} -> e.key == e.source_key end) and
+            AttachmentKeyValidator.encodings(names, %{}, target) == names) do
       {:ok, inputs}
     else
       with {:ok, fixed} <- fixed_keys(inputs),
@@ -203,59 +205,24 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
         end
       end)
 
-    names = Enum.map(rows, fn {_id, name, key} -> {name, key} end)
+    names = Map.new(rows, fn {_id, name, key} -> {name, key} end)
+    required = for {id, name, key} <- rows, MapSet.member?(fixed, id), into: %{}, do: {name, key}
 
     cond do
-      length(Enum.uniq_by(names, &elem(&1, 0))) != length(names) ->
+      map_size(names) != length(rows) ->
         unsupported(
           "embedded PDFs require the same original attachment lookup key from different merge inputs"
         )
 
-      ordered?(names) ->
-        {:ok, Map.new(rows, fn {id, name, key} -> {id, {name, key}} end)}
+      not AttachmentKeyValidator.ordered?(required) ->
+        unsupported(
+          "cannot order attachment lookup keys compatibly while preserving embedded PDF links"
+        )
 
       true ->
-        # In decoded-name order, choose the smallest available byte string
-        # above the previous key. This leaves every feasible choice open for
-        # later entries, including exact keys needed by embedded PDFs.
-        rows
-        |> Enum.sort_by(&elem(&1, 1))
-        |> Enum.reduce_while({:ok, %{}, nil}, fn {id, name, key}, {:ok, planned, previous} ->
-          choices =
-            if MapSet.member?(fixed, id) do
-              [key]
-            else
-              utf16 = <<0xFE, 0xFF>> <> :unicode.characters_to_binary(name, :utf8, {:utf16, :big})
-
-              [
-                key,
-                elem(InfoCodec.encode_text(name, target), 1),
-                elem(InfoCodec.encode_text(name), 1),
-                utf16
-              ]
-            end
-
-          case choices |> Enum.sort() |> Enum.find(&(previous == nil or &1 > previous)) do
-            nil ->
-              {:halt,
-               unsupported(
-                 "cannot order attachment lookup keys compatibly while preserving embedded PDF links"
-               )}
-
-            next ->
-              {:cont, {:ok, Map.put(planned, id, {name, next}), next}}
-          end
-        end)
-        |> case do
-          {:ok, planned, _last} -> {:ok, planned}
-          error -> error
-        end
+        keys = AttachmentKeyValidator.encodings(names, required, target)
+        {:ok, Map.new(rows, fn {id, name, _key} -> {id, {name, Map.fetch!(keys, name)}} end)}
     end
-  end
-
-  defp ordered?(names) do
-    keys = names |> Enum.sort() |> Enum.map(&elem(&1, 1))
-    keys == Enum.sort(keys)
   end
 
   defp unsupported(message),

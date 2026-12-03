@@ -1073,6 +1073,39 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     end
   end
 
+  test "PDF 1.7 retains distinct Unicode names when UTF-16 and decoded ordering disagree" do
+    names = ["\uE000.txt", "🧾.txt"]
+    inputs = Enum.map(names, &embedded(&1, &1))
+
+    for order <- [inputs, Enum.reverse(inputs)] do
+      assert {:ok, merged} = Merge.merge(order, pdf_version: 1)
+
+      assert {:ok, updated} =
+               Attachments.embed(merged, [%{filename: "extra.txt", bytes: "extra"}])
+
+      assert {:ok, combined} = Merge.merge([merged, embedded("other.txt", "other")])
+
+      for output <- [merged, updated, combined] do
+        assert {:ok, files} = Attachments.list(output)
+
+        for name <- names do
+          assert Enum.any?(files, &(&1.filename == name))
+          assert {:ok, ^name} = Attachments.extract(output, name)
+          key = <<0xFE, 0xFF>> <> :unicode.characters_to_binary(name, :utf8, {:utf16, :big})
+          assert attachment_key_contents(output)[key] == name
+        end
+
+        {_document, catalog} = opened(output)
+
+        keys =
+          for [{_, key}, _] <- Enum.chunk_every(catalog["Names"]["EmbeddedFiles"]["Names"], 2),
+              do: key
+
+        assert keys == Enum.sort(keys)
+      end
+    end
+  end
+
   test "mixed key encodings retain raw and decoded order and local link destinations" do
     make = fn key, name, bytes, version ->
       hex = "<#{Base.encode16(key)}>"
