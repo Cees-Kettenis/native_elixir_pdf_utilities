@@ -7252,8 +7252,7 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
                      Keyword.get(opts, :forms, :interactive),
                      :options
                    ),
-                 :ok <-
-                   NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure.validate_options(opts),
+                 :ok <- validate_tagging_options(opts),
                  do: validate_style_options(opts, font_options_result)
 
           unknown ->
@@ -7266,6 +7265,19 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
 
       false ->
         Diagnostics.error(:options, :invalid_options, "render options must be a keyword list")
+    end
+  end
+
+  defp validate_tagging_options(opts) do
+    cond do
+      not is_boolean(Keyword.get(opts, :tagged, false)) ->
+        Diagnostics.error(:options, :invalid_options, "tagged must be a boolean")
+
+      Keyword.has_key?(opts, :lang) and not LanguageValidator.valid_identifier?(opts[:lang]) ->
+        Diagnostics.error(:options, :invalid_options, "lang must be a valid language tag")
+
+      true ->
+        :ok
     end
   end
 

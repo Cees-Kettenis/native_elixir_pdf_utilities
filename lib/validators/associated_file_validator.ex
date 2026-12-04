@@ -19,6 +19,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
     unspecified: "Unspecified"
   ]
 
+  @doc false
   @spec prepare(map()) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
   def prepare(file) do
     case {Map.fetch(file, :association), Map.fetch(file, :relationship)} do
@@ -39,6 +40,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
     end
   end
 
+  @doc false
   @spec relationship(binary()) :: atom() | binary()
   def relationship(name) do
     Enum.find_value(@relationships, name, fn {relationship, value} ->
@@ -46,6 +48,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
     end)
   end
 
+  @doc false
   @spec read(map(), map()) :: {:ok, list()} | {:error, Diagnostics.detailed_error()}
   def read(document, owner) do
     with {:ok, values} <-
@@ -95,6 +98,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssociatedFileValidator do
     end
   end
 
+  @doc false
   @spec retained(map(), map(), tuple(), String.t(), keyword()) ::
           {:ok, list() | nil} | {:error, Diagnostics.detailed_error()}
   def retained(document, owner, target, source, opts) do

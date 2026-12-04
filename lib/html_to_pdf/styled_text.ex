@@ -31,6 +31,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
 
   # Layout receives the promoted children. A tagged render also needs the
   # heading that owns them, including non-text children such as linked images.
+  @doc false
   @spec contents_children(map(), map() | nil) :: [map()]
   def contents_children(element, tagged_owner) do
     children =

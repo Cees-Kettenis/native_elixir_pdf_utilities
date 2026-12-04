@@ -37,6 +37,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   alias NativeElixirPdfUtilities.Validators.FontValidator
   alias NativeElixirPdfUtilities.Validators.PrintMediaValidator
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
+  alias NativeElixirPdfUtilities.Validators.LanguageValidator
 
   @type page_size :: PageGeometry.page_size_input()
   @type page_margin :: PageGeometry.margin_input()
@@ -409,7 +410,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
                opts
              ),
            {:ok, effective_opts} <- effective_render_options_detailed(dom, opts),
-           {:ok, effective_opts} <- SemanticStructure.language(dom, effective_opts),
+           {:ok, effective_opts} <- LanguageValidator.prepare_tagged_language(dom, effective_opts),
            {:ok, styled_tree} <- Style.compute_detailed(dom, effective_opts, image_budget),
            styled_tree = SemanticStructure.prepare(styled_tree, effective_opts),
            :ok <- HtmlValidator.release_style_input(dom),

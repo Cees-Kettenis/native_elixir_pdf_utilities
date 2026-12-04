@@ -443,6 +443,28 @@ defmodule NativeElixirPdfUtilities.Validators.LanguageValidator do
   @private_regex ~r/\Ax(?:-[a-z0-9]{1,8})+\z/
   @extended_range_regex ~r/\A(?:[a-z]{1,8}|\*)(?:-(?:[a-z0-9]{1,8}|\*))*\z/
 
+  @doc false
+  @spec prepare_tagged_language(map(), keyword()) ::
+          {:ok, keyword()} | {:error, Diagnostics.detailed_error()}
+  def prepare_tagged_language(dom, opts) do
+    if Keyword.get(opts, :tagged, false) do
+      html = Enum.find(dom.children, &match?(%{type: :element, tag: "html"}, &1))
+      lang = opts[:lang] || get_in(html, [:attributes, "lang"])
+
+      if valid_identifier?(lang) do
+        {:ok, Keyword.put(opts, :lang, lang)}
+      else
+        Diagnostics.error(
+          :options,
+          :invalid_options,
+          "tagged rendering requires a valid <html lang> or lang: option"
+        )
+      end
+    else
+      {:ok, opts}
+    end
+  end
+
   @doc "Checks whether a document supplies a well-formed BCP 47 identifier."
   @spec valid_identifier?(term()) :: boolean()
   def valid_identifier?(value) do

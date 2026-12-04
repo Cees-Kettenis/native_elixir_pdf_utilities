@@ -26,6 +26,7 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
     "ModDate" => {@xmp, "xmp", "ModifyDate", nil}
   }
 
+  @doc false
   @spec load(map()) :: {:ok, map() | nil} | {:error, Diagnostics.detailed_error()}
   def load(%{document: document} = context) do
     reference = get_in(context, [:catalog, "Metadata"])
@@ -49,6 +50,7 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
     end
   end
 
+  @doc false
   @spec update(map() | nil, map()) ::
           {:ok, {:stream, map(), binary()}} | {:error, Diagnostics.detailed_error()}
   def update(metadata, patch) do
@@ -261,6 +263,7 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
     end)
   end
 
+  @doc false
   @spec value(map() | nil, binary()) ::
           {:ok, binary() | NaiveDateTime.t()} | :absent | {:error, Diagnostics.detailed_error()}
   def value(metadata, key) do

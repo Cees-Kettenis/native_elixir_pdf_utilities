@@ -2,6 +2,8 @@ defmodule NativeElixirPdfUtilities.Pdf.AnnotationAppearance do
   @moduledoc false
 
   @doc false
+  @spec normal(:text | :reply | :stamp | :highlight | :underline | :strikeout, map()) ::
+          {map(), binary()}
   def normal(type, %{rect: [left, bottom, right, top], color: color} = fields) do
     width = right - left
     height = top - bottom

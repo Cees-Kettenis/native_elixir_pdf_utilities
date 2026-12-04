@@ -2,7 +2,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
-  alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, LanguageValidator}
 
   @container_roles ~w(Document Art Part Sect Aside Div LBody TH TD)
@@ -37,36 +36,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     "select" => "Form"
   }
 
-  @spec validate_options(keyword()) :: :ok | {:error, Diagnostics.detailed_error()}
-  def validate_options(opts) do
-    cond do
-      not is_boolean(Keyword.get(opts, :tagged, false)) ->
-        error("tagged must be a boolean")
-
-      Keyword.has_key?(opts, :lang) and not LanguageValidator.valid_identifier?(opts[:lang]) ->
-        error("lang must be a valid language tag")
-
-      true ->
-        :ok
-    end
-  end
-
-  @spec language(map(), keyword()) :: {:ok, keyword()} | {:error, Diagnostics.detailed_error()}
-  def language(dom, opts) do
-    if Keyword.get(opts, :tagged, false) do
-      html = Enum.find(dom.children, &match?(%{type: :element, tag: "html"}, &1))
-      lang = opts[:lang] || get_in(html, [:attributes, "lang"])
-
-      if LanguageValidator.valid_identifier?(lang) do
-        {:ok, Keyword.put(opts, :lang, lang)}
-      else
-        error("tagged rendering requires a valid <html lang> or lang: option")
-      end
-    else
-      {:ok, opts}
-    end
-  end
-
+  @doc false
   @spec prepare(map(), keyword()) :: map()
   def prepare(tree, opts) do
     if Keyword.get(opts, :tagged, false) do
@@ -455,6 +425,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     end
   end
 
+  @doc false
   @spec paint(map(), map()) :: map()
   def paint(box, style) do
     case style do
@@ -463,6 +434,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     end
   end
 
+  @doc false
   @spec marker_nodes([map()], map()) :: [map()]
   def marker_nodes(nodes, style) do
     case style do
@@ -476,6 +448,4 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
         nodes
     end
   end
-
-  defp error(message), do: Diagnostics.error(:options, :invalid_options, message)
 end

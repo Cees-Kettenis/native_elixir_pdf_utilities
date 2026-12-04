@@ -19,6 +19,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     :link_region
   ]
 
+  @doc false
   @spec prepare_pages([map()], keyword()) :: [map()]
   def prepare_pages(pages, opts) do
     if Keyword.get(opts, :tagged, false) do
@@ -52,6 +53,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     end
   end
 
+  @doc false
   @spec marked({binary(), non_neg_integer()} | :artifact, iodata()) :: iodata()
   def marked(tag, piece) do
     case tag do
@@ -71,6 +73,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     end
   end
 
+  @doc false
   @spec finish(binary(), [map()], [map()], keyword()) ::
           {:ok, binary()} | {:error, Diagnostics.detailed_error()}
   def finish(pdf, pages, controls, opts) do

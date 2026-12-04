@@ -2,7 +2,7 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.{Diagnostics, Limits}
-  alias NativeElixirPdfUtilities.Pdf.{AnnotationAppearance, InfoCodec}
+  alias NativeElixirPdfUtilities.Pdf.{AnnotationAppearance, IncrementalWriter, InfoCodec}
 
   alias NativeElixirPdfUtilities.Validators.{
     CollectionValidator,
@@ -25,6 +25,9 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
   @stamp_names ~w(Approved AsIs Confidential Departmental Draft Experimental Expired
     Final ForComment ForPublicRelease NotApproved NotForPublicRelease Sold TopSecret)
 
+  @doc false
+  @spec list(PdfValidator.context(), keyword()) ::
+          {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
   def list(context, opts) do
     with_reader(fn ->
       with {:ok, pages} <- selected_pages(context.pages, opts),
@@ -38,6 +41,9 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
     end)
   end
 
+  @doc false
+  @spec add(PdfValidator.context(), term(), term()) ::
+          {:ok, [IncrementalWriter.object_entry()]} | {:error, Diagnostics.detailed_error()}
   def add(context, number, input) do
     with_reader(fn ->
       with {:ok, [{page, ^number}]} <- selected_pages(context.pages, page: number),
@@ -67,6 +73,9 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
     end)
   end
 
+  @doc false
+  @spec update(PdfValidator.context(), term(), term()) ::
+          {:ok, [IncrementalWriter.object_entry()]} | {:error, Diagnostics.detailed_error()}
   def update(context, reference, patch) do
     with_reader(fn ->
       with :ok <- edit_reference(reference),
