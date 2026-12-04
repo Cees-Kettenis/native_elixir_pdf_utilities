@@ -48,7 +48,7 @@ defmodule NativeElixirPdfUtilities.Pdf.EncryptedObjects do
       tokens =
         if is_binary(stream),
           do: [tokens(value), :stream, {:stream_data, stream}, :endstream],
-          else: tokens(value)
+          else: [tokens(value)]
 
       {:ok, %{object | value: value, stream: stream, tokens: List.flatten(tokens)}, override}
     end
@@ -71,6 +71,11 @@ defmodule NativeElixirPdfUtilities.Pdf.EncryptedObjects do
   end
 
   defp default_stream_method(type, ref, security) do
+    type =
+      if is_nil(type) or match?({:ref, _}, type),
+        do: get_in(security, [:stream_types, ref]),
+        else: type
+
     case type do
       {:name, "Metadata"} when not security.metadata and security.metadata_ref == ref -> :identity
       {:name, "EmbeddedFile"} -> security.embedded_method

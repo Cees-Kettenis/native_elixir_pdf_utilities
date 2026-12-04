@@ -5,7 +5,13 @@ defmodule NativeElixirPdfUtilities.Validators.ProtectionValidator do
 
   alias NativeElixirPdfUtilities.{Diagnostics, Limits}
   alias NativeElixirPdfUtilities.Pdf.StandardSecurity
-  alias NativeElixirPdfUtilities.Validators.{PdfValidator, PdfVersionValidator}
+
+  alias NativeElixirPdfUtilities.Validators.{
+    IncrementalValidator,
+    PdfValidator,
+    PdfVersionValidator,
+    ResourceBudgetValidator
+  }
 
   @name_keys %{print: 3, modify: 4, extract: 5, annotate: 6, fill_forms: 9, assemble: 11}
   @all_permissions -4
@@ -101,7 +107,7 @@ defmodule NativeElixirPdfUtilities.Validators.ProtectionValidator do
          {:ref, ^ref} <- trailer["Encrypt"],
          %{value: ^dictionary} <- Map.get(objects, ref),
          {:ok, ^first_id} <- permanent_id(trailer["ID"]) do
-      {:ok, Map.delete(security, :overrides)}
+      {:ok, Map.drop(security, [:overrides, :stream_types])}
     else
       _ -> malformed("signed revision has different protection")
     end
@@ -191,6 +197,117 @@ defmodule NativeElixirPdfUtilities.Validators.ProtectionValidator do
           {:halt, malformed("PDF /Encrypt /#{name} has an invalid byte length")}
       end
     end)
+  end
+
+  @doc false
+  @spec prepare_stream_types(map(), map() | nil, list()) ::
+          {:ok, map() | nil} | {:error, Diagnostics.detailed_error()}
+  def prepare_stream_types(document, security, changes \\ []) do
+    if security && (security.embedded_method != security.stream_method or not security.metadata) do
+      objects = Map.merge(document.objects, IncrementalValidator.object_changes(changes))
+      document = %{document | objects: objects}
+      mixed = security.embedded_method != security.stream_method
+
+      with :ok <- ResourceBudgetValidator.reserve(:max_work, map_size(objects), :encryption) do
+        Enum.reduce_while(objects, {:ok, %{}}, fn {ref, object}, {:ok, types} ->
+          result =
+            case object do
+              %{stream: nil, value: %{"EF" => _} = spec} when mixed ->
+                with {:ok, type} <- PdfValidator.resolve(document, spec["Type"]) do
+                  if type == {:name, "Filespec"},
+                    do: embedded_stream_types(document, spec, types),
+                    else: {:ok, types}
+                end
+
+              %{stream: data, value: %{"Type" => {:ref, _} = indirect}} when is_binary(data) ->
+                with {:ok, type} <- PdfValidator.resolve(document, indirect) do
+                  if type in [{:name, "EmbeddedFile"}, {:name, "Metadata"}],
+                    do: {:ok, Map.put(types, ref, type)},
+                    else: {:ok, types}
+                end
+
+              _ ->
+                {:ok, types}
+            end
+
+          case result do
+            {:ok, types} -> {:cont, {:ok, types}}
+            error -> {:halt, error}
+          end
+        end)
+        |> case do
+          {:ok, types} -> {:ok, Map.put(security, :stream_types, types)}
+          error -> error
+        end
+      end
+    else
+      {:ok, security}
+    end
+  end
+
+  # Table 44 identifies the attachment by its file-specification reference,
+  # even when the stream omits its optional Type (Table 45).
+  defp embedded_stream_types(document, spec, types) do
+    with {:ok, files} when is_map(files) <- PdfValidator.optional_entry(document, spec, "EF", %{}),
+         {:ok, related} when is_map(related) <-
+           PdfValidator.optional_entry(document, spec, "RF", %{}) do
+      Enum.reduce_while(~w(F UF DOS Mac Unix), {:ok, types}, fn key, {:ok, types} ->
+        with {:ok, value} <- PdfValidator.resolve(document, files[key]),
+             {:ok, pairs} <- PdfValidator.optional_entry(document, related, key, []),
+             {:ok, types} <- file_group_types(document, files[key], value, pairs, types) do
+          {:cont, {:ok, types}}
+        else
+          error -> {:halt, error}
+        end
+      end)
+    else
+      {:ok, _} -> malformed("file specification /EF and /RF must resolve to dictionaries")
+      error -> error
+    end
+  end
+
+  defp file_group_types(document, primary, value, pairs, types) do
+    case {value, pairs} do
+      {nil, []} ->
+        {:ok, types}
+
+      {%{}, pairs} when is_list(pairs) ->
+        with {:ok, types} <- embedded_stream(document, primary, types),
+             :ok <- ResourceBudgetValidator.reserve(:max_work, length(pairs), :encryption) do
+          related_stream_types(document, pairs, types)
+        end
+
+      _ ->
+        malformed("file specification requires an embedded stream and an optional /RF array")
+    end
+  end
+
+  # Each related stream uses the embedded-file default unless its own /Crypt
+  # filter selects the group's filter explicitly (ISO 32000-1, 7.6.5).
+  defp related_stream_types(document, pairs, types) do
+    case pairs do
+      [] ->
+        {:ok, types}
+
+      [_name, stream | rest] ->
+        with {:ok, types} <- embedded_stream(document, stream, types),
+             do: related_stream_types(document, rest, types)
+
+      _ ->
+        malformed("file specification /RF requires pairs of names and streams")
+    end
+  end
+
+  defp embedded_stream(document, entry, types) do
+    with {:ok, {:ref, ref}, dictionary} <- PdfValidator.dictionary_with_ref(document, entry),
+         %{stream: data} when is_binary(data) <- document.objects[ref],
+         {:ok, type} <- PdfValidator.resolve(document, dictionary["Type"]),
+         true <- type in [nil, {:name, "EmbeddedFile"}] do
+      {:ok, Map.put(types, ref, {:name, "EmbeddedFile"})}
+    else
+      {:error, _} = error -> error
+      _ -> malformed("file specification must identify an embedded file stream")
+    end
   end
 
   defp methods(dictionary, revision, length) do

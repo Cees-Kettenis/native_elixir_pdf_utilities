@@ -30,6 +30,8 @@ defmodule NativeElixirPdfUtilities.Pdf.ProtectionWriter do
              {:ok, protection} <- file_security(request, context.declaration.version),
              protection =
                EncryptedObjects.with_metadata_ref(protection, context.catalog["Metadata"]),
+             {:ok, protection} <-
+               ProtectionValidator.prepare_stream_types(context.document, protection),
              {:ok, objects} <- encrypted_entries(context.document, protection) do
           encrypt_id = context.document.trailer["Size"]
           id = {:hex, protection.first_id}

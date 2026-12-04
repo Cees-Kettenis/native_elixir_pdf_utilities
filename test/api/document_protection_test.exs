@@ -16,7 +16,7 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
     Transform
   }
 
-  alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
+  alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader, StandardSecurity}
   alias NativeElixirPdfUtilities.TestSupport.Paths
   alias NativeElixirPdfUtilities.Validators.ModificationValidator
 
@@ -85,6 +85,43 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
 
       assert {:ok, [%{name: "editable", value: "Open"}, %{name: "locked", value: "Fixed"}]} =
                Forms.fields(rebuilt, password: "reader")
+    end
+  end
+
+  test "mixed stream and embedded-file filters survive revisions and object remapping" do
+    for {target, security_fixture} <- [{1, "aes128-r4"}, {2, "aes256-r6"}],
+        encrypted_file? <- [false, true] do
+      source = mixed_filter_pdf(target, security_fixture, encrypted_file?)
+      opts = [password: "owner", pdf_version: target]
+      assert {:ok, metadata} = Info.put(source, %{title: "Edited"}, opts)
+      assert binary_part(metadata, 0, byte_size(source)) == source
+      assert {:ok, %{title: "Edited"}} = Info.get(metadata, password: "reader")
+      assert {:ok, [split]} = Split.by_page(source, opts)
+      assert {:ok, selected} = Transform.pick_pages(source, [1], opts)
+
+      assert {:ok, merged} =
+               Merge.merge([{source, password: "owner"}],
+                 pdf_version: target,
+                 encryption: @encryption
+               )
+
+      assert {:ok, %{protection: original}} = Reader.read_context(source, "reader")
+
+      for output <- [source, metadata, split, selected, merged] do
+        assert {:ok, "attachment bytes"} =
+                 Attachments.extract(output, "sample.txt", password: "reader")
+
+        assert {:ok, context} = Reader.read_context(output, "reader")
+        assert {:ok, pages} = Reader.dictionary(context.document, context.catalog["Pages"])
+        assert {:ok, page} = Reader.dictionary(context.document, hd(pages["Kids"]))
+        assert {:ok, "q Q"} = Reader.decoded_stream(context.document, page["Contents"])
+
+        if output == merged do
+          assert context.protection.stream_method == context.protection.embedded_method
+        else
+          assert context.protection.dictionary == original.dictionary
+        end
+      end
     end
   end
 
@@ -518,6 +555,75 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
       assert is_binary(message)
       refute inspect(diagnostic) =~ "private"
     end
+  end
+
+  # Reuse the independent qpdf fixture's security dictionary and file key.
+  # Choose the ciphers for these known objects directly, bypassing stream classification.
+  defp mixed_filter_pdf(target, fixture_name, encrypted_file?) do
+    assert {:ok, context} = Reader.read_context(fixture(fixture_name), "owner")
+    security = context.protection
+    aes = security.stream_method
+    {stm, eff} = if encrypted_file?, do: {"Identity", "StdCF"}, else: {"StdCF", "Identity"}
+
+    dictionary =
+      Map.merge(security.dictionary, %{
+        "StrF" => {:name, "Identity"},
+        "StmF" => {:name, stm},
+        "EFF" => {:name, eff}
+      })
+
+    assert {:ok, contents} =
+             StandardSecurity.crypt(
+               :encrypt,
+               security,
+               if(encrypted_file?, do: :identity, else: aes),
+               {4, 0},
+               "q Q"
+             )
+
+    assert {:ok, bytes} =
+             StandardSecurity.crypt(
+               :encrypt,
+               security,
+               if(encrypted_file?, do: aes, else: :identity),
+               {6, 0},
+               "attachment bytes"
+             )
+
+    ref = fn id -> {:ref, {id, 0}} end
+    names = %{"EmbeddedFiles" => %{"Names" => [string("sample.txt"), ref.(5)]}}
+
+    file = %{
+      "Type" => {:name, "Filespec"},
+      "F" => string("sample.txt"),
+      "EF" => %{"F" => ref.(6)}
+    }
+
+    attachment = if encrypted_file?, do: %{"Type" => ref.(7)}, else: %{}
+
+    objects = [
+      {1, 0, {:value, %{"Type" => {:name, "Catalog"}, "Pages" => ref.(2), "Names" => names}}},
+      {2, 0, {:value, %{"Type" => {:name, "Pages"}, "Count" => 1, "Kids" => [ref.(3)]}}},
+      {3, 0,
+       {:value,
+        %{
+          "Type" => {:name, "Page"},
+          "Parent" => ref.(2),
+          "MediaBox" => [0, 0, 72, 72],
+          "Resources" => %{},
+          "Contents" => ref.(4)
+        }}},
+      {4, 0, {:stream, %{}, contents}},
+      {5, 0, {:value, file}},
+      {6, 0, {:stream, attachment, bytes}},
+      {7, 0, {:value, {:name, "EmbeddedFile"}}},
+      {8, 0, {:value, dictionary}}
+    ]
+
+    trailer = %{"Root" => ref.(1), "Encrypt" => ref.(8), "ID" => context.document.trailer["ID"]}
+    version = if target == 2, do: "2.0", else: "1.7"
+    assert {:ok, pdf} = IncrementalWriter.write_document("%PDF-#{version}\n", trailer, objects)
+    pdf
   end
 
   defp fixture(name), do: File.read!(Paths.fixture("pdf_protection/#{name}.pdf"))

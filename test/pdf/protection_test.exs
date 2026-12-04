@@ -155,6 +155,55 @@ defmodule NativeElixirPdfUtilities.ProtectionTest do
     end
   end
 
+  test "classifies terminal embedded-file references and optional related-file groups" do
+    security = %{context("aes128-r4").protection | embedded_method: :identity}
+    primary = {:ref, {1, 0}}
+    related = {:ref, {2, 0}}
+    missing = {:ref, {99, 0}}
+    file_type = {:name, "EmbeddedFile"}
+    name = {:string, "sidecar.txt"}
+    document = %{objects: %{}}
+    filespec = %{"Type" => {:name, "Filespec"}, "EF" => %{"UF" => primary}}
+
+    prepare = fn spec ->
+      ProtectionValidator.prepare_stream_types(document, security, [
+        {1, 0, {:stream, %{}, "primary"}},
+        {2, 0, {:stream, %{}, "sidecar"}},
+        {3, 0, {:value, spec}},
+        {4, 0, {:value, nil}},
+        {5, 0, {:value, {:name, "Custom"}}},
+        {6, 0, {:stream, %{"Type" => {:ref, {5, 0}}}, "ordinary"}},
+        {7, 0, {:value, %{"Type" => {:name, "Other"}, "EF" => false}}}
+      ])
+    end
+
+    assert {:ok, %{stream_types: %{{1, 0} => ^file_type, {2, 0} => ^file_type} = types}} =
+             prepare.(Map.put(filespec, "RF", %{"UF" => [name, related]}))
+
+    assert map_size(types) == 2
+
+    for optional <- [nil, {:ref, {4, 0}}, %{"UF" => {:ref, {4, 0}}}] do
+      assert {:ok, %{stream_types: %{{1, 0} => ^file_type} = types}} =
+               prepare.(Map.put(filespec, "RF", optional))
+
+      assert map_size(types) == 1
+    end
+
+    for invalid <- [
+          %{"EF" => true},
+          %{"RF" => missing},
+          %{"EF" => %{"UF" => missing}},
+          %{"EF" => %{"UF" => %{}}},
+          %{"EF" => %{"UF" => {:ref, {6, 0}}}},
+          %{"RF" => %{"UF" => false}},
+          %{"RF" => %{"F" => [name, related]}},
+          %{"RF" => %{"UF" => [name]}},
+          %{"RF" => %{"UF" => [name, missing]}}
+        ] do
+      assert {:error, {:invalid_pdf_input, _}} = prepare.(Map.merge(filespec, invalid))
+    end
+  end
+
   test "rejects malformed explicit crypt filters and AES ciphertext" do
     security = context("aes128-r4").protection
 

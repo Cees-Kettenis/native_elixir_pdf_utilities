@@ -114,21 +114,26 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     end
   end
 
+  @doc false
+  @spec object_changes(list()) :: map()
+  def object_changes(objects) do
+    Map.new(objects, fn {id, generation, body} ->
+      object =
+        case body do
+          {:value, value} ->
+            %{value: value, stream: nil}
+
+          {:stream, value, stream} ->
+            %{value: Map.put(value, "Length", byte_size(stream)), stream: stream}
+        end
+
+      {{id, generation}, object}
+    end)
+  end
+
   defp prepare_revision_features(context, objects, target) do
     if target == {2, 0} do
-      changes =
-        Map.new(objects, fn {id, generation, body} ->
-          object =
-            case body do
-              {:value, value} ->
-                %{value: value, stream: nil}
-
-              {:stream, value, stream} ->
-                %{value: Map.put(value, "Length", byte_size(stream)), stream: stream}
-            end
-
-          {{id, generation}, object}
-        end)
+      changes = object_changes(objects)
 
       document = %{context.document | objects: Map.merge(context.document.objects, changes)}
 

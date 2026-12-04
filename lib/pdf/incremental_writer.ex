@@ -57,7 +57,9 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
                      protection,
                      version,
                      Map.get(context, :declaration)
-                   ) do
+                   ),
+                 {:ok, protection} <-
+                   ProtectionValidator.prepare_stream_types(context.document, protection, objects) do
               write_increment(pdf, trailer, previous_xref_offset, objects, protection)
             end
 

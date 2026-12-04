@@ -948,9 +948,10 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
          {:ok, objects} <- materialize_indirect_streams(pdf, objects, object_stream?),
          {:ok, objects, security} <- EncryptedObjects.decrypt(objects, security, object_stream?),
          {:ok, objects} <- load_compressed_objects(xref, objects),
-         {:ok, objects} <- materialize_indirect_streams(pdf, objects, fn _ -> true end) do
-      security = document_metadata_protection(security, trailer, objects)
-
+         {:ok, objects} <- materialize_indirect_streams(pdf, objects, fn _ -> true end),
+         security = document_metadata_protection(security, trailer, objects),
+         {:ok, security} <-
+           ProtectionValidator.prepare_stream_types(%{objects: objects}, security) do
       EncryptedObjects.decrypt(objects, security, fn object ->
         not is_nil(object.offset) and not object_stream?.(object)
       end)
