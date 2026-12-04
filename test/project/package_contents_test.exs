@@ -35,6 +35,15 @@ defmodule NativeElixirPdfUtilities.PackageContentsTest do
           priv/html_to_pdf/temporal/time_icon.svg
           priv/html_to_pdf/temporal/LICENSE.chromium
           priv/html_to_pdf/temporal/README.md
+          priv/cmaps/README.md
+          priv/cmaps/UniCNS-UTF16-H.gz
+          priv/cmaps/UniCNS-UTF16-V.gz
+          priv/cmaps/UniGB-UTF16-H.gz
+          priv/cmaps/UniGB-UTF16-V.gz
+          priv/cmaps/UniJIS-UTF16-H.gz
+          priv/cmaps/UniJIS-UTF16-V.gz
+          priv/cmaps/UniKS-UTF16-H.gz
+          priv/cmaps/UniKS-UTF16-V.gz
           priv/fonts/brotli/dictionary.bin
           priv/fonts/dejavu/DejaVuSans.ttf
           priv/fonts/dejavu/DejaVuSans-Bold.ttf
@@ -49,6 +58,7 @@ defmodule NativeElixirPdfUtilities.PackageContentsTest do
           priv/fonts/stix/STIXTwoMath-Regular.ttf
           priv/fonts/stix/OFL.txt
           priv/fonts/stix/token-ink-metrics.bin
+          priv/licenses/adobe-cmap-resources.md
           priv/licenses/brotli-MIT.txt
           priv/licenses/cff-character-mappings-MIT.txt
           priv/licenses/icu-78-quotation-LICENSE.txt
