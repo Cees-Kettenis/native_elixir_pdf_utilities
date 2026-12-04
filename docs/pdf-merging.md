@@ -63,11 +63,12 @@ before all pages from the second. For only part of a document, use
   metadata, the first input with preferences supplies them. Print page ranges
   follow the output page numbers. Retaining `/ViewerPreferences /Enforce`
   requires PDF 2.0.
-- One input can contribute a retained tag tree. A meaningful untagged cover
-  clears the whole-document tagging claim and retains the report's tree. A
-  conflicting XMP conformance claim or a second retained tree returns a
-  diagnostic. Version checks cover the retained PDF/UA identification and
-  PDF/A-4 claims.
+- One input can contribute a retained tag tree. Empty covers, comments and
+  recognized graphics-state changes preserve the report's tagging claim.
+  An annotation, paint operation or content that cannot be verified as blank
+  clears the whole-document claim and retains the report's tree. A conflicting
+  XMP conformance claim or a second retained tree returns a diagnostic. Version
+  checks cover retained PDF/UA identification and PDF/A-4 claims.
 
 Optional-content layers retain their artwork, initial visibility and layer-panel
 controls. Layers with the same display name in different inputs remain independent.

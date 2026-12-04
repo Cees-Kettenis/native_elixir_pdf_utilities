@@ -93,12 +93,11 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
 
       case validate_object_features(context.document, input.objects, resources, target, opts) do
         :ok ->
-          untagged =
-            Enum.any?(pages, fn {_, _, dictionary} ->
-              dictionary["Contents"] not in [nil, []] or dictionary["Annots"] not in [nil, []]
-            end)
-
-          {:ok, Map.merge(input, %{output_intents: intents, untagged_content: untagged})}
+          {:ok,
+           Map.merge(input, %{
+             output_intents: intents,
+             tags: %{uncovered_pages: {context.document, pages}}
+           })}
 
         {:error, {:unsupported_pdf_feature, %{stage: :version}}} ->
           # Merge can copy unused objects. Omit them if their version would

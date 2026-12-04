@@ -840,6 +840,54 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     assert {:ok, "0 0 10 10 re f"} = Reader.decoded_stream(doc, obj)
   end
 
+  test "blank untagged covers preserve the marking flag across merge and selection" do
+    for {version, target} <- [{"1.7", 1}, {"2.0", 2}] do
+      opts = [pdf_version: target]
+
+      assert {:ok, report} =
+               HtmlToPdf.render("<h1>Report</h1>", [tagged: true, lang: "en"] ++ opts)
+
+      for {contents, marked?} <- [
+            {[stream("")], true},
+            {[stream("% only a comment\r\n")], true},
+            {[
+               stream(:zlib.compress("q 1 0 0"), "/Filter /FlateDecode"),
+               stream("rg 0 0 0 0 K Q")
+             ], true},
+            {[stream("q 1 0 0 rg"), stream("2 2 8 8 re f Q")], false},
+            {[stream("/Span << /ActualText (Report) >> BDC EMC")], false},
+            {[stream("/DeviceRGB cs /RelativeColorimetric ri")], true},
+            {[stream("BX Unknown EX")], false},
+            {[stream("1 2 rg")], false},
+            {[stream("Q")], false},
+            {[stream("invalid", "/Filter /FlateDecode")], false}
+          ] do
+        objects = Enum.with_index(contents, 20) |> Enum.map(fn {value, id} -> {id, value} end)
+        refs = Enum.map_join(objects, " ", fn {id, _} -> "#{id} 0 R" end)
+        cover = pdf(["/Contents [#{refs}]"], version: version, objects: objects)
+
+        assert {:ok, merged} = Merge.merge([cover, report], opts)
+        assert {:ok, selected} = Transform.pick_pages(merged, [1, 2], opts)
+
+        for output <- [merged, selected] do
+          {_, catalog} = opened(output)
+          assert get_in(catalog, ["MarkInfo", "Marked"]) == true == marked?
+          assert {:ref, _} = catalog["StructTreeRoot"]
+        end
+      end
+    end
+  end
+
+  test "a cover too expensive to decode is copied without a whole-document marking claim" do
+    padding = :zlib.compress(String.duplicate(" ", 8192))
+    cover = pdf(["/Contents 20 0 R"], objects: [{20, stream(padding, "/Filter /FlateDecode")}])
+    assert {:ok, _} = Merge.merge([cover])
+    assert {:ok, _} = Transform.pick_pages(cover, [1])
+    assert {:ok, output} = Merge.merge([cover, tagged()])
+    {_, catalog} = opened(output)
+    refute get_in(catalog, ["MarkInfo", "Marked"])
+  end
+
   test "a rebuild that adds untagged content rejects level A identification by namespace" do
     uri = "http://www.aiim.org/pdfa/ns/id/"
     rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -850,6 +898,11 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
           ~s(<rdf:Description xmlns:rdf="#{rdf}" xmlns="#{uri}"><part>2</part><conformance> A </conformance></rdf:Description>)
         ] do
       source = tagged(metadata: xml)
+      blank = pdf(["/Contents 20 0 R"], objects: [{20, stream("q 1 g Q")}])
+      assert {:ok, with_cover} = Merge.merge([blank, source])
+      {document, catalog} = opened(with_cover)
+      assert get_in(catalog, ["MarkInfo", "Marked"]) == true
+      assert {:ok, ^xml} = Reader.decoded_stream(document, catalog["Metadata"])
 
       assert {:error, {:unsupported_pdf_feature, %{stage: :structure, message: message}}} =
                Merge.merge([cover, source])

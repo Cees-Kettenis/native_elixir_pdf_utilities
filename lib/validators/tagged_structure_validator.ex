@@ -1,7 +1,7 @@
 defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
   @moduledoc false
 
-  alias NativeElixirPdfUtilities.{Diagnostics, Limits}
+  alias NativeElixirPdfUtilities.{Diagnostics, Limits, Tokenizer}
   alias NativeElixirPdfUtilities.Pdf.{ObjectMapping, Reader}
 
   alias NativeElixirPdfUtilities.Validators.{
@@ -10,6 +10,21 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
     PdfVersionValidator,
     ResourceBudgetValidator,
     XmpValidator
+  }
+
+  @state_operands %{
+    "cm" => 6,
+    "g" => 1,
+    "G" => 1,
+    "rg" => 3,
+    "RG" => 3,
+    "k" => 4,
+    "K" => 4,
+    "w" => 1,
+    "M" => 1,
+    "i" => 1,
+    "J" => 1,
+    "j" => 1
   }
 
   @pdfua_namespace ~c"http://www.aiim.org/pdfua/ns/id/"
@@ -33,10 +48,16 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
            PdfValidator.optional_entry(source.document, source.catalog, "MarkInfo", %{}),
          {:ok, mark} <- PdfValidator.dictionary(source.document, mark),
          {:ok, {catalog, covered, overrides}} <-
-           structure(source, root, pages, form, overrides, target, opts),
-         {:ok, untagged} <- untagged_content(source.document, pages, covered) do
-      catalog = optional(catalog, "MarkInfo", clean_mark(mark, catalog, untagged))
-      {:ok, {%{catalog: catalog, untagged: untagged, had_structure: root != nil}, overrides}}
+           structure(source, root, pages, form, overrides, target, opts) do
+      catalog = optional(catalog, "MarkInfo", clean_mark(mark, catalog, false))
+      uncovered = Enum.reject(pages, fn {ref, _, _} -> Map.has_key?(covered, ref) end)
+
+      {:ok,
+       {%{
+          catalog: catalog,
+          uncovered_pages: {source.document, uncovered},
+          had_structure: root != nil
+        }, overrides}}
     end
   end
 
@@ -429,23 +450,67 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
         do: {annotation, ref}
   end
 
-  defp untagged_content(document, pages, covered) do
-    Enum.reduce_while(pages, {:ok, false}, fn {ref, _, dictionary}, result ->
-      if Map.has_key?(covered, ref) do
-        {:cont, result}
-      else
-        case meaningful_content(document, dictionary) do
-          {:ok, false} -> {:cont, result}
-          other -> {:halt, other}
-        end
-      end
+  # Inspect content only when it can change the resulting tag declaration.
+  # A wholly untagged rebuild can still copy opaque content without decoding it.
+  defp untagged_content?(indexed) do
+    ResourceBudgetValidator.with_subtotal(:tag_inspection, fn ->
+      Enum.any?(indexed, fn {input, _} ->
+        {document, pages} = input.tags.uncovered_pages
+        Enum.any?(pages, fn {_, _, dictionary} -> not blank_page?(document, dictionary) end)
+      end)
     end)
   end
 
-  defp meaningful_content(document, dictionary) do
-    with {:ok, contents} <-
-           PdfValidator.resolve(document, dictionary["Contents"], missing_reference: :null) do
-      {:ok, contents not in [nil, []] or dictionary["Annots"] not in [nil, []]}
+  defp blank_page?(document, dictionary) do
+    # Only a completed proof can preserve Marked. Unknown operators, unreadable
+    # streams and exhausted inspection budgets leave the content unclassified.
+    result =
+      PdfValidator.with_reader_budget(fn ->
+        with {:ok, annotations} when annotations in [nil, []] <-
+               PdfValidator.resolve(document, dictionary["Annots"]),
+             {:ok, refs} <- PdfValidator.content_references(document, dictionary) do
+          Enum.reduce_while(refs, {0, 0}, fn ref, {depth, operands} ->
+            with {:ok, bytes} <- Reader.decoded_stream(document, ref),
+                 {:ok, state} <- scan_state(Tokenizer.new(bytes), depth, operands) do
+              {:cont, state}
+            else
+              _ -> {:halt, :unknown}
+            end
+          end)
+        end
+      end)
+
+    result == {0, 0}
+  end
+
+  # Carry graphics depth and pending operands across successive content streams.
+  # A single non-state operator is enough to stop inspecting the entire page.
+  defp scan_state(tokens, depth, operands) do
+    case Tokenizer.next(tokens) do
+      {{:eof, nil}, _} ->
+        {:ok, {depth, operands}}
+
+      {{number, _}, rest}
+      when number in [:int, :real] and is_integer(operands) and operands < 6 ->
+        scan_state(rest, depth, operands + 1)
+
+      {{:op, "q"}, rest} when operands == 0 ->
+        scan_state(rest, depth + 1, 0)
+
+      {{:op, "Q"}, rest} when operands == 0 and depth > 0 ->
+        scan_state(rest, depth - 1, 0)
+
+      {{:op, op}, rest} when :erlang.map_get(op, @state_operands) == operands ->
+        scan_state(rest, depth, 0)
+
+      {{:name, _}, rest} when operands == 0 ->
+        scan_state(rest, depth, :name)
+
+      {{:op, op}, rest} when operands == :name and op in ["gs", "ri", "cs", "CS"] ->
+        scan_state(rest, depth, 0)
+
+      _ ->
+        :unknown
     end
   end
 
@@ -474,12 +539,10 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
 
     case tagged do
       [] ->
-        lost_structure =
-          Enum.any?(indexed, fn {input, _} ->
-            get_in(input, [:tags, :had_structure]) == true and input.tags.untagged
-          end)
+        projected =
+          Enum.filter(indexed, fn {input, _} -> get_in(input, [:tags, :had_structure]) end)
 
-        with :ok <- check_conformance(lost_structure, metadata_owner, target, opts) do
+        with :ok <- check_conformance(untagged_content?(projected), metadata_owner, target, opts) do
           catalog =
             case indexed do
               [{input, _}] ->
@@ -492,9 +555,10 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
           {:ok, catalog}
         end
 
-      [{input, index}] ->
+      [{input, _index}] ->
         catalog = ObjectMapping.remap(input.tags.catalog, input.map)
-        mixed = input.tags.untagged or Enum.any?(indexed, &untagged_input?(&1, index))
+
+        mixed = untagged_content?(indexed)
 
         with :ok <- check_conformance(mixed, metadata_owner, target, opts),
              do:
@@ -510,11 +574,6 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
           "merge input #{first} and merge input #{second} each contribute an independent structure tree"
         )
     end
-  end
-
-  defp untagged_input?({input, index}, tagged_index) do
-    index != tagged_index and
-      Map.get(input, :untagged_content, get_in(input, [:tags, :untagged])) == true
   end
 
   defp check_conformance(mixed, owner, target, opts) do

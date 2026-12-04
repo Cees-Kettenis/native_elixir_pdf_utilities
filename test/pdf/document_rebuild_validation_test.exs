@@ -59,6 +59,56 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildValidationTest do
              PdfTreeValidator.entries(document, %{"Kids" => [%{"Kids" => [%{}]}]}, "Nums")
   end
 
+  test "cover inspection preserves the allowance for required XMP and encryption", %{
+    limits: limits
+  } do
+    alias NativeElixirPdfUtilities.{HtmlToPdf, Info, Merge}
+    alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
+
+    opts = [pdf_version: 2]
+    assert {:ok, report} = HtmlToPdf.render("<h1>Report</h1>", [tagged: true, lang: "en"] ++ opts)
+    assert {:ok, report} = Info.put(report, %{title: "Report"}, opts)
+    Limits.install(%{limits | max_entries: 4_096})
+    states = String.duplicate("q Q\n", 3_000)
+    ref = &{:ref, {&1, 0}}
+    id = {:hex, :binary.copy(<<1>>, 16)}
+
+    for content <- ["0 0 8 8 re f\n" <> states, states <> "0 0 8 8 re f", states] do
+      assert {:ok, cover} =
+               IncrementalWriter.write_document(
+                 "%PDF-2.0\n",
+                 %{"Root" => ref.(1), "ID" => [id, id]},
+                 [
+                   {1, 0, {:value, %{"Type" => {:name, "Catalog"}, "Pages" => ref.(2)}}},
+                   {2, 0,
+                    {:value, %{"Type" => {:name, "Pages"}, "Count" => 1, "Kids" => [ref.(3)]}}},
+                   {3, 0,
+                    {:value,
+                     %{
+                       "Type" => {:name, "Page"},
+                       "Parent" => ref.(2),
+                       "MediaBox" => [0, 0, 20, 20],
+                       "Resources" => %{},
+                       "Contents" => ref.(4)
+                     }}},
+                   {4, 0, {:stream, %{}, content}}
+                 ]
+               )
+
+      for inputs <- [[cover, report], [report, cover]] do
+        assert {:ok, output} =
+                 Merge.merge(
+                   inputs,
+                   [encryption: [owner_password: "owner", user_password: "reader"]] ++ opts
+                 )
+
+        assert {:ok, %{title: "Report"}} = Info.get(output, password: "owner")
+        assert {:ok, context} = Reader.read_validated(output, password: "owner")
+        refute get_in(context.catalog, ["MarkInfo", "Marked"])
+      end
+    end
+  end
+
   test "bounds projected structure depth", %{limits: limits} do
     root = {10, 0}
     one = {:ref, {11, 0}}
