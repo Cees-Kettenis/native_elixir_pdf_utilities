@@ -3,6 +3,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SystemFontCache do
 
   use GenServer
 
+  alias NativeElixirPdfUtilities.HtmlToPdf.FontCacheStore
   alias NativeElixirPdfUtilities.Validators.FontValidator
 
   @table __MODULE__
@@ -45,7 +46,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SystemFontCache do
                           bytes -> {:store, entry, bytes}
                         end
 
-                      :ok = GenServer.call(cache, request, :infinity)
+                      FontCacheStore.publish(cache, request)
                     end
 
                     result
@@ -91,15 +92,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SystemFontCache do
   end
 
   defp cached(key) do
-    case :ets.whereis(@table) do
-      :undefined ->
-        :miss
-
-      _table ->
-        case :ets.lookup(@table, key) do
-          [{^key, result, _sequence}] -> {:hit, result}
-          [] -> :miss
-        end
+    case FontCacheStore.lookup(@table, key) do
+      [{^key, result, _sequence}] -> {:hit, result}
+      [] -> :miss
     end
   end
 end
