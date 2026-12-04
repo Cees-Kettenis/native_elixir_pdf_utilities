@@ -13,7 +13,12 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
 
   @type object_body :: {:value, PdfValidator.value()} | {:stream, map(), binary()}
   @type object_entry :: {non_neg_integer(), non_neg_integer(), object_body()}
-  @type target :: IncrementalValidator.request() | :preserve
+
+  @typedoc """
+  An explicit output version, `nil` for an omitted version option, or
+  `:preserve` to append a revision with the existing version declaration.
+  """
+  @type target :: PdfValidator.output_version() | nil | :preserve
 
   @doc false
   @spec write(PdfValidator.context(), [object_entry()], target()) ::

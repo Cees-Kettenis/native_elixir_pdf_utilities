@@ -4,9 +4,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfVersionValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Validators.PdfValidator
 
-  @type version :: {non_neg_integer(), non_neg_integer()}
-  @type target :: {1, 7} | {2, 0}
-  @type declaration :: %{version: version() | nil, extensions: map()}
+  @type version :: PdfValidator.version()
+  @type target :: PdfValidator.output_version()
+  @type declaration :: PdfValidator.declaration()
   @type result(value) :: {:ok, value} | {:error, Diagnostics.detailed_error()}
 
   @doc "Returns the supported version declared by an admitted PDF header."

@@ -146,7 +146,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           required(:metadata) => map(),
           required(:outlines) => [OutlineValidator.item()],
           required(:output_intents) => map(),
-          required(:pdf_version) => PdfVersionValidator.target(),
+          required(:pdf_version) => PdfValidator.output_version(),
           required(:compress_streams) => boolean(),
           required(:subset_fonts) => boolean()
         }
@@ -727,7 +727,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
   end
 
   @doc "Validates the objects an imported Form will copy into the selected output."
-  @spec validate_retained_pdf_form!(map(), PdfVersionValidator.target()) :: :ok
+  @spec validate_retained_pdf_form!(map(), PdfValidator.output_version()) :: :ok
   def validate_retained_pdf_form!(form, target) do
     case PdfColorValidator.validate_import(form, target,
            operation: :write_pdf,
@@ -1034,7 +1034,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
   end
 
   @doc "Prepares final link annotations from the rendered page's link boxes."
-  @spec prepare_link_annotations(map(), PdfVersionValidator.version()) :: [map()]
+  @spec prepare_link_annotations(map(), PdfValidator.version()) :: [map()]
   def prepare_link_annotations(page, target) do
     {page_width, page_height} = page.size
 
@@ -1139,7 +1139,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
   end
 
   @doc "Prepares the selected version and file identifier for a new HTML PDF trailer."
-  @spec prepare_trailer(PdfVersionValidator.target()) :: %{version: String.t(), id: list() | nil}
+  @spec prepare_trailer(PdfValidator.output_version()) :: %{version: String.t(), id: list() | nil}
   def prepare_trailer(version) do
     %{
       version: PdfVersionValidator.format(version),

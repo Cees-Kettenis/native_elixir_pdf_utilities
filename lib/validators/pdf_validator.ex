@@ -23,7 +23,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @doc "Prepares the permanent and initial revision IDs for a new PDF trailer."
-  @spec fresh_file_identifier(PdfVersionValidator.target()) :: [value()] | nil
+  @spec fresh_file_identifier(output_version()) :: [value()] | nil
   def fresh_file_identifier(version) do
     # ISO 32000-2, Tables 15 and 17, and 14.4. Both IDs start with the same value.
     case version do
@@ -566,11 +566,20 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           required(:inherited) => %{optional(binary()) => inherited_value()}
         }
 
+  @typedoc "A PDF version as a major and minor number."
+  @type version :: {non_neg_integer(), non_neg_integer()}
+
+  @typedoc "The normalized output version for PDF 1.7 or PDF 2.0."
+  @type output_version :: {1, 7} | {2, 0}
+
+  @typedoc "The effective source version and the extension declarations from the active catalog."
+  @type declaration :: %{version: version() | nil, extensions: map()}
+
   @typedoc "Reusable validated PDF structure consumed by operation validators."
   @type context :: %{
           required(:document) => document(),
           required(:catalog) => map(),
-          required(:declaration) => PdfVersionValidator.declaration(),
+          required(:declaration) => declaration(),
           required(:catalog_ref) => ref() | nil,
           required(:page_tree_ref) => ref(),
           required(:pages) => [page_context()],
