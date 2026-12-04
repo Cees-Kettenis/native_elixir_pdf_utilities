@@ -3,31 +3,49 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
 
   alias NativeElixirPdfUtilities.HtmlToPdf.Visibility
 
-  @spec heading_anchor(map()) :: map() | nil
-  def heading_anchor(block) do
-    case block do
-      %{type: :element, tag: <<"h", level>>, children: children}
-      when level in ?1..?6 and is_list(children) ->
-        title =
-          children |> descendant_text(:bookmark) |> String.replace(~r/\s+/u, " ") |> String.trim()
-
-        case title do
-          "" -> nil
-          title -> %{title: title, level: Map.get(block.style, :heading_level, level - ?0)}
-        end
+  @doc false
+  @spec heading_level(map()) :: 1..9 | nil
+  def heading_level(node) do
+    case node do
+      %{type: :element, tag: <<"h", base>>, style: style, children: children}
+      when base in ?1..?6 and is_list(children) ->
+        Map.get(style, :heading_level, base - ?0)
 
       _ ->
         nil
     end
   end
 
-  # A display:contents heading contributes its children directly to the parent's
-  # layout. Their painted text fragments share one semantic bookmark identity.
-  @spec contents_children(map()) :: [map()]
-  def contents_children(element) do
-    case heading_anchor(element) do
-      nil -> element.children
-      heading -> mark_heading_text(element.children, Map.put(heading, :id, make_ref()))
+  @spec heading_anchor(map()) :: map() | nil
+  def heading_anchor(block) do
+    if level = heading_level(block) do
+      title =
+        block.children
+        |> descendant_text(:bookmark)
+        |> String.replace(~r/\s+/u, " ")
+        |> String.trim()
+
+      if title != "", do: %{title: title, level: level}
+    end
+  end
+
+  # Layout receives the promoted children. A tagged render also needs the
+  # heading that owns them, including non-text children such as linked images.
+  @spec contents_children(map(), map() | nil) :: [map()]
+  def contents_children(element, tagged_owner) do
+    children =
+      case heading_anchor(element) do
+        nil -> element.children
+        heading -> mark_heading_text(element.children, Map.put(heading, :id, make_ref()))
+      end
+
+    case {tagged_owner, heading_level(element)} do
+      {owner, level} when is_map(owner) and is_integer(level) ->
+        owner = Map.take(owner, [:_selector_id, :attributes, :attribute_namespaces])
+        Enum.map(children, &Map.put(&1, :_pdf_contents_heading, {owner, level}))
+
+      _ ->
+        children
     end
   end
 

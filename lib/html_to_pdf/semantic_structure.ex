@@ -1,11 +1,12 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   @moduledoc false
 
+  alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, LanguageValidator}
 
   @container_roles ~w(Document Art Part Sect Aside Div LBody TH TD)
-  @passage_roles ~w(P H1 H2 H3 H4 H5 H6 Span Link)
+  @passage_roles ~w(P H1 H2 H3 H4 H5 H6 H7 H8 H9 Span Link)
   @skipped ~w(head title meta style script template source track)
   @roles %{
     "article" => "Art",
@@ -13,12 +14,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     "section" => "Sect",
     "nav" => "Sect",
     "aside" => "Sect",
-    "h1" => "H1",
-    "h2" => "H2",
-    "h3" => "H3",
-    "h4" => "H4",
-    "h5" => "H5",
-    "h6" => "H6",
     "p" => "P",
     "blockquote" => "BlockQuote",
     "pre" => "P",
@@ -160,6 +155,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   end
 
   defp walk(children, path, next, context) do
+    children
+    |> Enum.chunk_by(&Map.get(&1, :_pdf_contents_heading))
+    |> Enum.flat_map_reduce({path, next}, fn
+      [%{_pdf_contents_heading: {owner, level}} | _] = group, {path, next} ->
+        lang = element_language(owner, :heading, context.lang)
+
+        heading =
+          Map.put(descriptor(next, "H#{level}"), :lang, language_override(lang, context.lang))
+
+        {group, {[_heading | parent], next}} =
+          walk_siblings(group, [heading | path], advance(next), %{context | lang: lang})
+
+        {group, {parent, next}}
+
+      group, {path, next} ->
+        walk_siblings(group, path, next, context)
+    end)
+  end
+
+  defp walk_siblings(children, path, next, context) do
     Enum.map_reduce(children, {path, next}, fn child, {path, next} ->
       HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
       node(child, path, next, context)
@@ -240,7 +255,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
 
   defp element(node, tag, children, parent_path, next, context) do
     attrs = Map.get(node, :attributes, %{})
-    role = role(tag, attrs, context)
+
+    role =
+      case StyledText.heading_level(node) do
+        nil -> role(tag, attrs, context)
+        level -> "H#{level}"
+      end
+
     lang = element_language(node, tag, context.lang)
 
     override = language_override(lang, context.lang)

@@ -498,6 +498,64 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
              )
   end
 
+  test "tagged heading levels follow the computed level through nine and across boxless headings" do
+    alias NativeElixirPdfUtilities.Outlines
+
+    headings = Enum.map_join(1..6, fn level -> "<h#{level}>Level #{level}</h#{level}>" end)
+
+    html = """
+    #{headings}<div headingoffset=3>
+      <h4>Seven</h4><h5>Eight</h5><h6 headingoffset=20>Maximum</h6>
+      <h2 headingreset>Reset</h2>
+      <h3 style="display:contents" lang="fr">Un <a href="https://example.org">lien</a></h3><h3 style="display:contents">Next</h3>
+      <h1 style="display:contents" aria-hidden="true">Decorative</h1>
+    </div>
+    """
+
+    for version <- [1, 2] do
+      opts = [pdf_version: version, lang: "en", outlines: :headings]
+      assert {:ok, ordinary} = HtmlToPdf.render(html, opts)
+      assert {:ok, tagged} = HtmlToPdf.render(html, Keyword.put(opts, :tagged, true))
+      assert {:ok, bookmarks} = Outlines.get(ordinary)
+      assert {:ok, ^bookmarks} = Outlines.get(tagged)
+      context = read(tagged)
+
+      dictionary = fn ref ->
+        assert {:ok, value} = Reader.dictionary(context.document, ref)
+        value
+      end
+
+      root = dictionary.(context.catalog["StructTreeRoot"])
+      elements = Enum.map(dictionary.(root["K"])["K"], dictionary)
+
+      assert Enum.map(elements, & &1["S"]) ==
+               Enum.map(~w(H1 H2 H3 H4 H5 H6 H7 H8 H9 H2 H6 H6), &{:name, &1})
+
+      if version == 1 do
+        assert root["RoleMap"] == Map.new(~w(H7 H8 H9), &{&1, {:name, "H6"}})
+      else
+        refute Map.has_key?(root, "RoleMap")
+        assert [ns] = root["Namespaces"]
+        assert Enum.all?(elements, &(&1["NS"] == ns))
+      end
+
+      french = Enum.at(elements, -2)
+      assert french["Lang"] == {:string, "fr"}
+      assert [%{"Type" => {:name, "MCR"}}, link_ref] = french["K"]
+
+      assert %{
+               "S" => {:name, "Link"},
+               "K" => [
+                 %{"Type" => {:name, "MCR"}},
+                 %{"Type" => {:name, "OBJR"}, "Obj" => annotation}
+               ]
+             } =
+               dictionary.(link_ref)
+
+      assert dictionary.(annotation)["Contents"] == {:string, "lien"}
+    end
+  end
+
   test "tags HTML reading order across pages and links the table, figure, link and field to their content" do
     png =
       File.read!(

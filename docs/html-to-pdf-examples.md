@@ -1977,7 +1977,10 @@ Use `outlines: :headings` with heading offsets to control semantic bookmark nest
 <div headingreset headingoffset="1"><h1>Reset to level two</h1></div></section>
 ```
 
-Offsets alter bookmark levels while authored typography remains unchanged.
+Tagged headings and automatic bookmarks use the same computed level, up to nine,
+including for headings styled `display: contents`. PDF 2.0 supports levels seven
+through nine directly. PDF 1.7 retains their names and maps them to the standard
+`H6` role for readers. Heading offsets do not change the printed typography.
 
 ### Inline-block alignment
 

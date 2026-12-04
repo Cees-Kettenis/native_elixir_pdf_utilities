@@ -2395,7 +2395,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
                     result =
                       if element_style.display == :contents do
-                        {:ok, StyledText.contents_children(element)}
+                        {:ok, StyledText.contents_children(element, if(opts[:tagged], do: node))}
                       else
                         if :maps.get(:namespace, node, nil) == :mathml and
                              MathLayoutValidator.independent_math_context?(ancestors) do

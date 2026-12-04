@@ -319,6 +319,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
         "ParentTreeNextKey" => state.next_parent
       }
 
+      root_value =
+        if version == {1, 7} do
+          roles =
+            for {_, %{role: role}} <- elements,
+                role in ~w(H7 H8 H9),
+                into: %{},
+                do: {role, {:name, "H6"}}
+
+          if map_size(roles) == 0, do: root_value, else: Map.put(root_value, "RoleMap", roles)
+        else
+          root_value
+        end
+
       catalog =
         context.catalog
         |> Map.put("StructTreeRoot", ref(root))
