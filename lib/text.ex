@@ -79,14 +79,17 @@ defmodule NativeElixirPdfUtilities.Text do
   matrix includes the final MediaBox/page-rotation normalization represented by
   the baseline coordinates.
 
-  `font_resource` is the active PDF resource name, not a guaranteed font family
-  or PostScript name. `font_size` is the `Tf` text-space size, not a calculated
-  display-space height.
+  `font_resource` contains the bytes of the active PDF resource name, not a
+  guaranteed font family or PostScript name. `font_size` is the `Tf` text-space
+  size, not a calculated display-space height.
+
+  Vertical text spans carry `writing_mode: 1`.
 
   For text operands, `paints_text?` and `adds_to_clip_path?` are derived from `render_mode`.
   Image replacements use the image Do transform, with `font_resource: nil` and
-  `font_size` equal to the image-region height. `image_resource` identifies that
-  image, and the image region cannot claim the original glyph coordinates.
+  `font_size` equal to the image-region height. `image_resource` contains the
+  bytes of the PDF image resource name, or `"inline"` for an inline image.
+  The image region cannot supply the original glyph coordinates.
   They describe the requested PDF text rendering operation; they do not claim
   that the text is visually visible or clipped. `joins_previous?` identifies a
   text-showing operand that immediately continues the preceding operand without
@@ -98,13 +101,15 @@ defmodule NativeElixirPdfUtilities.Text do
   group's replacement text.
   """
   @type text_span :: %{
+          optional(:writing_mode) => 1,
+          optional(:image_resource) => binary(),
           text: String.t(),
           source_index: non_neg_integer(),
           x: float(),
           y: float(),
           end_x: float(),
           end_y: float(),
-          font_resource: String.t() | nil,
+          font_resource: binary() | nil,
           font_size: float(),
           text_matrix: matrix(),
           ctm: matrix(),

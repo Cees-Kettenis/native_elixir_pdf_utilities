@@ -61,6 +61,7 @@ defmodule NativeElixirPdfUtilities.Stamp do
           :operation_worker_failed
           | :encrypted_pdf
           | :invalid_options
+          | :unsupported_form
           | :invalid_page_selection
           | :invalid_pdf_input
           | :invalid_stamp

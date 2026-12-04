@@ -38,6 +38,7 @@ defmodule NativeElixirPdfUtilities.Outlines do
           :operation_worker_failed
           | :encrypted_pdf
           | :invalid_options
+          | :unsupported_form
           | :invalid_outlines
           | :invalid_pdf_input
           | :no_outline_source
@@ -52,6 +53,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   Unsupported actions are returned as destinationless items rather than being
   executed or copied.
   """
+  @spec get(binary()) ::
+          {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec get(binary(), keyword()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def get(pdf, opts \\ []) do
@@ -78,6 +81,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   Revisions keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
   Pass `pdf_version: 2` to upgrade a 1.x document.
   """
+  @spec put(binary(), [item_input()]) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec put(binary(), [item_input()], keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def put(pdf, items, opts \\ []) do
@@ -99,6 +104,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   painted, extractable text and relative font sizes to guess headings. This is
   deliberately best-effort and may require caller adjustment before `put/2`.
   """
+  @spec detect(binary()) ::
+          {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec detect(binary(), keyword()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def detect(pdf, opts \\ []) do
@@ -119,6 +126,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   On PDF 2.0 upgrades, existing titles are checked for text that the upgrade
   would reinterpret before they are decoded for writing.
   """
+  @spec automatic(binary()) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec automatic(binary(), keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def automatic(pdf, opts \\ []) do

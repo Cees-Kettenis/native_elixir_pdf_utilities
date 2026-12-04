@@ -21,6 +21,8 @@ defmodule NativeElixirPdfUtilities.Forms do
   }
 
   @doc "Returns field names, types, values, choices, read-only flags and widget page rectangles."
+  @spec fields(binary()) ::
+          {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   @spec fields(binary(), keyword()) ::
           {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def fields(pdf, opts \\ []) do

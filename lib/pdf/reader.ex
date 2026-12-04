@@ -68,6 +68,8 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   Supply `password:` for protected PDFs. User-password access requires the
   extraction permission because this API returns the resolved document objects.
   """
+  @spec read(binary()) ::
+          {:ok, document()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec read(binary(), keyword()) ::
           {:ok, document()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def read(pdf, opts \\ []) do
@@ -146,6 +148,9 @@ defmodule NativeElixirPdfUtilities.Pdf.Reader do
   page-tree, reference, and inherited-value work performed for `read/1`.
   It accepts the same `password:` option and requires extraction permission.
   """
+  @spec read_validated(binary()) ::
+          {:ok, PdfValidator.context()}
+          | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec read_validated(binary(), keyword()) ::
           {:ok, PdfValidator.context()}
           | {:error, {error_reason(), Diagnostics.diagnostic()}}

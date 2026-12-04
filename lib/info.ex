@@ -29,6 +29,7 @@ defmodule NativeElixirPdfUtilities.Info do
   @type error_reason ::
           :operation_worker_failed
           | :invalid_options
+          | :unsupported_form
           | Reader.error_reason()
 
   @doc """
@@ -41,6 +42,8 @@ defmodule NativeElixirPdfUtilities.Info do
   to `NaiveDateTime`; timezone suffixes are validated while the written
   wall-clock value is retained.
   """
+  @spec get(binary()) ::
+          {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec get(binary(), keyword()) ::
           {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def get(pdf, opts \\ []) do
@@ -83,6 +86,8 @@ defmodule NativeElixirPdfUtilities.Info do
   `pdf_version: 2` to upgrade a 1.x document. An empty patch with an explicit
   target can update the version or supply missing PDF 2.0 file identifiers.
   """
+  @spec put(binary(), map() | keyword()) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec put(binary(), map() | keyword(), keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def put(pdf, fields, opts \\ []) do
@@ -111,6 +116,8 @@ defmodule NativeElixirPdfUtilities.Info do
   @doc """
   Returns the validated number of pages in a PDF.
   """
+  @spec page_count(binary()) ::
+          {:ok, non_neg_integer()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec page_count(binary(), keyword()) ::
           {:ok, non_neg_integer()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def page_count(pdf, opts \\ []) do
@@ -129,6 +136,8 @@ defmodule NativeElixirPdfUtilities.Info do
   reflect page rotation. MediaBox coordinates remain in default user-space
   units. Page numbers begin at one.
   """
+  @spec page_sizes(binary()) ::
+          {:ok, [page_size()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   @spec page_sizes(binary(), keyword()) ::
           {:ok, [page_size()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def page_sizes(pdf, opts \\ []) do

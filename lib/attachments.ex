@@ -16,6 +16,7 @@ defmodule NativeElixirPdfUtilities.Attachments do
   }
 
   @doc "Lists embedded filenames, descriptions, MIME types and declared byte sizes without extracting files."
+  @spec list(binary()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   @spec list(binary(), keyword()) :: {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def list(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :list, fn ->
