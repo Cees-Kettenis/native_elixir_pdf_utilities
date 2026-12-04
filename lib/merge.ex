@@ -80,7 +80,7 @@ defmodule NativeElixirPdfUtilities.Merge do
         end
 
       with {:ok, context} <- Reader.read_for_import(pdf, :new, password),
-           :ok <- ModificationValidator.validate(context, :assemble),
+           {:ok, context} <- ModificationValidator.prepare_copy(context),
            :ok <- ProtectionValidator.merge_input(context, encryption),
            {:ok, assembly_input} <-
              AssemblyValidator.prepare_merge(context, target,

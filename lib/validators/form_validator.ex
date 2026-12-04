@@ -831,7 +831,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
          true <- name != "" and is_integer(flags) and flags >= 0,
          :ok <- field_metadata(effective),
          {:ok, choices} <- choices(document, Map.get(effective, "Opt", []), version),
-         {:ok, widgets} <- widgets(document, widget_dicts, page_widgets),
+         {:ok, widgets} <-
+           widgets(document, widget_dicts, page_widgets, effective["FT"] == {:name, "Sig"}),
          type <-
            (case effective["FT"] do
               {:name, "Tx"} ->
@@ -919,7 +920,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
     end
   end
 
-  defp widgets(document, dictionaries, page_widgets) do
+  defp widgets(document, dictionaries, page_widgets, signature?) do
     Enum.reduce_while(dictionaries, {:ok, []}, fn {ref, dictionary}, {:ok, acc} ->
       flags = Map.get(dictionary, "F", 0)
 
@@ -928,7 +929,8 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
            [page] <- Map.get(page_widgets, ref, []),
            {:ok, rect} <- PdfValidator.number_array(document, dictionary["Rect"], 4),
            [left, bottom, right, top] <- rect,
-           true <- right > left and top > bottom,
+           true <-
+             (right > left and top > bottom) or (signature? and right >= left and top >= bottom),
            {:ok, {:name, appearance_state}} <-
              PdfValidator.optional_entry(document, dictionary, "AS", {:name, "Off"}),
            {:ok, ap} <- PdfValidator.dictionary(document, Map.get(dictionary, "AP", %{})),

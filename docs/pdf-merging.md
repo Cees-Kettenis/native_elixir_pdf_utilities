@@ -89,7 +89,7 @@ the same input list. See [document protection](pdf-reader.md#document-protection
 for output settings.
 
 Merging can retain unused source objects. Use a dedicated redaction workflow
-to remove confidential content. Signed inputs return a diagnostic.
+to remove confidential content. Unlocked approval-signed inputs produce unsigned copies. Visible signature artwork is retained as a stamp. See [document protection](pdf-reader.md#document-protection).
 
 ## Errors and limits
 

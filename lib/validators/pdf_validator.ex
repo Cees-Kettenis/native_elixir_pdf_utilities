@@ -575,6 +575,8 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           required(:page_tree_ref) => ref(),
           required(:pages) => [page_context()],
           optional(:protection) => map(),
+          optional(:approval_edit) => :metadata | :outlines | :stamp,
+          optional(:approval_fields) => %{optional({:ref, ref()}) => {:ref, ref()}},
           optional(:protection_edit) => :modify | :annotate | {:fill_forms, [binary()]}
         }
 

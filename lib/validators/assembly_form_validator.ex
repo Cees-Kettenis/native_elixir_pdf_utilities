@@ -32,7 +32,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
          {:ok, resources} <- resources(source.document, form.form["DR"]),
          {:ok, appearance} <- PdfValidator.optional_entry(source.document, form.form, "DA", nil),
          {:ok, order} <- PdfValidator.optional_entry(source.document, form.form, "CO", []),
-         true <- is_list(order) do
+         true <- is_list(order),
+         {:ok, overrides} <- unsigned_widgets(source, form.fields, pages, overrides) do
       selected = Map.new(pages, fn {_, page, _} -> {page, true} end)
 
       fields =
@@ -41,7 +42,10 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
             field.widgets |> Enum.filter(&Map.has_key?(selected, &1.page)) |> Enum.map(& &1.ref)
 
           alignment = if field.type in [:text, :choice], do: Map.get(field.effective, "Q", 0)
-          {field.ref, {field.name, retained, field.widgets == [], alignment}}
+
+          if Map.has_key?(Map.get(source.context, :approval_fields, %{}), field.ref),
+            do: {field.ref, {field.name, [], false, nil}},
+            else: {field.ref, {field.name, retained, field.widgets == [], alignment}}
         end)
 
       {roots, {overrides, kept}} =
@@ -56,6 +60,15 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
           |> update_optional("DA", canonical_appearance(appearance))
           |> update_optional("DR", resources)
           |> update_optional("CO", Enum.filter(order, &Map.has_key?(kept, &1)))
+
+        form_value =
+          if Map.has_key?(source.context, :approval_fields) do
+            if Enum.any?(form.fields, &(&1.type == :signature and Map.has_key?(kept, &1.ref))),
+              do: Map.put(form_value, "SigFlags", 1),
+              else: Map.delete(form_value, "SigFlags")
+          else
+            form_value
+          end
 
         named_roots = Map.take(form.named_roots, Map.keys(kept))
 
@@ -87,6 +100,90 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyFormValidator do
     else
       false -> invalid("AcroForm /CO must be an array")
       error -> error
+    end
+  end
+
+  # Preserve the annotation position and appearance without retaining an
+  # interactive signature widget or its signature dictionary.
+  defp unsigned_widgets(source, fields, pages, overrides) do
+    case Map.fetch(source.context, :approval_fields) do
+      :error ->
+        {:ok, overrides}
+
+      {:ok, bindings} ->
+        selected = MapSet.new(pages, &elem(&1, 1))
+
+        widgets =
+          for field <- fields,
+              Map.has_key?(bindings, field.ref),
+              widget <- field.widgets,
+              MapSet.member?(selected, widget.page),
+              do: widget
+
+        with {:ok, overrides, removed} <-
+               Enum.reduce_while(widgets, {:ok, overrides, MapSet.new()}, fn widget,
+                                                                             {:ok, overrides,
+                                                                              removed} ->
+                 case signature_artwork(source.document, widget) do
+                   {:ok, nil} ->
+                     {:cont, {:ok, overrides, MapSet.put(removed, widget.ref)}}
+
+                   {:ok, stamp} ->
+                     {:cont, {:ok, Map.put(overrides, elem(widget.ref, 1), stamp), removed}}
+
+                   failure ->
+                     {:halt, failure}
+                 end
+               end) do
+          overrides =
+            Enum.reduce(pages, overrides, fn {page, _, dictionary}, overrides ->
+              annots =
+                Enum.reject(Map.get(dictionary, "Annots", []), &MapSet.member?(removed, &1))
+
+              Map.put(overrides, page, update_optional(dictionary, "Annots", annots))
+            end)
+
+          {:ok, overrides}
+        end
+    end
+  end
+
+  defp signature_artwork(document, widget) do
+    [left, bottom, right, top] = widget.rect
+
+    cond do
+      left == right or bottom == top or Bitwise.band(widget.flags, 2) != 0 ->
+        {:ok, nil}
+
+      widget.dictionary["StructParent"] != nil ->
+        unsupported("cannot preserve a tagged signature widget as unsigned artwork")
+
+      true ->
+        normal =
+          if widget.states == [], do: widget.ap["N"], else: widget.normal[widget.appearance_state]
+
+        with true <- match?({:ref, _}, normal),
+             {:ok, stream} <- PdfValidator.validate_stream(document, normal),
+             true <- PdfValidator.named?(document, stream.dictionary["Subtype"], "Form") do
+          stamp =
+            widget.dictionary
+            |> Map.take(~w(Rect P F OC NM M))
+            |> Map.merge(%{
+              "Type" => {:name, "Annot"},
+              "Subtype" => {:name, "Stamp"},
+              "AP" => %{"N" => {:ref, stream.ref}}
+            })
+
+          {:ok, stamp}
+        else
+          {:error, _} = failure ->
+            failure
+
+          false ->
+            unsupported(
+              "visible signature widget requires a normal Form appearance for an unsigned copy"
+            )
+        end
     end
   end
 

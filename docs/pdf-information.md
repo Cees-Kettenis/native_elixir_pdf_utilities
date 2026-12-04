@@ -61,7 +61,8 @@ legacy dates. A catalog with `/PieceInfo` requires `/Info /ModDate`.
 
 Updates preserve unrelated XML properties and metadata. An XMP packet that
 cannot be safely updated returns a diagnostic. Earlier revisions still
-contain their original metadata.
+contain their original metadata. On an unlocked approval-signed PDF, the
+updated metadata is outside the original signature.
 
 Incremental edits keep PDF 2.0 when the header or active catalog declares it.
 Edits to 1.x inputs default to PDF 1.7. Use `pdf_version: 1` to

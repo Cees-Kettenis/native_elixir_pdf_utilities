@@ -52,7 +52,7 @@ defmodule NativeElixirPdfUtilities.Transform do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :pick_pages, fn ->
       with {:ok, options, password, encryption} <- ProtectionValidator.rebuild_options(options),
            {:ok, context} <- Reader.read_for_import(pdf, :new, password),
-           :ok <- ModificationValidator.validate(context, :assemble),
+           {:ok, context} <- ModificationValidator.prepare_copy(context),
            {:ok, protection} <- ProtectionValidator.rebuild_request(context, encryption),
            {:ok, {inputs, version}} <-
              TransformValidator.prepare_pick(context, selection, options),

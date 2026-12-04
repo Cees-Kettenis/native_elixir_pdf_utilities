@@ -44,7 +44,7 @@ defmodule NativeElixirPdfUtilities.Split do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_by_page, fn ->
       with {:ok, options, password, encryption} <- ProtectionValidator.rebuild_options(options),
            {:ok, context} <- Reader.read_for_import(pdf, :new, password),
-           :ok <- ModificationValidator.validate(context, :assemble),
+           {:ok, context} <- ModificationValidator.prepare_copy(context),
            {:ok, protection} <- ProtectionValidator.rebuild_request(context, encryption),
            {:ok, inputs} <- SplitValidator.prepare_each_page(context, options),
            {:ok, outputs} <- write_outputs(inputs, protection) do
@@ -70,7 +70,7 @@ defmodule NativeElixirPdfUtilities.Split do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_by_ranges, fn ->
       with {:ok, options, password, encryption} <- ProtectionValidator.rebuild_options(options),
            {:ok, context} <- Reader.read_for_import(pdf, :new, password),
-           :ok <- ModificationValidator.validate(context, :assemble),
+           {:ok, context} <- ModificationValidator.prepare_copy(context),
            {:ok, protection} <- ProtectionValidator.rebuild_request(context, encryption),
            {:ok, inputs} <- SplitValidator.prepare_ranges(context, ranges, options),
            {:ok, outputs} <- write_outputs(inputs, protection) do
@@ -97,7 +97,7 @@ defmodule NativeElixirPdfUtilities.Split do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :split_after_page, fn ->
       with {:ok, options, password, encryption} <- ProtectionValidator.rebuild_options(options),
            {:ok, context} <- Reader.read_for_import(pdf, :new, password),
-           :ok <- ModificationValidator.validate(context, :assemble),
+           {:ok, context} <- ModificationValidator.prepare_copy(context),
            {:ok, protection} <- ProtectionValidator.rebuild_request(context, encryption),
            {:ok, inputs} <- SplitValidator.prepare_after_page(context, page_number, options),
            {:ok, [before_pdf, after_pdf]} <- write_outputs(inputs, protection) do

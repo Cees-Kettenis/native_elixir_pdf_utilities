@@ -110,7 +110,7 @@ page reference.
 ## Preservation and limits
 
 Stamping appends a revision and preserves the target's original content,
-metadata, bookmarks, and form configuration. Signed targets return a diagnostic.
+metadata, bookmarks, and form configuration. Stamping an unlocked approval-signed target appends a revision outside the original signature.
 Stamping is not redaction.
 
 Pass `password:` for a protected target and `overlay_password:` for protected

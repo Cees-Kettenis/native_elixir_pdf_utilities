@@ -212,8 +212,15 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          pages = retained_pages(Enum.zip(selected_pages, page_numbers), overrides),
          {:ok, {form, overrides}} <-
            AssemblyFormValidator.prepare(source, pages, overrides, target),
+         pages =
+           if(Map.has_key?(source.context, :approval_fields),
+             do: retained_pages(Enum.zip(selected_pages, page_numbers), overrides),
+             else: pages
+           ),
          annotation_document =
-           if(form && source.declaration.version != target,
+           if(
+             Map.has_key?(source.context, :approval_fields) or
+               (form != nil and source.declaration.version != target),
              do: PdfValidator.with_object_values(source.document, overrides),
              else: source.document
            ),
@@ -235,6 +242,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
              intents,
              List.flatten(feature_values)
            ),
+         :ok <- validate_unsigned_copy(source.context, objects),
          :ok <- validate_object_features(source.document, objects, %{}, target, opts) do
       selected_refs = Enum.map(selected_pages, & &1.ref)
 
@@ -252,6 +260,23 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          metadata_document: if(features.metadata, do: source.document),
          source_version: source.declaration.version
        })}
+    end
+  end
+
+  defp validate_unsigned_copy(context, objects) do
+    with {:ok, bindings} <- Map.fetch(context, :approval_fields) do
+      signatures = MapSet.new(Map.values(bindings))
+
+      if Enum.any?(objects, &MapSet.member?(signatures, {:ref, {&1.obj, &1.gen}})),
+        do:
+          Diagnostics.error(
+            :assembly,
+            :unsupported_form,
+            "retained content refers to the original approval signature"
+          ),
+        else: :ok
+    else
+      :error -> :ok
     end
   end
 

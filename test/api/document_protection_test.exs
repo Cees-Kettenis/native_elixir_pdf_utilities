@@ -518,6 +518,245 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
 
   defp fixture(name), do: File.read!(Paths.fixture("pdf_protection/#{name}.pdf"))
 
+  test "legacy approval signatures produced by Poppler retain their bytes on edit and are absent from page copies" do
+    pdf = fixture("approval-signed")
+    assert {:ok, "1.4"} = Info.version(pdf)
+    assert {:ok, [%{type: :signature}]} = Forms.fields(pdf)
+    assert {:ok, edited} = Info.put(pdf, title: "Revised")
+    assert binary_part(edited, 0, byte_size(pdf)) == pdf
+    assert {:ok, %{title: "Revised"}} = Info.get(edited)
+    assert {:ok, [%{type: :signature}]} = Forms.fields(edited)
+    assert {:ok, [out]} = Split.by_page(edited)
+    assert {:ok, []} = Forms.fields(out)
+    assert {:ok, "Independent protected text"} = Text.extract(out)
+    # The lower-level writer must still refuse an unclassified catalog edit.
+    assert {:ok, ctx} = Reader.read_validated(edited)
+    {catalog_id, generation} = ctx.catalog_ref
+    catalog = Map.put(ctx.catalog, "PageMode", {:name, "FullScreen"})
+
+    assert {:error, {:unsupported_form, _}} =
+             IncrementalWriter.write(ctx, [{catalog_id, generation, {:value, catalog}}])
+
+    assert {:error, {:unsupported_form, _}} = Info.put(pdf, %{title: "Upgrade"}, pdf_version: 2)
+    assert {:error, {:unsupported_form, _}} = Forms.flatten(pdf)
+  end
+
+  test "unlocked approval edits append a revision and page copies retain only the signature artwork" do
+    for version <- [1, 2] do
+      {pdf, _} = approval_widget(version)
+
+      for result <- [
+            Info.put(pdf, title: "Revised"),
+            Outlines.put(pdf, [%{title: "First", page: 1}]),
+            Stamp.text(pdf, "Copy")
+          ] do
+        assert {:ok, changed} = result
+        assert binary_part(changed, 0, byte_size(pdf)) == pdf
+        assert {:ok, fields} = Forms.fields(changed)
+        assert Enum.any?(fields, &(&1.type == :signature and &1.value != nil))
+      end
+
+      assert {:ok, titled} = Info.put(pdf, title: "Revised")
+      assert {:ok, %{title: "Revised"}} = Info.get(titled)
+
+      assert {:ok, [_]} =
+               Outlines.get(elem(Outlines.put(titled, [%{title: "First", page: 1}]), 1))
+
+      opts = [pdf_version: version]
+      assert {:ok, merged} = Merge.merge([pdf, pdf], opts)
+      assert {:ok, [split]} = Split.by_page(pdf, opts)
+      assert {:ok, picked} = Transform.pick_pages(titled, [1], opts)
+
+      for {copy, n} <- [{merged, 2}, {split, 1}, {picked, 1}] do
+        assert {:ok, ^n} = Info.page_count(copy)
+        assert {:ok, fields} = Forms.fields(copy)
+        assert length(fields) == n * 2
+        assert Enum.all?(fields, &(&1.type == :text))
+        assert {:ok, ctx} = Reader.read_validated(copy)
+
+        refute Enum.any?(ctx.document.objects, fn {_, obj} ->
+                 is_map(obj.value) and Map.has_key?(obj.value, "ByteRange")
+               end)
+
+        assert {:ok, form} = Reader.dictionary(ctx.document, ctx.catalog["AcroForm"])
+        refute Map.has_key?(form, "SigFlags")
+
+        for page <- ctx.pages do
+          annotations =
+            Enum.map(page.dictionary["Annots"], fn ref ->
+              elem(Reader.dictionary(ctx.document, ref), 1)
+            end)
+
+          assert [%{"AP" => %{"N" => normal}, "Rect" => [20, 20, 40, 40]} = stamp] =
+                   Enum.filter(annotations, &(&1["Subtype"] == {:name, "Stamp"}))
+
+          refute Map.has_key?(stamp, "V")
+          assert Reader.decoded_stream(ctx.document, normal) == {:ok, "1 0 0 rg 0 0 20 20 re f"}
+        end
+      end
+    end
+  end
+
+  test "empty signature areas are omitted and unsupported visible artwork yields a diagnostic" do
+    for mode <- [:zero, :hidden, :state, :missing, :invalid, :tagged, :referenced, :blank_field] do
+      {pdf, _} = approval_widget(1, mode)
+      result = Transform.pick_pages(pdf, [1])
+
+      case mode do
+        m when m in [:hidden, :zero] ->
+          assert {:ok, out} = result
+          assert {:ok, ctx} = Reader.read_validated(out)
+          assert length(hd(ctx.pages).dictionary["Annots"]) == 2
+
+        :state ->
+          assert {:ok, _} = result
+
+        :blank_field ->
+          assert {:ok, out} = result
+          assert {:ok, fields} = Forms.fields(out)
+          assert Enum.any?(fields, &(&1.type == :signature and is_nil(&1.value)))
+
+        m when m in [:tagged, :missing] ->
+          assert {:error, {:unsupported_pdf_feature, _}} = result
+
+        :referenced ->
+          assert {:error, {:unsupported_form, %{message: "retained content refers" <> _}}} =
+                   result
+
+        :invalid ->
+          assert {:error, _} = result
+      end
+    end
+  end
+
+  test "approval copies and incremental edits respect signed restrictions and password permissions" do
+    for mode <- [:lock, :transform] do
+      {pdf, _} = approval_widget(1, mode)
+      assert {:error, {:unsupported_form, _}} = Info.put(pdf, title: "Edited")
+      assert {:error, {:unsupported_form, _}} = Split.by_page(pdf)
+    end
+
+    {secure, _} = approval_widget(2, :visible, @encryption ++ [permissions: []])
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :permissions}}} =
+             Info.put(secure, %{title: "Denied"}, password: "reader")
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :permissions}}} =
+             Transform.pick_pages(secure, [1], password: "reader", pdf_version: 2)
+
+    assert {:ok, edited} = Info.put(secure, %{title: "Allowed"}, password: "owner")
+    assert {:ok, %{title: "Allowed"}} = Info.get(edited, password: "owner")
+    assert {:ok, copy} = Transform.pick_pages(secure, [1], password: "owner", pdf_version: 2)
+    assert {:ok, true} = Info.encrypted?(copy)
+    assert {:ok, fields} = Forms.fields(copy, password: "owner")
+    refute Enum.any?(fields, &(&1.type == :signature))
+  end
+
+  test "approval checks require a readable form, a verified revision boundary and consistent field bindings" do
+    {pdf, id} = approval_widget(1, :blank_field)
+    {:ok, ctx} = Reader.read_validated(pdf)
+
+    assert {:error, _} =
+             ModificationValidator.prepare_copy(%{
+               ctx
+               | catalog: Map.put(ctx.catalog, "AcroForm", 3)
+             })
+
+    signature = ctx.document.objects[{id, 0}].value
+
+    damaged =
+      put_in(ctx, [:document, :objects, {id, 0}, :value], Map.put(signature, "ByteRange", []))
+
+    assert {:error, {:unsupported_form, _}} = ModificationValidator.prepare_copy(damaged)
+    # A blank field in the current form cannot serve as the signed field's original binding.
+    moved = update_in(ctx, [:document, :objects, {id + 1, 0}, :value], &Map.delete(&1, "V"))
+
+    moved =
+      update_in(
+        moved,
+        [:document, :objects, {id + 3, 0}, :value],
+        &Map.put(&1, "V", {:ref, {id, 0}})
+      )
+
+    assert {:error, {:unsupported_form, _}} = ModificationValidator.prepare_copy(moved)
+  end
+
+  defp approval_widget(version, mode \\ :visible, encryption \\ nil) do
+    {:ok, pdf} = HtmlToPdf.render(@form, pdf_version: version, encryption: encryption)
+    {:ok, ctx} = Reader.read_context(pdf, if(encryption, do: "owner"))
+    [page] = ctx.pages
+    id = ctx.document.trailer["Size"]
+    signed = {:ref, {id + 1, 0}}
+    appearance = {:ref, {id + 2, 0}}
+    {:ref, {form_id, form_gen} = form_ref} = ctx.catalog["AcroForm"]
+    form = ctx.document.objects[form_ref].value
+    {page_id, page_gen} = page.ref
+
+    ap =
+      case mode do
+        :state -> %{"N" => %{"On" => appearance}}
+        :invalid -> %{"N" => %{"Off" => {:ref, {form_id, form_gen}}}}
+        :missing -> %{}
+        _ -> %{"N" => appearance}
+      end
+
+    field = %{
+      "FT" => {:name, "Sig"},
+      "T" => string("Approval"),
+      "V" => {:ref, {id, 0}},
+      "Subtype" => {:name, "Widget"},
+      "Rect" => if(mode == :zero, do: [0, 0, 0, 0], else: [20, 20, 40, 40]),
+      "F" => if(mode == :hidden, do: 2, else: 4),
+      "P" => {:ref, page.ref},
+      "AP" => ap
+    }
+
+    field =
+      case mode do
+        :lock -> Map.put(field, "Lock", %{"Action" => {:name, "All"}})
+        :state -> Map.put(field, "AS", {:name, "On"})
+        :tagged -> Map.put(field, "StructParent", 0)
+        _ -> field
+      end
+
+    page_dict = Map.update!(page.dictionary, "Annots", &(&1 ++ [signed]))
+
+    page_dict =
+      if mode == :referenced,
+        do: Map.put(page_dict, "OriginalSignature", {:ref, {id, 0}}),
+        else: page_dict
+
+    blank =
+      if mode == :blank_field,
+        do: [{id + 3, 0, {:value, %{"FT" => {:name, "Sig"}, "T" => string("Unsigned")}}}],
+        else: []
+
+    roots = form["Fields"] ++ [signed] ++ for {n, g, _} <- blank, do: {:ref, {n, g}}
+
+    entries = [
+      {page_id, page_gen, {:value, page_dict}},
+      {form_id, form_gen, {:value, Map.merge(form, %{"SigFlags" => 3, "Fields" => roots})}},
+      {id + 1, 0, {:value, field}},
+      {id + 2, 0,
+       {:stream,
+        %{"Type" => {:name, "XObject"}, "Subtype" => {:name, "Form"}, "BBox" => [0, 0, 20, 20]},
+        "1 0 0 rg 0 0 20 20 re f"}}
+      | blank
+    ]
+
+    refs =
+      if mode == :transform,
+        do: [
+          %{
+            "TransformMethod" => {:name, "FieldMDP"},
+            "TransformParams" => %{"Action" => {:name, "All"}}
+          }
+        ],
+        else: []
+
+    {sign(ctx, id, refs, entries), id}
+  end
+
   defp certified(level, lock \\ nil, encryption \\ nil) do
     assert {:ok, pdf} = HtmlToPdf.render(@form, encryption: encryption)
     password = if encryption, do: "owner"

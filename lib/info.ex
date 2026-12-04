@@ -86,7 +86,8 @@ defmodule NativeElixirPdfUtilities.Info do
       with {:ok, target} <- IncrementalValidator.target(opts) |> own_error(:put_info),
            {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
            {:ok, context} <- read_context(pdf, :put_info, opts[:password]) do
-        write_metadata(context, patch, target) |> own_error(:put_info)
+        write_metadata(Map.put(context, :approval_edit, :metadata), patch, target)
+        |> own_error(:put_info)
       end
     end)
   end

@@ -36,3 +36,14 @@ with open("source.pdf", "rb") as source, open("aes256-r6-mac.pdf", "wb") as outp
     writer.write(output)
 PY
 ```
+
+Poppler 26.10.0 signed `source.pdf` to produce `approval-signed.pdf`. This
+unlocked approval uses a disposable self-signed RSA certificate and SHA-256
+detached CMS. To regenerate with a disposable signing certificate in an NSS
+database, substitute its nickname and database directory in the command below.
+The signing time, certificate and signature bytes vary across regenerations.
+
+```sh
+pdfsig -backend NSS -nssdir "$nss_dir" -add-signature -new-signature-field-name Approval -nick "$nickname" source.pdf approval-signed.pdf
+pdfsig approval-signed.pdf
+```

@@ -156,6 +156,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   end
 
   defp write_items(context, items, target) do
+    context = Map.put(context, :approval_edit, :outlines)
+
     with {:ok, items} <- OutlineValidator.normalize(items, length(context.pages)) do
       if items == [] and is_nil(context.catalog["Outlines"]) do
         IncrementalWriter.write(context, [], target)

@@ -26,11 +26,27 @@ defmodule NativeElixirPdfUtilities.Validators.ModificationValidator do
     end
   end
 
+  @doc "Admits unsigned assembly and identifies unlocked approval signatures to remove from rebuilt copies."
+  @spec prepare_copy(map()) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def prepare_copy(context) do
+    with :ok <- ProtectionValidator.validate_integrity_write(context),
+         :ok <- ProtectionValidator.require_permission(context, :assemble) do
+      if signed?(context) do
+        with {:ok, bindings} <- unlocked_approvals(context),
+             do: {:ok, Map.put(context, :approval_fields, bindings)}
+      else
+        {:ok, context}
+      end
+    end
+  end
+
   @doc false
   @spec revision(map(), list(), term()) :: :ok | {:error, Diagnostics.detailed_error()}
   def revision(context, objects, target) do
     edit = Map.get(context, :protection_edit, :modify)
     action = if is_tuple(edit), do: elem(edit, 0), else: edit
+
+    approval_edit? = context[:approval_edit] in [:metadata, :outlines, :stamp]
 
     with :ok <- ProtectionValidator.validate_integrity_write(context),
          :ok <- ProtectionValidator.require_permission(context, action) do
@@ -38,14 +54,18 @@ defmodule NativeElixirPdfUtilities.Validators.ModificationValidator do
         not signed?(context) ->
           :ok
 
-        action not in [:fill_forms, :annotate] ->
-          rejected("signed PDF permits only supported incremental form or annotation edits")
-
-        is_tuple(target) and target > context.declaration.version ->
+        is_tuple(target) and target > context.declaration.version and
+            not (approval_edit? and target == {1, 7} and is_nil(context.catalog["Perms"])) ->
           rejected("signed PDF cannot be upgraded by changing its catalog version")
 
-        true ->
+        action in [:fill_forms, :annotate] ->
           validate_signed_edit(context, edit, objects)
+
+        approval_edit? ->
+          with {:ok, _bindings} <- unlocked_approvals(context), do: :ok
+
+        true ->
+          rejected("signed PDF permits only supported incremental form or annotation edits")
       end
     end
   end
@@ -98,6 +118,75 @@ defmodule NativeElixirPdfUtilities.Validators.ModificationValidator do
         )
     end
   end
+
+  # Inspect the signed revisions as well as the active form. A later revision
+  # cannot remove a certification or field lock and thereby grant permission.
+  defp unlocked_approvals(context) do
+    signatures =
+      for {ref, %{value: value}} <- context.document.objects,
+          is_map(value) and signature?(value),
+          into: %{},
+          do: {{:ref, ref}, value}
+
+    with {:ok, bindings} <- approval_bindings(context, signatures) do
+      Enum.reduce_while(signatures, {:ok, bindings}, fn {ref, signature}, acc ->
+        with {:ok, original} <- original_revision(context, ref, signature),
+             {:ok, signed_bindings} <- approval_bindings(original, signatures),
+             true <- Enum.all?(signed_bindings, fn {field, value} -> bindings[field] == value end),
+             true <- ref in Map.values(signed_bindings) do
+          {:cont, acc}
+        else
+          false -> {:halt, approval_error()}
+          failure -> {:halt, failure}
+        end
+      end)
+    end
+  end
+
+  defp approval_bindings(context, signatures) do
+    with true <- is_nil(context.catalog["Perms"]),
+         {:ok, form} <- FormValidator.inspect_document(context) do
+      signed =
+        for field <- form.fields, field.type == :signature and field.value != nil, do: field
+
+      bindings = Map.new(signed, &{&1.ref, &1.value})
+
+      signed_objects =
+        for {ref, %{value: value}} <- context.document.objects,
+            is_map(value) and signature?(value),
+            do: {{:ref, ref}, value}
+
+      if signed != [] and
+           MapSet.new(Map.values(bindings)) == MapSet.new(signed_objects, &elem(&1, 0)) and
+           Enum.all?(signed, fn field ->
+             is_nil(field.dictionary["Lock"]) and
+               Enum.all?(field.widgets, &is_nil(&1.dictionary["Lock"]))
+           end) and
+           Enum.all?(signed_objects, fn {ref, value} ->
+             signatures[ref] == value and value["Type"] in [nil, {:name, "Sig"}] and
+               value["SubFilter"] in [
+                 {:name, "adbe.pkcs7.detached"},
+                 {:name, "ETSI.CAdES.detached"},
+                 {:name, "adbe.pkcs7.sha1"},
+                 {:name, "adbe.x509.rsa_sha1"}
+               ] and
+               value["Reference"] in [nil, []]
+           end) do
+        {:ok, bindings}
+      else
+        approval_error()
+      end
+    else
+      false -> rejected("signed PDF permits only supported incremental form or annotation edits")
+      failure -> failure
+    end
+  end
+
+  defp approval_error,
+    do:
+      rejected(
+        "operation requires an approval-signed PDF without certification, field locks or other signature restrictions"
+      )
 
   defp original_revision(context, {:ref, ref}, signature) do
     pdf = context.document.binary

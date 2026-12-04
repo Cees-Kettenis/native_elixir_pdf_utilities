@@ -103,7 +103,7 @@ diagnostic. `Outlines.get/1` continues to report a
 switch-only bookmark with `:page` set to `nil`.
 
 Updates preserve page content by appending a revision. Previous bookmarks
-remain in earlier file bytes. Updating a signed PDF returns a diagnostic.
+remain in earlier file bytes. On an unlocked approval-signed PDF, the new revision is outside the original signature.
 Unsupported bookmark actions are read as destinationless titles.
 
 Pass `password:` for protected PDFs. Updating bookmarks requires permission

@@ -126,8 +126,18 @@ verification requires a PDF MAC-aware reader.
 Certified files allow supported incremental fills under effective permission
 level 2 or 3, and supported annotation edits under level 3, subject to
 FieldMDP locks. The strictest level from DocMDP and signed signature field
-locks applies. Allowed edits append to the original signed bytes. Rebuilds and
-catalog upgrades of signed PDFs return a diagnostic. Permission checks use the
+locks applies. Allowed edits append to the original signed bytes. An approval-signed PDF
+without certification or field locks also permits metadata, outline and stamp
+updates. The original signature covers its signed revision. Later changes are
+outside that signature.
+
+Merge, split and page selection produce unsigned copies of an unlocked
+approval-signed input. A visible signature becomes a stamp using its original
+appearance. A visible widget with no usable appearance, or one whose reading
+order cannot be preserved, returns a diagnostic. Assembly of certified or field-locked
+inputs returns a diagnostic. An unlocked legacy approval-signed input can
+receive the usual PDF 1.7 incremental revision. Upgrading a signed PDF to
+2.0 returns a diagnostic. Permission checks use the
 signed revision’s structure. Cryptographic signature verification is a
 separate feature.
 

@@ -19,7 +19,11 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
       when is_list(placements) and is_list(copied_objects) and is_number(opacity) ->
         with {:ok, objects} <-
                build_objects(target_context, placements, copied_objects, opacity, plan) do
-          IncrementalWriter.write(target_context, objects, target_version)
+          IncrementalWriter.write(
+            Map.put(target_context, :approval_edit, :stamp),
+            objects,
+            target_version
+          )
         end
 
       _ ->
