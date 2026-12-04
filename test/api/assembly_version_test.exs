@@ -806,6 +806,376 @@ defmodule NativeElixirPdfUtilities.AssemblyVersionTest do
 
   defp icc_stream(data), do: stream(data, "/N 3")
 
+  test "replacement text and label ranges keep their source meaning under both target versions" do
+    for {version, override, cross, expected} <- [
+          {"1.7", "", 2, "ï»¿Ã©tat"},
+          {"1.7", "/Version /2.0", 1, "état"},
+          {"2.0", "", 1, "état"}
+        ] do
+      marker = "<EFBBBFC3A9746174>"
+
+      resources =
+        "/Resources << /Font << /F 8 0 R >> /XObject << /Child 5 0 R /Again 5 0 R /Image 13 0 R >> >>"
+
+      draw = "BT /F 12 Tf (ink) Tj ET"
+      inline = "/Span << /Actu#61lText (\\357\\273\\277\\303\\251tat) /MCID 2 >> BDC #{draw} EMC"
+
+      source =
+        pdf(["/Contents 14 0 R", "/Contents 14 0 R"],
+          version: version,
+          tree: resources,
+          catalog: "#{override} /PageLabels << /Kids [9 0 R] >>",
+          objects: [
+            {14, stream(:zlib.compress(inline <> " /Child Do"), "/Filter /FlateDecode")},
+            {5,
+             stream(
+               "/Span /Label BDC #{draw} EMC",
+               "/Subtype /Form /BBox [0 0 30 30] /Resources << /Font << /F 8 0 R >> /Properties << /Label 6 0 R >> >>"
+             )},
+            {6, "<< /ActualText 7 0 R /MCID 1 >>"},
+            {7, marker},
+            {8, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"},
+            {9, "<< /Limits [0 1] /Nums [0 10 0 R 1 << /S /r /P (Stable) >>] >>"},
+            {10, "<< /S /D /P 7 0 R /St 4 >>"},
+            {13,
+             stream(
+               "x",
+               "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray"
+             )}
+          ]
+        )
+
+      assert {:ok, ^source} = Info.put(source, %{})
+      assert {:ok, picked} = Transform.pick_pages(source, [1], pdf_version: cross)
+      assert {:ok, merged} = Merge.merge([source], pdf_version: cross)
+      assert {:ok, [split, _]} = Split.by_page(source, pdf_version: cross)
+      same = if cross == 1, do: 2, else: 1
+      assert {:ok, kept} = Transform.pick_pages(source, [1], pdf_version: same)
+
+      outputs =
+        if cross == 2 do
+          assert {:ok, edited} = Info.put(source, %{title: "Title"}, pdf_version: 2)
+          assert binary_part(edited, 0, byte_size(source)) == source
+          [edited, picked, merged, split]
+        else
+          [picked, merged, split]
+        end
+
+      for value <- [source, kept | outputs] do
+        assert {:ok, %{pages: [first | _]}} =
+                 NativeElixirPdfUtilities.Text.extract_spans(value, actual_text: true)
+
+        assert Enum.map(first.spans, & &1.text) == [expected, expected]
+        assert {:ok, ctx} = Reader.read_validated(value)
+
+        assert {:ok, entries} =
+                 NativeElixirPdfUtilities.Validators.PdfTreeValidator.entries(
+                   ctx.document,
+                   ctx.catalog["PageLabels"],
+                   "Nums"
+                 )
+
+        assert {:ok, label} = Reader.dictionary(ctx.document, entries[0])
+        assert label["St"] == 4
+        assert {:ok, {_, bytes}} = Reader.resolve(ctx.document, label["P"])
+
+        if value in outputs do
+          assert bytes ==
+                   <<0xFE, 0xFF>> <>
+                     :unicode.characters_to_binary(expected, :utf8, {:utf16, :big})
+        else
+          assert bytes == <<0xEF, 0xBB, 0xBF, "état">>
+        end
+      end
+    end
+  end
+
+  test "version conversion distinguishes inline images, opaque operands and marked property lists" do
+    payload = "/ActualText (abc)"
+    image = "BI /W #{byte_size(payload)} /H 1 /BPC 8 /CS /G ID " <> payload <> " EI"
+    opaque = "<< /ActualText <EFBBBF78> >> PrivateOp"
+    content = image <> "\nBX " <> opaque <> " EX\n/Span << /ActualText <EFBBBF79> >> DP"
+    source = pdf(["/Contents 4 0 R"], objects: [{4, stream(content, "")}])
+    assert {:ok, output} = Transform.pick_pages(source, [1])
+    assert {:ok, ctx} = Reader.read_validated(output)
+
+    assert {:ok, bytes} =
+             Reader.decoded_stream(ctx.document, hd(ctx.pages).dictionary["Contents"])
+
+    assert bytes =~ image
+    assert bytes =~ opaque
+    assert bytes =~ "/ActualText (y)"
+  end
+
+  test "unconvertible content reports its object and leaves compatible selections usable" do
+    for data <- [
+          "/Span << /ActualText <EFBBBFFF> >> BDC EMC",
+          "/Span << /ActualText (x)",
+          "/ActualText (x) >> BDC",
+          "/Span << /ActualText <EFBBBF78> >>",
+          "/Span << /ActualText <EFBBBFFF> >>",
+          "/Span << /ActualText >> BDC EMC",
+          "/Span << /ActualText <xy> >> BDC EMC",
+          "# /ActualText",
+          "BI /W # /ActualText"
+        ] do
+      source = pdf(["/Contents 5 0 R", ""], objects: [{5, stream(data, "")}])
+      assert {:error, {:unsupported_pdf_feature, diagnostic}} = Transform.pick_pages(source, [1])
+      assert diagnostic.stage == :version
+      assert diagnostic.message =~ "/ActualText"
+      assert {:ok, _} = Transform.pick_pages(source, [2])
+      assert {:ok, _} = Transform.pick_pages(source, [1], pdf_version: 2)
+    end
+
+    source = pdf([""], catalog: "/PageLabels << /Nums [0 << /P <EFBBBFFF> >>] >>")
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Merge.merge([source])
+
+    assert message =~ "/P"
+
+    source =
+      pdf(["/Contents 4 0 R"],
+        objects: [{4, stream("/Span << /ActualText <EFBBBFFF> >> BDC EMC", "")}]
+      )
+
+    assert {:error, {:invalid_pdf_input, %{stage: :content}}} =
+             NativeElixirPdfUtilities.Text.extract(source)
+  end
+
+  test "upgrades retain active page properties, shared byte data and direct label prefixes" do
+    marker = "<EFBBBF6C>"
+
+    source =
+      pdf(["/Contents 4 0 R"],
+        version: "1.7",
+        tree:
+          "/Resources << /Font << /F 7 0 R >> /Properties << /Label << /ActualText 5 0 R >> >> >>",
+        catalog: "/PageLabels << /Nums [0 << /P 5 0 R >>] /Private 5 0 R >>",
+        objects: [
+          {4, stream("/Span /Label BDC BT /F 10 Tf (ink) Tj ET EMC", "")},
+          {5, marker},
+          {7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+        ]
+      )
+
+    assert {:ok, output} = Info.put(source, %{title: "Revised"}, pdf_version: 2)
+    assert {:ok, "ï»¿l"} = NativeElixirPdfUtilities.Text.extract(output)
+    assert {:ok, ctx} = Reader.read_validated(output)
+
+    assert {:ok, {:hex, <<0xEF, 0xBB, 0xBF, "l">>}} =
+             Reader.resolve(ctx.document, ctx.catalog["PageLabels"]["Private"])
+
+    assert {:ok, info} = Info.get(output)
+    assert info.title == "Revised"
+    assert {:ok, rebuilt} = Transform.pick_pages(source, [1], pdf_version: 2)
+    assert {:ok, "ï»¿l"} = NativeElixirPdfUtilities.Text.extract(rebuilt)
+  end
+
+  test "an upgrade diagnoses overlapping pending changes to the same source property or stream" do
+    source =
+      pdf(["/Contents 4 0 R /Resources << /Properties << /A << /ActualText <EFBBBF61> >> >> >>"],
+        version: "1.7",
+        objects: [{4, stream("/Span << /ActualText <EFBBBF62> >> BDC EMC", "")}]
+      )
+
+    assert {:ok, ctx} = Reader.read_validated(source)
+
+    for entry <- [
+          {3, 0, {:value, Map.delete(hd(ctx.pages).dictionary, "Resources")}},
+          {4, 0, {:stream, %{}, "q Q"}}
+        ] do
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: msg}}} =
+               NativeElixirPdfUtilities.Pdf.IncrementalWriter.write(ctx, [entry], {2, 0})
+
+      assert msg =~ "concurrent revision"
+    end
+  end
+
+  test "the active structure tree and stored annotation appearances retain replacement semantics" do
+    marked = "/Span << /ActualText <EFBBBF78> >> BDC EMC"
+    appearance = stream(marked, "/Type /XObject /Subtype /Form /BBox [0 0 10 10]")
+
+    source =
+      pdf(["/Annots [4 0 R]"],
+        version: "1.7",
+        objects: [
+          {4,
+           "<< /Type /Annot /Subtype /Stamp /Rect [0 0 10 10] /AS /On /AP << /N << /On 5 0 R >> /R 5 0 R >> >>"},
+          {5, appearance}
+        ]
+      )
+
+    assert {:ok, output} = Info.put(source, %{}, pdf_version: 2)
+    assert {:ok, ctx} = Reader.read_validated(output)
+    assert {:ok, content} = Reader.decoded_stream(ctx.document, {:ref, {5, 0}})
+    assert String.downcase(content) =~ "feff00ef00bb00bf0078"
+
+    for marker <- ["<EFBBBF78>", "<FEFF0078>"] do
+      tagged =
+        pdf([""],
+          version: "1.7",
+          catalog: "/StructTreeRoot 4 0 R",
+          objects: [
+            {4, "<< /Type /StructTreeRoot /K [5 0 R] >>"},
+            {5, "<< /Type /StructElem /S /Span /P 4 0 R /K 0 /ActualText #{marker} >>"}
+          ]
+        )
+
+      if marker == "<EFBBBF78>" do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+                 Info.put(tagged, %{}, pdf_version: 2)
+
+        assert message =~ "structure /ActualText"
+      else
+        assert {:ok, _} = Info.put(tagged, %{}, pdf_version: 2)
+      end
+    end
+  end
+
+  test "content migration charges decoded stream bytes and expanded replacement text together" do
+    paint = "/Span << /ActualText <EFBBBF78> >> BDC EMC"
+    source = pdf(["/Contents 4 0 R"], version: "1.7", objects: [{4, stream(paint, "")}])
+    assert {:ok, ctx} = Reader.read_validated(source)
+    needed = byte_size(paint) + byte_size("ï»¿x")
+
+    for remaining <- [needed, needed - 1, byte_size(paint) - 1] do
+      result =
+        ResourceBudgetValidator.with_budget(fn ->
+          :ok =
+            ResourceBudgetValidator.reserve(
+              :max_decoded_bytes,
+              Limits.get(:max_decoded_bytes) - remaining,
+              :limits
+            )
+
+          NativeElixirPdfUtilities.Validators.RetainedTextValidator.for_rebuild(ctx, :all, {2, 0})
+        end)
+
+      if remaining == needed do
+        assert {:ok, _} = result
+      else
+        assert {:error, {:resource_limit_exceeded, diagnostic}} = result
+        assert diagnostic.message =~ "max_decoded_bytes"
+      end
+    end
+  end
+
+  test "tiling patterns, mask groups and Type 3 glyph programs keep marked text across versions" do
+    marker = "<EFBBBFC3A9746174>"
+    marked = "/Span << /ActualText #{marker} >> BDC 0 0 1 1 re f EMC"
+    gs = "<< /SMask << /S /Alpha /G 8 0 R >> /Font [6 0 R 12] >>"
+
+    font =
+      "<< /Type /Font /Subtype /Type3 /CharProcs << /A 9 0 R /Absent null >> /FontBBox [0 0 10 10] /FontMatrix [.001 0 0 .001 0 0] /FirstChar 65 /LastChar 65 /Widths [10] /Encoding << /Differences [65 /A] >> >>"
+
+    resources =
+      "/Resources << /Pattern << /Tile 5 0 R /Shade << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 1] >> /ExtGState #{gs} >> >> /ExtGState << /G #{gs} >> /Font << /Glyph 6 0 R >> >>"
+
+    for {version, target, expected} <- [{"1.7", 2, "ï»¿Ã©tat"}, {"2.0", 1, "état"}] do
+      source =
+        pdf(["#{resources} /Contents 4 0 R"],
+          version: version,
+          objects: [
+            {4,
+             stream(
+               "q /G gs /Pattern cs /Tile scn 0 0 10 10 re f Q BT /Glyph 12 Tf (A) Tj ET",
+               ""
+             )},
+            {5,
+             stream(
+               marked,
+               "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >>"
+             )},
+            {6, font},
+            {8,
+             stream(
+               marked,
+               "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency /CS /DeviceGray >>"
+             )},
+            {9, stream("10 0 d0 " <> marked, "")}
+          ]
+        )
+
+      assert {:ok, merged} = Merge.merge([source], pdf_version: target)
+      assert {:ok, selected} = Transform.pick_pages(source, [1], pdf_version: target)
+      assert {:ok, [split]} = Split.by_page(source, pdf_version: target)
+
+      outputs =
+        if target == 2 do
+          assert {:ok, edited} = Info.put(source, %{}, pdf_version: 2)
+          assert binary_part(edited, 0, byte_size(source)) == source
+          [edited, merged, selected, split]
+        else
+          [merged, selected, split]
+        end
+
+      for output <- outputs do
+        assert {:ok, ctx} = Reader.read_validated(output)
+        assert {:ok, res} = Reader.dictionary(ctx.document, hd(ctx.pages).resources)
+        assert {:ok, glyph} = Reader.dictionary(ctx.document, res["Font"]["Glyph"])
+
+        refs = [
+          res["Pattern"]["Tile"],
+          res["ExtGState"]["G"]["SMask"]["G"],
+          glyph["CharProcs"]["A"]
+        ]
+
+        utf16 =
+          Base.encode16(
+            <<0xFE, 0xFF>> <> :unicode.characters_to_binary(expected, :utf8, {:utf16, :big})
+          )
+
+        for ref <- refs do
+          assert {:ok, bytes} = Reader.decoded_stream(ctx.document, ref)
+          assert bytes =~ "/ActualText <#{utf16}>"
+        end
+      end
+    end
+  end
+
+  test "unused null resource names and appearance states behave as absent entries" do
+    for {version, target} <- [{"1.7", 2}, {"2.0", 1}] do
+      table = "<< /Unused null /Indirect 7 0 R >>"
+
+      resources =
+        "/Resources << /Properties #{table} /Pattern #{table} /ExtGState #{table} /XObject #{table} /Font << /F 5 0 R /Empty null >> >>"
+
+      source =
+        pdf(["#{resources} /Contents 4 0 R /Annots [6 0 R]"],
+          version: version,
+          objects: [
+            {4, stream("BT /F 10 Tf /Span << /ActualText null >> BDC (ink) Tj EMC ET", "")},
+            {5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"},
+            {6,
+             "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Border [0 0 0] /AS /On /AP << /N 8 0 R /R << /On 8 0 R /Unused null /Empty 7 0 R >> /D null >> >>"},
+            {7, "null"},
+            {8, stream("q Q", "/Subtype /Form /BBox [0 0 10 10]")}
+          ]
+        )
+
+      assert {:ok, ^source} = Info.put(source, %{})
+      assert {:ok, merged} = Merge.merge([source], pdf_version: target)
+      assert {:ok, picked} = Transform.pick_pages(source, [1], pdf_version: target)
+      assert {:ok, [split]} = Split.by_page(source, pdf_version: target)
+
+      for output <- [merged, picked, split],
+          do: assert({:ok, "ink"} == NativeElixirPdfUtilities.Text.extract(output))
+
+      if target == 2 do
+        assert {:ok, upgraded} = Info.put(source, %{}, pdf_version: 2)
+        assert {:ok, "ink"} = NativeElixirPdfUtilities.Text.extract(upgraded)
+      end
+
+      for key <- ~w(Properties XObject Pattern ExtGState Font) do
+        invalid = pdf(["/Resources << /#{key} << /Invalid false >> >>"], version: version)
+
+        assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} =
+                 Transform.pick_pages(invalid, [1], pdf_version: target)
+      end
+    end
+  end
+
   defp stream(data, entries) do
     "<< /Length #{byte_size(data)} #{entries} >>\nstream\n#{data}\nendstream"
   end

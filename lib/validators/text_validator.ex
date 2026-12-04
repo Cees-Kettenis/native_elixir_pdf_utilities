@@ -35,6 +35,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
   @typedoc false
   @type preparation_context :: %{
+          required(:source_version) => PdfValidator.version() | nil,
           required(:stream_refs) => %{optional(PdfValidator.value()) => PdfValidator.ref()},
           required(:decoded_streams) => %{optional(PdfValidator.ref()) => binary()},
           required(:instructions) => %{
@@ -267,7 +268,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
         pages
         |> Enum.with_index(1)
         |> Enum.reduce_while(
-          {:ok, [], new_preparation_context()},
+          {:ok, [], new_preparation_context(get_in(pdf_context, [:declaration, :version]))},
           fn {page, page_number}, {:ok, prepared_pages, preparation_context} ->
             case prepare_page(document, page, page_number, preparation_context) do
               {:ok, prepared, preparation_context} ->
@@ -298,8 +299,10 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
   @doc false
   @spec new_preparation_context() :: preparation_context()
-  def new_preparation_context do
+  @spec new_preparation_context(PdfValidator.version() | nil) :: preparation_context()
+  def new_preparation_context(source_version \\ nil) do
     %{
+      source_version: source_version,
       stream_refs: %{},
       decoded_streams: %{},
       instructions: %{},

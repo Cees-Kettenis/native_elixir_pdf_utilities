@@ -39,6 +39,10 @@ operands by default. Set `actual_text: true` to request replacement spans:
 {:ok, document} = Text.extract_spans(pdf, actual_text: true)
 ```
 
+The effective PDF version determines the string encoding. Both versions accept
+UTF-16BE with a byte-order mark. PDF 2.0 also recognizes the UTF-8 byte-order
+mark. In PDF 1.x those same three bytes are PDFDocEncoding characters.
+
 Replacement text is emitted once per group. Nested groups use the outermost
 replacement; an empty replacement suppresses the covered pieces. Adjacent
 groups join without an added word break in `layout: false` output, including

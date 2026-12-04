@@ -45,12 +45,8 @@ defmodule NativeElixirPdfUtilities.Pdf.EncryptedObjects do
     with {:ok, value} <- transform(object.value, :decrypt, ref, security),
          {:ok, value, stream, override} <-
            decrypt_stream(document, value, object.stream, ref, security) do
-      tokens =
-        if is_binary(stream),
-          do: [tokens(value), :stream, {:stream_data, stream}, :endstream],
-          else: [tokens(value)]
-
-      {:ok, %{object | value: value, stream: stream, tokens: List.flatten(tokens)}, override}
+      {:ok, NativeElixirPdfUtilities.Pdf.ObjectMapping.replace_body(object, value, stream),
+       override}
     end
   end
 
@@ -237,40 +233,5 @@ defmodule NativeElixirPdfUtilities.Pdf.EncryptedObjects do
   defp signature?(value) do
     value["Type"] in [{:name, "Sig"}, {:name, "DocTimeStamp"}] or
       (Map.has_key?(value, "ByteRange") and Map.has_key?(value, "SubFilter"))
-  end
-
-  defp tokens(value) do
-    case value do
-      {:ref, {object, generation}} ->
-        [{:int, object}, {:int, generation}, :R]
-
-      {:hex, bytes} ->
-        {:hex_string, bytes}
-
-      {kind, _} = token when kind in [:name, :string] ->
-        token
-
-      value when is_integer(value) ->
-        {:int, value}
-
-      value when is_float(value) ->
-        {:real, value}
-
-      value when is_boolean(value) ->
-        value
-
-      nil ->
-        :null
-
-      dictionary when is_map(dictionary) ->
-        [
-          :dict_start,
-          Enum.map(Enum.sort(dictionary), fn {name, item} -> [{:name, name}, tokens(item)] end),
-          :dict_end
-        ]
-
-      array when is_list(array) ->
-        [:lbracket, Enum.map(array, &tokens/1), :rbracket]
-    end
   end
 end

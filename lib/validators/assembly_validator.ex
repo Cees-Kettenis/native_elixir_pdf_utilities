@@ -15,6 +15,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   alias NativeElixirPdfUtilities.Validators.PdfColorValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Validators.RetainedTextValidator
   alias NativeElixirPdfUtilities.Validators.TaggedStructureValidator
 
   alias NativeElixirPdfUtilities.Validators.AssociatedFileValidator
@@ -74,7 +75,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
   @spec prepare_merge(PdfValidator.context(), PdfVersionValidator.target(), keyword()) ::
           {:ok, MergeValidator.input_context()} | {:error, Diagnostics.detailed_error()}
   def prepare_merge(context, target, opts) do
-    with {:ok, input} <- MergeValidator.prepare(context) do
+    with {:ok, context} <- RetainedTextValidator.for_rebuild(context, :all, target),
+         {:ok, input} <- MergeValidator.prepare(context) do
       input = Map.put(input, :action_pages, FormActionValidator.page_roots(context.pages))
 
       if AssemblyCatalogValidator.relevant?(context) do
@@ -140,7 +142,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           {:ok, MergeValidator.input_context()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare(context, page_numbers, rotations, target) do
-    with {:ok, source} <- prepare_source(context, page_numbers) do
+    with {:ok, source} <- prepare_source(context, page_numbers, target) do
       prepare_selection(source, page_numbers, rotations, target)
     end
   end
@@ -150,8 +152,15 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   @spec prepare_source(PdfValidator.context(), :all | Enumerable.t()) ::
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_source(context, selection \\ :all) do
-    with {:ok, input} <- MergeValidator.prepare(context, selection) do
+  @spec prepare_source(
+          PdfValidator.context(),
+          :all | Enumerable.t(),
+          PdfVersionValidator.target()
+        ) ::
+          {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def prepare_source(context, selection \\ :all, target \\ {1, 7}) do
+    with {:ok, context} <- RetainedTextValidator.for_rebuild(context, selection, target),
+         {:ok, input} <- MergeValidator.prepare(context, selection) do
       {:ok, selection_source(context, input)}
     end
   end

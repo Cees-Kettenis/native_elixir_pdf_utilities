@@ -116,7 +116,8 @@ defmodule NativeElixirPdfUtilities.Validators.SplitValidator do
         {:ok, []}
 
       _ ->
-        with {:ok, source} <- AssemblyValidator.prepare_source(context, Stream.concat(groups)) do
+        with {:ok, source} <-
+               AssemblyValidator.prepare_source(context, Stream.concat(groups), target) do
           groups
           |> Enum.with_index(1)
           |> Enum.reduce_while({:ok, [], 0}, fn {group, index}, {:ok, prepared, object_writes} ->

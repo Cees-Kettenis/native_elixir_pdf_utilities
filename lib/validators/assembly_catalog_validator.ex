@@ -13,6 +13,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     PdfTreeValidator,
     PdfValidator,
     PdfVersionValidator,
+    RetainedTextValidator,
     TaggedStructureValidator
   }
 
@@ -34,7 +35,8 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     catalog = source.catalog
 
     with {:ok, {info, metadata, preferences}} <- document_metadata(source, pages, target, opts),
-         {:ok, labels} <- labels(document, catalog["PageLabels"], pages),
+         {:ok, labels} <-
+           labels(document, catalog["PageLabels"], pages, source.declaration.version, target),
          {:ok, destinations} <- destinations(document, catalog, pages),
          {:ok, associated_files} <-
            AssociatedFileValidator.retained(document, catalog, target, "document", opts),
@@ -349,15 +351,15 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
     end
   end
 
-  defp labels(document, tree, pages) do
+  defp labels(document, tree, pages, source, target) do
     if is_nil(tree) do
       {:ok, nil}
     else
-      project_labels(document, tree, pages)
+      project_labels(document, tree, pages, source, target)
     end
   end
 
-  defp project_labels(document, tree, pages) do
+  defp project_labels(document, tree, pages, source, target) do
     with {:ok, entries} <- PdfTreeValidator.entries(document, tree, "Nums"),
          {:ok, ranges} <- label_ranges(document, Enum.sort(entries)) do
       # Walk in source order, then restore the requested output order.
@@ -375,7 +377,17 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
         end)
 
       labels = Map.new(labels)
-      {:ok, Enum.map(pages, &Map.fetch!(labels, elem(&1, 1)))}
+
+      reduce_pairs(pages, [], fn {_, page, _}, acc ->
+        label = Map.fetch!(labels, page)
+
+        with {:ok, label} <- RetainedTextValidator.label(document, label, source, target),
+             do: {:ok, [label | acc]}
+      end)
+      |> case do
+        {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+        error -> error
+      end
     end
   end
 

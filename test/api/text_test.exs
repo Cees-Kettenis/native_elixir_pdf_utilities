@@ -581,7 +581,7 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
       assert {:ok, %{pages: [%{spans: [%{text: actual}]}]}} =
                Text.extract_spans(source, actual_text: true)
 
-      assert actual == %{"<FEFFD835DC65>" => "𝑥", "<EFBBBF78>" => "x", "(\\200)" => "•"}[text]
+      assert actual == %{"<FEFFD835DC65>" => "𝑥", "<EFBBBF78>" => "ï»¿x", "(\\200)" => "•"}[text]
     end
   end
 
@@ -627,7 +627,6 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
           "/Span 1 BDC",
           "/Span << /ActualText 12 >> BDC EMC",
           "/Span << /ActualText <FEFF00> >> BDC EMC",
-          "/Span << /ActualText <EFBBBFFF> >> BDC EMC",
           "/Span << /ActualText >> BDC EMC",
           "/Span << /ActualText (a) foo BDC EMC"
         ] do

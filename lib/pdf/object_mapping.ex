@@ -62,4 +62,50 @@ defmodule NativeElixirPdfUtilities.Pdf.ObjectMapping do
       _ -> []
     end
   end
+
+  @doc "Replaces a parsed object body and its serialization tokens together."
+  @spec replace_body(map(), PdfValidator.value(), binary() | nil) :: map()
+  def replace_body(object, value, stream) do
+    body =
+      if is_binary(stream),
+        do: [tokens(value), :stream, {:stream_data, stream}, :endstream],
+        else: [tokens(value)]
+
+    %{object | value: value, stream: stream, tokens: List.flatten(body)}
+  end
+
+  defp tokens(value) do
+    case value do
+      {:ref, {object, generation}} ->
+        [{:int, object}, {:int, generation}, :R]
+
+      {:hex, bytes} ->
+        {:hex_string, bytes}
+
+      {kind, _} = token when kind in [:name, :string] ->
+        token
+
+      value when is_integer(value) ->
+        {:int, value}
+
+      value when is_float(value) ->
+        {:real, value}
+
+      value when is_boolean(value) ->
+        value
+
+      nil ->
+        :null
+
+      dictionary when is_map(dictionary) ->
+        [
+          :dict_start,
+          Enum.map(Enum.sort(dictionary), fn {name, item} -> [{:name, name}, tokens(item)] end),
+          :dict_end
+        ]
+
+      array when is_list(array) ->
+        [:lbracket, Enum.map(array, &tokens/1), :rbracket]
+    end
+  end
 end

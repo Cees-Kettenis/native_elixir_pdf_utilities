@@ -209,63 +209,40 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
   end
 
   defp replacement_text(document, properties, page, preparation) do
-    case Map.fetch(properties, "ActualText") do
-      :error ->
-        {:ok, nil, preparation}
+    with {:ok, value} <-
+           PdfValidator.resolve(document, properties["ActualText"], missing_reference: :null) do
+      case value do
+        absent when absent in [nil, :null] ->
+          {:ok, nil, preparation}
 
-      {:ok, value} ->
-        with {:ok, value} <- Reader.resolve(document, value) do
-          case value do
-            {kind, bytes} when kind in [:string, :hex, :hex_string] and is_binary(bytes) ->
-              remaining = Limits.get(:max_output_bytes) - preparation.extracted_bytes
+        {kind, bytes} when kind in [:string, :hex, :hex_string] and is_binary(bytes) ->
+          remaining = Limits.get(:max_output_bytes) - preparation.extracted_bytes
 
-              minimum_decoded_bytes =
-                case bytes do
-                  <<0xFE, 0xFF, encoded::binary>> -> div(byte_size(encoded), 2)
-                  <<0xEF, 0xBB, 0xBF, encoded::binary>> -> byte_size(encoded)
-                  bytes -> byte_size(bytes)
-                end
+          case InfoCodec.decode_text(bytes, remaining, preparation.source_version) do
+            {:ok, text} ->
+              {:ok, text,
+               %{preparation | extracted_bytes: preparation.extracted_bytes + byte_size(text)}}
 
-              if minimum_decoded_bytes > remaining do
-                error(
-                  :limits,
-                  :resource_limit_exceeded,
-                  "ActualText bytes exceed the extraction limit",
-                  page: page
-                )
-              else
-                case InfoCodec.decode_text(bytes) do
-                  {:ok, text} when byte_size(text) <= remaining ->
-                    {:ok, text,
-                     %{
-                       preparation
-                       | extracted_bytes: preparation.extracted_bytes + byte_size(text)
-                     }}
+            :limit_exceeded ->
+              error(
+                :limits,
+                :resource_limit_exceeded,
+                "decoded ActualText bytes exceed the extraction limit",
+                page: page
+              )
 
-                  {:ok, _text} ->
-                    error(
-                      :limits,
-                      :resource_limit_exceeded,
-                      "decoded ActualText bytes exceed the extraction limit",
-                      page: page
-                    )
-
-                  :error ->
-                    error(
-                      :content,
-                      :invalid_pdf_input,
-                      "ActualText must contain a valid PDF text string",
-                      page: page
-                    )
-                end
-              end
-
-            _ ->
-              error(:content, :invalid_pdf_input, "ActualText must be a PDF text string",
+            :error ->
+              error(
+                :content,
+                :invalid_pdf_input,
+                "ActualText must contain a valid PDF text string",
                 page: page
               )
           end
-        end
+
+        _ ->
+          error(:content, :invalid_pdf_input, "ActualText must be a PDF text string", page: page)
+      end
     end
   end
 

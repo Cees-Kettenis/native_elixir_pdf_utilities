@@ -12,7 +12,8 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     OutlineValidator,
     PdfAnnotationValidator,
     PdfValidator,
-    PdfVersionValidator
+    PdfVersionValidator,
+    RetainedTextValidator
   }
 
   @type request :: PdfVersionValidator.target() | nil
@@ -133,21 +134,21 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
 
   defp prepare_revision_features(context, objects, target) do
     if target == {2, 0} do
-      changes = object_changes(objects)
-
-      document = %{context.document | objects: Map.merge(context.document.objects, changes)}
-
-      pages =
-        Enum.with_index(context.pages, fn page, index ->
-          dictionary = Map.get(changes, page.ref, %{value: page.dictionary}).value
-          {page.ref, index + 1, dictionary}
-        end)
-
       source = context.declaration.version
 
-      catalog = Map.get(changes, context.catalog_ref, %{value: context.catalog}).value
-
-      with :ok <- validate_upgrade_text(context, document, catalog),
+      with {:ok, objects} <-
+             if(source != target,
+               do: RetainedTextValidator.upgrade(context, objects),
+               else: {:ok, objects}
+             ),
+           changes = object_changes(objects),
+           document = %{context.document | objects: Map.merge(context.document.objects, changes)},
+           catalog = Map.get(changes, context.catalog_ref, %{value: context.catalog}).value,
+           pages =
+             Enum.with_index(context.pages, fn page, index ->
+               {page.ref, index + 1, Map.get(changes, page.ref, %{value: page.dictionary}).value}
+             end),
+           :ok <- validate_upgrade_text(context, document, catalog),
            {:ok, {objects, document}} <-
              if(source != target and catalog["AcroForm"] != nil,
                do: prepare_form_upgrade(context, catalog, document, objects, source),
