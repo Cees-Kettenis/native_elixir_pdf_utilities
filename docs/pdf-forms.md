@@ -198,6 +198,7 @@ and field-tree entries. Other fields remain editable.
 | Stacking | Uses page annotation order. If a visible selected widget overlaps an earlier retained annotation that can paint, flattening returns `:unsupported_form`. Selecting both overlapping fields preserves their order. |
 | Geometry | Preserves appearance transforms, page rotation and resource names |
 | Layer-controlled widgets | The flattened appearance keeps its original layer visibility rule, including later switches in the viewer. |
+| Tagged widgets | A visible widget with a dedicated Form tag keeps its reading position and field description. Hidden widgets leave reading order. Ambiguous ownership, inconsistent parent-tree entries, or a hidden tag with its own structure ID return `:unsupported_form`. |
 | Hidden / NoView widgets | Removed without painting |
 | Print flag | Screen visibility wins: print-only widgets omitted; screen-only widgets become page content |
 | Invisible flag | Does not hide Widget annotations |

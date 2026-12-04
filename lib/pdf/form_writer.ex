@@ -399,9 +399,9 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
   end
 
   @doc false
-  @spec flatten(map(), map(), [map()], [map()], IncrementalWriter.target()) ::
+  @spec flatten(map(), map(), [map()], [map()], IncrementalWriter.target(), map()) ::
           {:ok, binary()} | {:error, {atom(), map()}}
-  def flatten(context, form, fields, placements, target) do
+  def flatten(context, form, fields, placements, target, structure) do
     next = context.document.trailer["Size"]
 
     removed =
@@ -449,6 +449,15 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
 
             paint = ["q ", matrix, " cm /", name, " Do Q\n"]
 
+            paint =
+              case Map.fetch(structure.marks, placement.widget.ref) do
+                {:ok, mcid} ->
+                  ["/Form <</MCID ", Integer.to_string(mcid), ">> BDC\n", paint, "EMC\n"]
+
+                :error ->
+                  paint
+              end
+
             if placement.layer do
               resources = put_in(resources, ["Properties", name], placement.layer)
               {resources, [commands, "/OC /", name, " BDC\n", paint, "EMC\n"], index + 1}
@@ -464,6 +473,12 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
           |> Map.put("Resources", resources)
           |> Map.put("Annots", annots)
           |> Map.put("Contents", [{:ref, {id, 0}} | first.contents] ++ [{:ref, {id + 1, 0}}])
+
+        dictionary =
+          case Map.fetch(structure.pages, first.page.ref) do
+            {:ok, key} -> Map.put(dictionary, "StructParents", key)
+            :error -> dictionary
+          end
 
         entries =
           [
@@ -485,7 +500,8 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
     with :ok <- FormValidator.capacity(context, next - context.document.trailer["Size"]) do
       IncrementalWriter.write(
         context,
-        page_objects ++ tree_patches ++ [{catalog_id, catalog_gen, {:value, catalog}}],
+        structure.objects ++
+          page_objects ++ tree_patches ++ [{catalog_id, catalog_gen, {:value, catalog}}],
         target
       )
     end

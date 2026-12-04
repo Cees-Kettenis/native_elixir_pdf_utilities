@@ -14,6 +14,7 @@ defmodule NativeElixirPdfUtilities.Forms do
   alias NativeElixirPdfUtilities.Pdf.{FormWriter, IncrementalWriter, Reader}
 
   alias NativeElixirPdfUtilities.Validators.{
+    FormFlattenStructureValidator,
     FormValidator,
     IncrementalValidator,
     ProtectionValidator
@@ -105,7 +106,9 @@ defmodule NativeElixirPdfUtilities.Forms do
   Uses current screen appearances. Hidden and NoView widgets are removed without
   painting. The Print flag does not affect flattening, so print-only widgets are
   omitted and screen-only widgets become page content. Flattened appearances retain
-  their optional-content membership when a layer controls visibility. Version selection
+  their optional-content membership when a layer controls visibility. A tagged widget’s
+  appearance keeps its reading position. If the widget cannot be associated safely
+  with its structure element, flattening returns an error. Version selection
   follows the same rules as `fill/3`.
   """
   @spec flatten(binary(), keyword()) ::
@@ -123,8 +126,19 @@ defmodule NativeElixirPdfUtilities.Forms do
          {:ok, fields} <- FormValidator.prepare_write(context, form, %{}, opts, :flatten),
          {:ok, placements} <- FormValidator.prepare_flatten(context, fields, form) do
       case fields do
-        [] -> IncrementalWriter.write(context, [], target)
-        _ -> FormWriter.flatten(context, form, fields, placements, target)
+        [] ->
+          IncrementalWriter.write(context, [], target)
+
+        _ ->
+          with {:ok, structure} <-
+                 FormFlattenStructureValidator.prepare(
+                   context,
+                   placements,
+                   fields,
+                   IncrementalValidator.effective_target(context, target)
+                 ) do
+            FormWriter.flatten(context, form, fields, placements, target, structure)
+          end
       end
     end
   end
