@@ -5,6 +5,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, LanguageValidator}
 
   @container_roles ~w(Document Art Part Sect Aside Div LBody TH TD)
+  @passage_roles ~w(P H1 H2 H3 H4 H5 H6 Span Link)
   @skipped ~w(head title meta style script template source track)
   @roles %{
     "article" => "Art",
@@ -85,11 +86,40 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
         version: Keyword.get(opts, :pdf_version, 1)
       }
 
-      {children, _} = walk(tree.children, path, 1, context)
+      {children, _} = walk(tree.children, path, [1], context)
       %{tree | children: children}
     else
       tree
     end
+  end
+
+  @doc "Tags a styled child at its host position, including after viewport reflow."
+  @spec prepare_child(map(), map()) :: map()
+  def prepare_child(tree, surface) do
+    case surface do
+      %{semantic_parent: {[%{id: host} | _] = path, lang, forms, version}} ->
+        context = %{
+          labels: labels(tree.children, %{}),
+          label: nil,
+          lang: lang,
+          forms: forms,
+          version: version
+        }
+
+        {children, _} = walk(tree.children, path, [1 | host], context)
+        %{tree | children: children}
+
+      _ ->
+        tree
+    end
+  end
+
+  # Siblings sort by their local ordinal. The tail identifies the owning
+  # viewport instance even when the same child document appears twice.
+  defp advance([ordinal | scope], count \\ 1), do: [ordinal + count | scope]
+
+  defp language_override(lang, inherited) do
+    if String.downcase(lang, :ascii) != String.downcase(inherited, :ascii), do: lang
   end
 
   defp labels(children, acc) do
@@ -122,7 +152,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   end
 
   defp walk(children, path, next, context) do
-    Enum.map_reduce(children, next, fn child, next ->
+    Enum.map_reduce(children, {path, next}, fn child, {path, next} ->
       HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
       node(child, path, next, context)
     end)
@@ -130,35 +160,82 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
 
   defp node(node, path, next, context) do
     case node do
+      %{_pdf_aria_hidden: true} ->
+        {node, {path, next}}
+
       %{tag: tag} when tag in @skipped ->
-        {node, next}
+        {node, {path, next}}
 
       %{style: %{display: :none}} ->
-        {node, next}
+        {node, {path, next}}
 
       %{type: :text, style: style, text: text} ->
         if hd(path).role in @container_roles and String.trim(text) == "" do
-          {node, next}
+          {node, {path, next}}
         else
-          {path, next} = paragraph_path(path, next)
-          {%{node | style: Map.put(style, :_pdf_semantic, {path, next})}, next + 1}
+          {text_path, next} = paragraph_path(path, next)
+
+          {%{node | style: Map.put(style, :_pdf_semantic, {text_path, next})},
+           {path, advance(next)}}
         end
+
+      %{type: :element, style: %{embedded_document: surface}} ->
+        host_lang = element_language(node, node.tag, context.lang)
+        attrs = Map.get(node, :attributes, %{})
+
+        {surface, resume} =
+          case surface do
+            %{svg_image: _} ->
+              figure = %{descriptor(next, "Figure") | alt: attrs["aria-label"] || attrs["title"]}
+              figure = Map.put(figure, :lang, language_override(host_lang, context.lang))
+
+              {Map.put(surface, :_pdf_semantic, {[figure | path], [1 | next]}),
+               {path, advance(next)}}
+
+            %{prepared_dom: dom} ->
+              root = Enum.find(dom.children, %{}, &match?(%{tag: "html"}, &1))
+              lang = element_language(root, :embedded_root, host_lang)
+
+              # ISO 32000-2 Annex L excludes a Div under P or Span. Lift the
+              # document above the surrounding inline passage, then resume
+              # that passage with fresh IDs after the host's source position.
+              {passage, parent} = Enum.split_while(path, &(&1.role in @passage_roles))
+              override = if passage == [], do: language_override(lang, context.lang), else: lang
+              group = Map.put(descriptor(next, "Div"), :lang, override)
+
+              surface =
+                Map.put(
+                  surface,
+                  :semantic_parent,
+                  {[group | parent], lang, context.forms, context.version}
+                )
+
+              resume =
+                Enum.reduce(Enum.reverse(passage), {parent, advance(next)}, fn element,
+                                                                               {path, id} ->
+                  HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
+                  {[%{element | id: id} | path], advance(id)}
+                end)
+
+              {surface, resume}
+          end
+
+        {put_in(node.style.embedded_document, surface), resume}
 
       %{type: :element, tag: tag, children: children} ->
         element(node, tag, children, path, next, context)
 
       _ ->
-        {node, next}
+        {node, {path, next}}
     end
   end
 
-  defp element(node, tag, children, path, next, context) do
+  defp element(node, tag, children, parent_path, next, context) do
     attrs = Map.get(node, :attributes, %{})
     role = role(tag, attrs, context)
     lang = element_language(node, tag, context.lang)
 
-    override =
-      if String.downcase(lang, :ascii) != String.downcase(context.lang, :ascii), do: lang
+    override = language_override(lang, context.lang)
 
     descriptor =
       cond do
@@ -169,7 +246,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
           # A language scope on ordinary HTML needs a structure element of its own.
           role =
             if node.style.display in [:inline, :inline_block, :inline_flex, :inline_grid] or
-                 hd(path).role not in @container_roles,
+                 hd(parent_path).role not in @container_roles,
                do: "Span",
                else: "Div"
 
@@ -182,15 +259,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     {path, next} =
       case descriptor do
         nil ->
-          {path, next}
+          {parent_path, next}
 
         descriptor ->
           {path, next} =
             if descriptor.role in ["Link", "Form", "Span"],
-              do: paragraph_path(path, next),
-              else: {path, next}
+              do: paragraph_path(parent_path, next),
+              else: {parent_path, next}
 
-          {[Map.merge(descriptor, %{id: next, lang: override}) | path], next + 1}
+          {[Map.merge(descriptor, %{id: next, lang: override}) | path], advance(next)}
       end
 
     context = %{context | lang: lang}
@@ -201,18 +278,26 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
         "LI" ->
           marker = {[descriptor(next, "Lbl") | path], next}
 
-          {Map.put(node.style, :_pdf_list_marker, marker), [descriptor(next + 1, "LBody") | path],
-           next + 2}
+          {Map.put(node.style, :_pdf_list_marker, marker),
+           [descriptor(advance(next), "LBody") | path], advance(next, 2)}
 
         role when role in ["Figure", "Form", "Span", "Link"] ->
-          {Map.put(node.style, :_pdf_semantic, {path, next}), path, next + 1}
+          {Map.put(node.style, :_pdf_semantic, {path, next}), path, advance(next)}
 
         _ ->
           {node.style, path, next}
       end
 
-    {children, next} = walk(children, path, next, context)
-    {%{node | style: style, children: children}, next}
+    {children, {resumed_path, next}} = walk(children, path, next, context)
+
+    # Discard the roles introduced by this element while retaining any
+    # continuation of an enclosing paragraph or inline language scope.
+    parent_path =
+      if resumed_path == path,
+        do: parent_path,
+        else: Enum.drop(resumed_path, length(path) - length(parent_path))
+
+    {%{node | style: style, children: children}, {parent_path, next}}
   end
 
   defp element_language(node, tag, inherited) do
@@ -228,7 +313,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
 
   defp paragraph_path([%{role: role} | _] = path, next) do
     if role in @container_roles,
-      do: {[descriptor(next, "P") | path], next + 1},
+      do: {[descriptor(next, "P") | path], advance(next)},
       else: {path, next}
   end
 

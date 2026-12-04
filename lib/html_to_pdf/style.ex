@@ -1468,6 +1468,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                else: styled
           end)
 
+        # A display:contents element and the html root can disappear from the
+        # styled tree. Keep accessibility exclusion on their rendered children.
+        rendered =
+          case node do
+            %{attributes: %{"aria-hidden" => hidden}} when is_binary(hidden) ->
+              if String.downcase(hidden, :ascii) == "true",
+                do: Enum.map(rendered, &Map.put(&1, :_pdf_aria_hidden, true)),
+                else: rendered
+
+            _ ->
+              rendered
+          end
+
         rendered =
           if sibling_counters != nil and sibling_counters.values != %{} and
                (Map.has_key?(:maps.get(:attributes, node, %{}), "id") or
@@ -1850,8 +1863,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                       )
                     end
 
-                  {:ok, [%{type: :element, tag: tag, style: style, children: []}], counters,
-                   counters}
+                  {:ok,
+                   [
+                     %{
+                       type: :element,
+                       tag: tag,
+                       attributes: attributes,
+                       style: style,
+                       children: []
+                     }
+                   ], counters, counters}
                 end
               end
             end

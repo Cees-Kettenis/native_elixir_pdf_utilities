@@ -171,7 +171,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
                  controls,
                  opts
                ),
-             control_tags = TaggedPdfWriter.controls(context.pages, controls, opts),
              pages = TaggedPdfWriter.prepare_pages(pages, opts),
              {font_resources, next_object_id} <- font_resources(pages, 3),
              {:ok, font_resources} <-
@@ -180,7 +179,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
           pdf = pages_to_pdf(pages, context, font_resources, next_object_id, tagged?)
 
           with {:ok, pdf} <- write_controls(pdf, controls) do
-            TaggedPdfWriter.finish(pdf, pages, controls, control_tags, opts)
+            TaggedPdfWriter.finish(pdf, pages, controls, opts)
           end
         end
       end)

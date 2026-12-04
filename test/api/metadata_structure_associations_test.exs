@@ -745,13 +745,13 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
              )
 
     assert {:error, {:unsupported_pdf_feature, %{stage: :structure}}} =
-             TaggedPdfWriter.finish(pdf(), [], [], %{}, tagged: true)
+             TaggedPdfWriter.finish(pdf(), [], [], tagged: true)
 
     assert {:ok, draft} = HtmlToPdf.render("<a href='https://example.org/'>Valid link</a>")
     empty = [%{size: {612, 792}, boxes: []}]
 
     assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
-             TaggedPdfWriter.finish(draft, empty, [], %{}, tagged: true, lang: "en")
+             TaggedPdfWriter.finish(draft, empty, [], tagged: true, lang: "en")
 
     assert message =~ "annotations do not match"
 
@@ -767,7 +767,7 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     page = %{size: {612, 792}, boxes: [box]}
 
     assert {:error, {:unsupported_pdf_feature, %{stage: :structure, message: message}}} =
-             TaggedPdfWriter.finish(draft, [page], [], %{}, tagged: true, lang: "en")
+             TaggedPdfWriter.finish(draft, [page], [], tagged: true, lang: "en")
 
     assert message =~ "HTML Link structure"
   end

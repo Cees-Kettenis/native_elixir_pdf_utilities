@@ -1542,7 +1542,8 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
                 update_in(box, [:css_border_surface, :clip], &Map.put_new(&1, :border_radius, 0)),
               else: box
 
-          {[normalize_group_annotation(box, composition, parent_height)], count}
+          box = normalize_group_annotation(box, composition, parent_height)
+          {[clip_embedded_semantics(box, composition)], count}
       end
     end)
   end
@@ -2422,6 +2423,53 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
     end
   end
 
+  # The reading order follows the laid-out text and artwork inside the child
+  # viewport. An annotation can retain a visible hit area beyond its paint.
+  defp clip_embedded_semantics(box, composition) do
+    case box do
+      %{pdf_semantic: {_, [_ordinal, _host | _]}, type: type}
+      when not is_nil(composition) and not is_map_key(box, :drawing_annotation_rect) and
+             type in [:text, :image, :rect] ->
+        {matrix, clip, height} = DrawingGeometry.composition_parts(composition)
+        {left, bottom, right, top} = semantic_paint_bounds(box, height)
+
+        visible =
+          case {matrix, clip, Map.get(box, :clip)} do
+            {{sx, sy, tx, ty}, {_, _, _, _}, nil} ->
+              bounds = {sx * left + tx, sy * bottom + ty, sx * right + tx, sy * top + ty}
+              {x1, y1, x2, y2} = DrawingGeometry.intersect_clip(bounds, clip)
+              x2 > x1 and y2 > y1
+
+            {matrix, clip, content_clip} ->
+              polygon = [{left, bottom}, {right, bottom}, {right, top}, {left, top}]
+              project_polygons([polygon], matrix, clip, content_clip) != []
+          end
+
+        if visible, do: box, else: Map.delete(box, :pdf_semantic)
+
+      _ ->
+        box
+    end
+  end
+
+  defp semantic_paint_bounds(box, height) do
+    {top, bottom} = PageGeometry.box_vertical_bounds(box)
+    bounds = {box.x, bottom, box.x + Map.get(box, :width, 0), top}
+
+    case box do
+      %{type: :text, font_face: %{type: :embedded}} ->
+        {x, y} = DrawingGeometry.text_position(box, height)
+
+        case FontValidator.prepare_text_ink_rectangle(%{box | x: x, y: y}) do
+          {:ok, ink} -> ink || bounds
+          {:error, _} = error -> throw({:render_resource_limit, error})
+        end
+
+      _ ->
+        bounds
+    end
+  end
+
   # Affine hit geometry follows each actual transformed corner and containing
   # clip polygon. The rectangle is only the PDF annotation's required bounds.
   defp normalize_affine_annotation(box, %{transform: matrix, clip: clip, height: height}) do
@@ -2457,48 +2505,7 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
               (Map.has_key?(content_clip, :border_radius) or
                  Map.has_key?(content_clip, :border_radii))))
 
-    clip =
-      if use_content_clip,
-        do:
-          DrawingGeometry.intersect_clip(
-            clip,
-            DrawingGeometry.transform_box_clip(content_clip, matrix)
-          ),
-        else: clip
-
-    expression = DrawingGeometry.clip_expression(clip)
-
-    expression =
-      if use_content_clip and content_clip != nil,
-        do:
-          {:intersection,
-           [
-             expression || {:intersection, []},
-             DrawingGeometry.box_clip_expression(content_clip, matrix)
-           ]},
-        else: expression
-
-    projected =
-      Enum.flat_map(polygons, fn polygon ->
-        polygon =
-          Enum.map(polygon, fn {x, y} -> DrawingGeometry.transform_point(x, y, matrix) end)
-
-        bounds = DrawingGeometry.clip_bounds({:polygon, polygon})
-        viewport = DrawingGeometry.clip_bounds(clip) || bounds
-
-        if NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry.convex?(polygon) do
-          case NativeElixirPdfUtilities.Validators.ClipGeometryValidator.project(
-                 expression,
-                 polygon,
-                 viewport
-               ) do
-            {:ok, quads} -> quads
-            {:error, _} = error -> throw({:render_resource_limit, error})
-          end
-        else
-          []
-        end
-      end)
+    projected = project_polygons(polygons, matrix, clip, if(use_content_clip, do: content_clip))
 
     if projected == [] do
       Map.drop(box, [:link_url, :link_destination, :link_quad_points, :link_quads])
@@ -2516,6 +2523,47 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
         NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry.bounds(polygons)
       )
     end
+  end
+
+  defp project_polygons(polygons, matrix, clip, content_clip) do
+    clip =
+      DrawingGeometry.intersect_clip(
+        clip,
+        DrawingGeometry.transform_box_clip(content_clip, matrix)
+      )
+
+    expression = DrawingGeometry.clip_expression(clip)
+
+    expression =
+      if content_clip != nil,
+        do:
+          {:intersection,
+           [
+             expression || {:intersection, []},
+             DrawingGeometry.box_clip_expression(content_clip, matrix)
+           ]},
+        else: expression
+
+    Enum.flat_map(polygons, fn polygon ->
+      polygon =
+        Enum.map(polygon, fn {x, y} -> DrawingGeometry.transform_point(x, y, matrix) end)
+
+      bounds = DrawingGeometry.clip_bounds({:polygon, polygon})
+      viewport = DrawingGeometry.clip_bounds(clip) || bounds
+
+      if NativeElixirPdfUtilities.HtmlToPdf.ClipGeometry.convex?(polygon) do
+        case NativeElixirPdfUtilities.Validators.ClipGeometryValidator.project(
+               expression,
+               polygon,
+               viewport
+             ) do
+          {:ok, quads} -> quads
+          {:error, _} = error -> throw({:render_resource_limit, error})
+        end
+      else
+        []
+      end
+    end)
   end
 
   @compile {:inline, valid_baseline_paint?: 1}

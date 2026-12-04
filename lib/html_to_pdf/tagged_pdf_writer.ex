@@ -71,26 +71,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     end
   end
 
-  @spec controls([map()], [map()], keyword()) :: map()
-  def controls(pages, controls, opts) do
-    if controls != [] and Keyword.get(opts, :tagged, false) do
-      Map.new(
-        for page <- pages,
-            %{pdf_semantic: semantic, form_control: %{id: id}} <- page.boxes,
-            do: {id, semantic}
-      )
-    else
-      %{}
-    end
-  end
-
-  @spec finish(binary(), [map()], [map()], map(), keyword()) ::
+  @spec finish(binary(), [map()], [map()], keyword()) ::
           {:ok, binary()} | {:error, Diagnostics.detailed_error()}
-  def finish(pdf, pages, controls, control_tags, opts) do
+  def finish(pdf, pages, controls, opts) do
     if Keyword.get(opts, :tagged, false) do
       with {:ok, context} <- Reader.read_admitted(pdf),
            :ok <- check_language(opts[:lang]),
-           {:ok, prepared} <- collect(context, pages, controls, control_tags) do
+           {:ok, prepared} <- collect(context, pages, controls) do
         write(context, prepared, opts[:lang])
       end
     else
@@ -102,7 +89,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     if is_binary(lang), do: :ok, else: error("tagged rendering requires a language")
   end
 
-  defp collect(context, pages, controls, control_tags) do
+  defp collect(context, pages, controls) do
     document = context.document
     version = context.declaration.version
 
@@ -121,14 +108,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
       links = WriterValidator.prepare_link_annotations(source, version)
       widgets = Map.get(widget_order, number + 1, [])
 
-      case collect_page(document, source, page, number, links, widgets, control_tags, state) do
+      case collect_page(document, source, page, number, links, widgets, state) do
         {:ok, state} -> {:cont, {:ok, state}}
         error -> {:halt, error}
       end
     end)
   end
 
-  defp collect_page(document, source, page, number, links, widgets, control_tags, state) do
+  defp collect_page(document, source, page, number, links, widgets, state) do
     {id, gen} = page.ref
     reference = {:ref, page.ref}
 
@@ -150,8 +137,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
         {Map.get(link, :pdf_semantic), "Link", link_label(link, labels)}
       end) ++
         Enum.map(widgets, fn widget ->
-          semantic = Map.get(control_tags, widget.html_control_id)
-          {semantic, "Widget", nil}
+          {Map.get(widget, :pdf_semantic), "Widget", nil}
         end)
 
     if length(annotations) == length(bindings) do

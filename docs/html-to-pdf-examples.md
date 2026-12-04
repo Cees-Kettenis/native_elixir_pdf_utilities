@@ -34,7 +34,13 @@ provides the document language. The `lang:` option overrides it and can
 supply the language for a fragment. A nested `lang` attribute sets the
 language for its passage or phrase. Use `alt` on meaningful images and
 labels for interactive form controls. PDF 1.7 and PDF 2.0 use their
-respective standard tag sets.
+respective standard tag sets. Visible content from an embedded HTML document
+appears at its host’s position in reading order. Each child document resolves
+its own field labels and can declare its own language. An iframe in a paragraph
+separates the surrounding text into passages before and after the child.
+Decorative content under `aria-hidden="true"` still paints and is excluded from
+reading order. Keep active links and editable fields outside such a subtree so
+their annotations can be tagged.
 
 ## Simple HTML
 

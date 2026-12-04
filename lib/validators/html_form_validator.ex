@@ -2504,6 +2504,8 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlFormValidator do
                   appearance: appearance
                 }
 
+                field = Map.merge(field, Map.take(item.box, [:pdf_semantic]))
+
                 field =
                   Map.put(
                     field,
