@@ -48,14 +48,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
     end)
   end
 
-  @spec descendant_text([map()], :baseline | :bookmark) :: String.t()
+  @spec descendant_text([map()], :baseline | :bookmark | :label) :: String.t()
   def descendant_text(children, purpose) do
     Enum.map_join(children, "", fn child ->
       case child do
         %{style: %{display: :none}} ->
           ""
 
-        %{type: :text, text: text, style: style} when purpose == :bookmark ->
+        %{tag: tag} when purpose == :label and tag in ["input", "select", "textarea"] ->
+          ""
+
+        %{type: :text, text: text, style: style} when purpose in [:bookmark, :label] ->
           if Visibility.hidden?(style), do: "", else: text
 
         %{type: :text, text: text} ->

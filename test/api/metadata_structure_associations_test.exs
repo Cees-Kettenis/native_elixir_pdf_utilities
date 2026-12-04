@@ -577,6 +577,101 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     end
   end
 
+  test "binds accessible form names to their logical controls across shadow roots and slots" do
+    html = """
+    <div><template shadowrootmode=open>
+      <label for=f>Shipping</label><input id=f name=shipping>
+    </template></div>
+    <div><template shadowrootmode=closed>
+      <slot name=last></slot><label>Billing <slot name=control></slot><input id=f name=billing></label>
+      <slot name=first></slot>
+    </template>
+      <label slot=first for=f>Light</label><input slot=control id=f name=light>
+      <label slot=last for=f style="display:contents">address</label>
+    </div>
+    <label for=other>Explicit <input name=wrapped title="Own title"></label>
+    <input id=other name=other>
+    <input id=late name=late><label for=late><b>Late</b> label</label>
+    <input aria-label="ARIA name" name=aria id=priority><label for=priority>Ignored</label>
+    <span id=duplicate></span><label for=duplicate>Unbound</label><input name=fallback id=duplicate>
+    <label><input name=empty title="Fallback title"></label>
+    """
+
+    expected = %{
+      "shipping" => "Shipping",
+      "billing" => "Billing",
+      "light" => "Light address",
+      "wrapped" => "Own title",
+      "other" => "Explicit",
+      "late" => "Late label",
+      "aria" => "ARIA name",
+      "fallback" => "fallback",
+      "empty" => "Fallback title"
+    }
+
+    for version <- [1, 2] do
+      assert {:ok, pdf} = HtmlToPdf.render(html, tagged: true, lang: "en", pdf_version: version)
+      values = Map.new(expected, fn {name, _} -> {name, "Filled " <> name} end)
+      assert {:ok, filled} = Forms.fill(pdf, values)
+      assert {:ok, fields} = Forms.fields(filled)
+      assert Map.new(fields, &{&1.name, &1.value}) == values
+
+      for document <- [pdf, filled] do
+        context = read(document)
+
+        dictionary = fn ref ->
+          assert {:ok, value} = PdfValidator.dictionary(context.document, ref)
+          value
+        end
+
+        root = dictionary.(context.catalog["StructTreeRoot"])
+
+        parents =
+          dictionary.(root["ParentTree"])["Nums"]
+          |> Enum.chunk_every(2)
+          |> Map.new(fn [id, ref] -> {id, ref} end)
+
+        names =
+          for page <- context.pages, widget_ref <- page.dictionary["Annots"] || [], into: %{} do
+            widget = dictionary.(widget_ref)
+            owner = dictionary.(Map.fetch!(parents, widget["StructParent"]))
+            field = dictionary.(widget["Parent"])
+            assert owner["S"] == {:name, "Form"}
+
+            assert Enum.any?(
+                     List.wrap(owner["K"]),
+                     &match?(%{"Type" => {:name, "OBJR"}, "Obj" => ^widget_ref}, &1)
+                   )
+
+            assert {:string, label} = owner["Alt"]
+            assert field["TU"] == {:string, label}
+            assert {:string, name} = field["T"]
+            {name, label}
+          end
+
+        assert names == expected
+      end
+    end
+  end
+
+  test "a shared styled fragment retains each prepared label association" do
+    first = make_ref()
+    second = make_ref()
+    style = %{display: :inline}
+    text = fn word -> %{type: :text, text: word, style: style} end
+
+    input = fn id ->
+      %{type: :element, tag: "input", _selector_id: id, style: style, children: []}
+    end
+
+    fragments = SemanticStructure.bind_label([text.("Postal")], first, [1])
+    fragments = SemanticStructure.bind_label(fragments ++ [text.(" code")], second, [2])
+    tree = %{children: fragments ++ [input.(first), input.(second)]}
+    %{children: [_, _, postal, code]} = SemanticStructure.prepare(tree, tagged: true)
+    assert {[%{role: "Form", alt: "Postal"} | _], _} = postal.style._pdf_semantic
+    assert {[%{role: "Form", alt: "Postal code"} | _], _} = code.style._pdf_semantic
+  end
+
   test "requires a language only when tagging and accepts an explicit fragment language" do
     assert {:error, {:invalid_options, %{message: message}}} =
              HtmlToPdf.render("<p>Hello</p>", tagged: true)
@@ -783,6 +878,11 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
              )
 
     context = read(pdf)
+
+    assert Enum.any?(
+             Map.values(context.document.objects),
+             &match?(%{value: %{"S" => {:name, "Span"}, "Alt" => {:string, "Label"}}}, &1)
+           )
 
     assert Enum.any?(
              Map.values(context.document.objects),

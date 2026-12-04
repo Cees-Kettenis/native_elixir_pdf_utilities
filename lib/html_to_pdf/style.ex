@@ -1450,6 +1450,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                        :attribute_namespaces,
                        :attribute_order,
                        :node_id,
+                       :_selector_id,
                        :document_id,
                        :tree_scope_id,
                        :parent_id,
@@ -1467,6 +1468,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                  ),
                else: styled
           end)
+
+        rendered =
+          case node do
+            %{_initial_label_control: target} when is_reference(target) ->
+              if Keyword.get(opts, :tagged, false) do
+                NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure.bind_label(
+                  rendered,
+                  target,
+                  Map.get(node, :_logical_label_order, node._document_order)
+                )
+              else
+                rendered
+              end
+
+            _ ->
+              rendered
+          end
 
         # A display:contents element and the html root can disappear from the
         # styled tree. Keep accessibility exclusion on their rendered children.

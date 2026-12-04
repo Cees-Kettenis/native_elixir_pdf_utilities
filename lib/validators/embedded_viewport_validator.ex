@@ -108,6 +108,7 @@ defmodule NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator do
          opts <-
            Keyword.take(normalized, [
              :html_recovery,
+             :tagged,
              :forms,
              :assets,
              :asset_resolver,

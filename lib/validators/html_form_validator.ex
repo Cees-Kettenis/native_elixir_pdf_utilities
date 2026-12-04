@@ -120,6 +120,13 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlFormValidator do
 
             node = node |> Map.drop(keys) |> Map.merge(Map.take(logical, keys))
 
+            # Slot distribution can display several labels in a different order
+            # from their order in the control's own tree.
+            node =
+              if is_reference(Map.get(logical, :_initial_label_control)),
+                do: Map.put(node, :_logical_label_order, logical._document_order),
+                else: node
+
             if Map.has_key?(logical, :_initial_form_state),
               do: Map.put(node, :_initial_form_children, logical.children),
               else: node

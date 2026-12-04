@@ -76,11 +76,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   def prepare(tree, opts) do
     if Keyword.get(opts, :tagged, false) do
       path = [%{id: 0, role: "Document", alt: nil, attributes: nil}]
-      labels = labels(tree.children, %{})
 
       context = %{
-        labels: labels,
-        label: nil,
+        labels: labels(tree.children),
         lang: opts[:lang] || "",
         forms: Keyword.get(opts, :forms, :interactive),
         version: Keyword.get(opts, :pdf_version, 1)
@@ -99,8 +97,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     case surface do
       %{semantic_parent: {[%{id: host} | _] = path, lang, forms, version}} ->
         context = %{
-          labels: labels(tree.children, %{}),
-          label: nil,
+          labels: labels(tree.children),
           lang: lang,
           forms: forms,
           version: version
@@ -122,33 +119,44 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     if String.downcase(lang, :ascii) != String.downcase(inherited, :ascii), do: lang
   end
 
-  defp labels(children, acc) do
-    Enum.reduce(children, acc, fn
-      %{tag: "label", attributes: %{"for" => id}, children: children}, acc ->
-        acc = Map.put_new(acc, id, label_text(children))
-        labels(children, acc)
+  # A display:contents label can produce several sibling boxes. Carry its
+  # association once, including when the first fragment is the control itself.
+  @doc false
+  @spec bind_label([map()], reference(), [non_neg_integer()]) :: [map()]
+  def bind_label(rendered, target, order) do
+    text =
+      rendered
+      |> NativeElixirPdfUtilities.HtmlToPdf.StyledText.descendant_text(:label)
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
 
-      %{children: children}, acc ->
-        labels(children, acc)
+    case {text, rendered} do
+      {"", _} ->
+        rendered
 
-      _, acc ->
-        acc
+      {text, [first | rest]} ->
+        labels = [{target, order, text} | Map.get(first, :_pdf_labels, [])]
+        [Map.put(first, :_pdf_labels, labels) | rest]
+    end
+  end
+
+  defp labels(children) do
+    children
+    |> collect_labels(%{})
+    |> Map.new(fn {target, labels} ->
+      {target, labels |> Enum.sort_by(&elem(&1, 0)) |> Enum.map_join(" ", &elem(&1, 1))}
     end)
   end
 
-  defp label_text(children) do
-    children
-    |> Enum.map_join(fn
-      %{type: :text, text: text} ->
-        text
+  defp collect_labels(children, acc) do
+    Enum.reduce(children, acc, fn node, acc ->
+      acc =
+        Enum.reduce(Map.get(node, :_pdf_labels, []), acc, fn {target, order, text}, acc ->
+          Map.update(acc, target, [{order, text}], &[{order, text} | &1])
+        end)
 
-      %{tag: tag, children: children} when tag not in ["input", "textarea", "select"] ->
-        label_text(children)
-
-      _ ->
-        ""
+      collect_labels(Map.get(node, :children, []), acc)
     end)
-    |> String.trim()
   end
 
   defp walk(children, path, next, context) do
@@ -240,7 +248,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     descriptor =
       cond do
         role ->
-          element_descriptor(next, role, attrs, context)
+          element_descriptor(next, role, attrs, context.labels, node)
 
         not is_nil(override) and tag != "img" ->
           # A language scope on ordinary HTML needs a structure element of its own.
@@ -271,7 +279,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
       end
 
     context = %{context | lang: lang}
-    context = if tag == "label", do: %{context | label: label_text(children)}, else: context
 
     {style, path, next} =
       case role do
@@ -329,7 +336,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
     end
   end
 
-  defp element_descriptor(next, role, attrs, context) do
+  defp element_descriptor(next, role, attrs, labels, node) do
     case role do
       "Figure" ->
         %{descriptor(next, role) | alt: attrs["alt"] || attrs["aria-label"]}
@@ -339,8 +346,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
           Enum.find(
             [
               attrs["aria-label"],
-              context.labels[attrs["id"]],
-              context.label,
+              labels[Map.get(node, :_selector_id)],
               attrs["title"],
               attrs["name"]
             ],
