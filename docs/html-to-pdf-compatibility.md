@@ -283,6 +283,8 @@ Pass options to `HtmlToPdf.render/2` or `render_file/3`.
 | `:compress_streams` | `true` | Compress eligible PDF streams |
 | `:subset_fonts` | `true` | Embed only needed TrueType or CFF outlines when permitted |
 | `:forms` | `:interactive` | Editable fields or `:static` artwork |
+| `:tagged` | `false` | Include the HTML reading order and semantics in the PDF. Tagged content inside a composited CSS group returns `:unsupported_pdf_feature`. See [Tagged HTML](html-to-pdf-examples.md#tagged-html). |
+| `:lang` | Root `<html lang>` for tagged output | A valid BCP 47 tag overrides the root language. Supply it for a tagged fragment or a tagged document without a valid root language. |
 | `:pdf_version` | `1` | Integer `1` writes PDF 1.7. Integer `2` writes PDF 2.0 |
 | `:output_intent` | None | Document output intent with a caller-supplied ICC profile |
 | `:page_output_intents` | `%{}` | PDF 2.0 output intents keyed by one-based page number after pagination |
