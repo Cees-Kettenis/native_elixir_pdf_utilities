@@ -1035,7 +1035,13 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
 
   @doc "Prepares final link annotations from the rendered page's link boxes."
   @spec prepare_link_annotations(map(), PdfValidator.version()) :: [map()]
-  def prepare_link_annotations(page, target) do
+  @spec prepare_link_annotations(map(), PdfValidator.version(), boolean()) :: [map()]
+  def prepare_link_annotations(page, target, tagged? \\ false) do
+    annotations = link_regions(page, target, tagged?)
+    if tagged?, do: group_link_regions(annotations), else: annotations
+  end
+
+  defp link_regions(page, target, tagged?) do
     {page_width, page_height} = page.size
 
     page.boxes
@@ -1093,12 +1099,25 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
           {max(0, left), max(0, bottom), min(page_width, right), min(page_height, top)}
         end
 
-      if right > left and top > bottom do
+      geometry =
+        {Map.get(box, :drawing_link_quad_points, Map.get(box, :link_quad_points)),
+         Map.get(box, :link_quads)}
+
+      # Synthetic quads use the four-decimal precision of the emitted Rect.
+      # A hairline that vanishes at that precision has no active area.
+      visible =
+        if tagged? and geometry == {nil, nil} do
+          link_coordinate(right) > link_coordinate(left) and
+            link_coordinate(top) > link_coordinate(bottom)
+        else
+          right > left and top > bottom
+        end
+
+      if visible do
         rect = {left, bottom, right, top}
 
         polygons =
-          case {Map.get(box, :drawing_link_quad_points, Map.get(box, :link_quad_points)),
-                Map.get(box, :link_quads)} do
+          case geometry do
             {points, _} when is_list(points) ->
               for [x1, y1, x2, y2, x3, y3, x4, y4] <- Enum.chunk_every(points, 8) do
                 [{x1, y1}, {x2, y2}, {x4, y4}, {x3, y3}]
@@ -1127,7 +1146,12 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
               quad_points: points
             }
 
-            [Map.merge(annotation, Map.take(box, [:pdf_semantic]))]
+            [
+              case box do
+                %{pdf_link_semantic: owner} -> Map.put(annotation, :pdf_semantic, owner)
+                _ -> Map.merge(annotation, Map.take(box, [:pdf_semantic]))
+              end
+            ]
 
           {:error, _} = error ->
             throw({:render_resource_limit, error})
@@ -1136,6 +1160,53 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
         []
       end
     end)
+  end
+
+  defp link_coordinate(value), do: Float.round(value * 1.0, 4)
+
+  # A link owner can have nonadjacent painted fragments. Preserve annotation
+  # order by collecting each group's key at its first occurrence on this page.
+  defp group_link_regions(annotations) do
+    {order, groups} =
+      Enum.reduce(annotations, {[], %{}}, fn annotation, {order, groups} ->
+        owner =
+          case annotation[:pdf_semantic] do
+            {path, _} -> Enum.find(path, &(&1.role == "Link"))
+            _ -> nil
+          end
+
+        key = if owner, do: {owner.id, annotation.destination}, else: make_ref()
+        order = if Map.has_key?(groups, key), do: order, else: [key | order]
+        {order, Map.put(groups, key, [annotation | Map.get(groups, key, [])])}
+      end)
+
+    Enum.map(Enum.reverse(order), fn key ->
+      case groups[key] do
+        [annotation] -> annotation
+        reversed -> join_link_regions(Enum.reverse(reversed))
+      end
+    end)
+  end
+
+  defp join_link_regions([first | _] = regions) do
+    count =
+      Enum.reduce(regions, 0, fn region, total ->
+        total + if(region.quad_points, do: length(region.quad_points), else: 8)
+      end)
+
+    reserve_container_entries(count)
+
+    bounds =
+      Enum.reduce(regions, first.rect, fn %{rect: {l, b, r, t}}, {left, bottom, right, top} ->
+        {min(left, l), min(bottom, b), max(right, r), max(top, t)}
+      end)
+
+    points =
+      Enum.flat_map(regions, fn %{rect: {l, b, r, t}, quad_points: points} ->
+        points || Enum.map([l, b, r, b, r, t, l, t], &link_coordinate/1)
+      end)
+
+    %{first | rect: bounds, quad_points: points}
   end
 
   @doc "Prepares the selected version and file identifier for a new HTML PDF trailer."

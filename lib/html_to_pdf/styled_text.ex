@@ -67,17 +67,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
     end)
   end
 
-  @spec descendant_text([map()], :baseline | :bookmark | :label) :: String.t()
+  @spec descendant_text([map()], :baseline | :bookmark | :label | :link) :: String.t()
   def descendant_text(children, purpose) do
     Enum.map_join(children, "", fn child ->
       case child do
         %{style: %{display: :none}} ->
           ""
 
+        %{_pdf_aria_hidden: true} when purpose == :link ->
+          ""
+
+        %{tag: tag, attributes: attrs, style: style}
+        when purpose == :link and tag in ["img", "svg"] ->
+          if Visibility.hidden?(style), do: "", else: attrs["aria-label"] || attrs["alt"] || ""
+
         %{tag: tag} when purpose == :label and tag in ["input", "select", "textarea"] ->
           ""
 
-        %{type: :text, text: text, style: style} when purpose in [:bookmark, :label] ->
+        %{type: :text, text: text, style: style} when purpose in [:bookmark, :label, :link] ->
           if Visibility.hidden?(style), do: "", else: text
 
         %{type: :text, text: text} ->
@@ -85,6 +92,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
 
         %{type: :element, tag: "br"} ->
           " "
+
+        %{children: nested, style: %{display: display}}
+        when purpose == :link and
+               display in [
+                 :block,
+                 :flex,
+                 :grid,
+                 :list_item,
+                 :table,
+                 :table_row_group,
+                 :table_row,
+                 :table_cell
+               ] ->
+          " " <> descendant_text(nested, purpose) <> " "
 
         %{children: nested} when is_list(nested) ->
           descendant_text(nested, purpose)

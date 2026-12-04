@@ -154,7 +154,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   defp node(node, path, next, context) do
     case node do
       %{_pdf_aria_hidden: true} ->
-        {node, {path, next}}
+        # Hidden descendants still occupy their enclosing anchor's hit area.
+        # Carry only that annotation owner; the paint remains an artifact.
+        case Enum.drop_while(path, &(&1.role != "Link")) do
+          [] -> {node, {path, next}}
+          owner -> {hidden_link_region(node, {owner, next}), {path, advance(next)}}
+        end
 
       %{tag: tag} when tag in @skipped ->
         {node, {path, next}}
@@ -220,6 +225,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
 
       _ ->
         {node, {path, next}}
+    end
+  end
+
+  defp hidden_link_region(node, semantic) do
+    HtmlValidator.reserve_render_resource(:max_work, 1, :layout)
+    node = Map.update!(node, :style, &Map.put(&1, :_pdf_semantic, {:link_region, semantic}))
+
+    case Map.fetch(node, :children) do
+      {:ok, children} -> %{node | children: Enum.map(children, &hidden_link_region(&1, semantic))}
+      :error -> node
     end
   end
 
@@ -347,6 +362,17 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
 
   defp element_descriptor(next, role, attrs, labels, node) do
     case role do
+      "Link" ->
+        text =
+          node.children
+          |> StyledText.descendant_text(:link)
+          |> String.replace(~r/[\t\n\f\r ]+/, " ")
+          |> String.trim()
+
+        label = String.trim(attrs["aria-label"] || "")
+        link = %{descriptor(next, role) | alt: if(label != "", do: label)}
+        Map.put(link, :link_text, if(text != "", do: text))
+
       "Figure" ->
         %{descriptor(next, role) | alt: attrs["alt"] || attrs["aria-label"]}
 
@@ -429,6 +455,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   @spec paint(map(), map()) :: map()
   def paint(box, style) do
     case style do
+      %{_pdf_semantic: {:link_region, owner}} -> Map.put(box, :pdf_link_semantic, owner)
       %{_pdf_semantic: semantic} -> Map.put(box, :pdf_semantic, semantic)
       _ -> box
     end

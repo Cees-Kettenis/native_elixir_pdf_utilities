@@ -114,7 +114,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     |> Enum.zip(context.pages)
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, initial}, fn {{source, page}, number}, {:ok, state} ->
-      links = WriterValidator.prepare_link_annotations(source, version)
+      links = WriterValidator.prepare_link_annotations(source, version, true)
       widgets = Map.get(widget_order, number + 1, [])
 
       case collect_page(document, source, page, number, links, widgets, state) do
@@ -216,9 +216,12 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
         label
 
       {path, _} ->
-        Enum.find_value(path, fn node ->
-          if node.role == "Figure", do: node.alt, else: Map.get(labels, node.id)
-        end)
+        link = Enum.find(path, &(&1.role == "Link"))
+
+        (link && (link.alt || Map.get(link, :link_text))) ||
+          Enum.find_value(path, fn node ->
+            if node.role == "Figure", do: node.alt, else: Map.get(labels, node.id)
+          end)
 
       _ ->
         nil

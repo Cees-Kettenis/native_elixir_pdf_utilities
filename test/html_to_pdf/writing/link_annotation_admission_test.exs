@@ -17,6 +17,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.LinkAnnotationAdmissionTest do
     %{limits: original}
   end
 
+  test "grouped tagged links retain transformed hit geometry and respect the quad array limit", %{
+    limits: limits
+  } do
+    region = %{
+      type: :link_region,
+      x: 1.25,
+      y: 1,
+      width: 10,
+      height: 10,
+      link_url: "https://example.org/guide",
+      pdf_semantic: {[%{role: "Link", id: 1}], [1]}
+    }
+
+    rotated = %{region | x: 20} |> Map.put(:link_quad_points, [20, 6, 25, 11, 25, 1, 30, 6])
+    separate = %{region | pdf_semantic: {[%{role: "Link", id: 2}], [2]}}
+    hairline = %{region | x: 35, width: 0.00001}
+    flat = %{region | y: 12, height: 0.00001}
+    page = %{size: {45, 20}, boxes: [region, hairline, separate, flat, rotated]}
+    [_, _, other, _, transformed] = WriterValidator.prepare_link_annotations(page, {2, 0})
+    Limits.install(%{limits | max_entries: 16})
+    [combined, ^other] = WriterValidator.prepare_link_annotations(page, {2, 0}, true)
+    assert combined.rect == {1.25, 1, 30, 11}
+
+    assert combined.quad_points ==
+             [1.25, 1, 11.25, 1, 11.25, 11, 1.25, 11] ++ transformed.quad_points
+
+    Limits.install(%{limits | max_entries: 15})
+
+    assert {:render_resource_limit, {:error, {:resource_limit_exceeded, %{stage: :limits}}}} =
+             catch_throw(WriterValidator.prepare_link_annotations(page, {2, 0}, true))
+  end
+
   test "raising the output allowance preserves a link rendered at the source byte limit", ctx do
     uri = "https://example.com/"
     html = ~s(<p><a href="#{uri}">Hello</a></p>)

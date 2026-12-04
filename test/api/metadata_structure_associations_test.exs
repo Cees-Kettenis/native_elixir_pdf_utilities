@@ -556,6 +556,104 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     end
   end
 
+  test "wrapped tagged links keep one annotation per owner and page with their original hit regions" do
+    label = "Read the cancellation policy and return instructions"
+
+    html = """
+    <p style="width:95pt;font-size:12pt;line-height:17pt">Start <a href="#end">Read the <strong>cancellation</strong> policy and return instructions</a> End.</p>
+    <p id="end"><a href="#end" aria-label="Another link">Other</a></p>
+    """
+
+    for version <- [1, 2], height <- [180, 80] do
+      opts = [page_size: {170, height}, margin: 8, pdf_version: version]
+      assert {:ok, plain} = HtmlToPdf.render(html, opts)
+      assert {:ok, tagged} = HtmlToPdf.render(html, [tagged: true, lang: "en"] ++ opts)
+      context = read(tagged)
+      reference = read(plain)
+      dictionary = fn ref -> elem(Reader.dictionary(context.document, ref), 1) end
+      tree = dictionary.(context.catalog["StructTreeRoot"])
+
+      parents =
+        dictionary.(tree["ParentTree"])["Nums"]
+        |> Enum.chunk_every(2)
+        |> Map.new(fn [k, v] -> {k, v} end)
+
+      assert length(context.pages) == length(reference.pages)
+      if height == 80, do: assert(length(context.pages) > 1)
+
+      owners =
+        for {page, base_page} <- Enum.zip(context.pages, reference.pages),
+            reduce: %{} do
+          owners ->
+            fragments =
+              Enum.map(base_page.dictionary["Annots"] || [], fn ref ->
+                elem(Reader.dictionary(reference.document, ref), 1)
+              end)
+
+            refs = page.dictionary["Annots"] || []
+            records = Enum.map(refs, dictionary)
+
+            expected =
+              for fragment <- fragments do
+                [l, b, r, t] = fragment["Rect"]
+                [l, b, r, b, r, t, l, t]
+              end
+
+            actual =
+              Enum.flat_map(records, fn record ->
+                [l, b, r, t] = record["Rect"]
+                Enum.chunk_every(record["QuadPoints"] || [l, b, r, b, r, t, l, t], 8)
+              end)
+
+            assert actual == expected
+            assert Enum.uniq_by(records, & &1["Contents"]) == records
+
+            Enum.reduce(Enum.zip(refs, records), owners, fn {ref, record}, acc ->
+              assert {:string, contents} = record["Contents"]
+              assert contents in [label, "Another link"]
+              owner = parents[record["StructParent"]]
+              assert %{"S" => {:name, "Link"}, "K" => kids} = dictionary.(owner)
+              page_ref = {:ref, page.ref}
+
+              assert [%{"Obj" => ^ref}] =
+                       Enum.filter(
+                         kids,
+                         &match?(%{"Type" => {:name, "OBJR"}, "Pg" => ^page_ref}, &1)
+                       )
+
+              assert Enum.any?(kids, &match?(%{"Type" => {:name, "MCR"}, "Pg" => ^page_ref}, &1))
+              assert [{:ref, _}, {:name, "XYZ"} | _] = record["Dest"]
+              if Map.has_key?(acc, contents), do: assert(acc[contents] == owner)
+              Map.put(acc, contents, owner)
+            end)
+        end
+
+      assert map_size(owners) == 2
+      assert owners[label] != owners["Another link"]
+    end
+  end
+
+  test "tagged link descriptions preserve inline boundaries, image alternatives and explicit line breaks" do
+    html = """
+    <a href="https://example.org">inter<strong>nation</strong>al<br>guide <span aria-hidden="true">private</span><svg aria-label="map" width="8" height="8"><rect width="8" height="8"/></svg></a>
+    <a href="https://example.org" aria-label=" "><p>First</p><table><tr><td>North</td><td>America</td></tr><tr><td>South</td><td>America</td></tr></table><p>second</p></a>
+    <a href="https://example.org"><svg width="8" height="8"><rect width="8" height="8"/></svg></a>
+    """
+
+    assert {:ok, output} = HtmlToPdf.render(html, tagged: true, lang: "en")
+    context = read(output)
+    [page] = context.pages
+
+    assert Enum.map(page.dictionary["Annots"], fn ref ->
+             {:ok, annotation} = Reader.dictionary(context.document, ref)
+             annotation["Contents"]
+           end) == [
+             {:string, "international guide map"},
+             {:string, "First North America South America second"},
+             nil
+           ]
+  end
+
   test "tags HTML reading order across pages and links the table, figure, link and field to their content" do
     png =
       File.read!(

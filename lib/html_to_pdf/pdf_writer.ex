@@ -305,7 +305,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
         image_resources,
         graphics_state_resources,
         first_page_object_id,
-        context.pdf_version
+        context.pdf_version,
+        tagged?
       )
 
     page_object_ids = Enum.map(page_entries, & &1.page_object_id)
@@ -569,13 +570,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          image_resources,
          graphics_state_resources,
          first_page_object_id,
-         pdf_version
+         pdf_version,
+         tagged?
        ) do
     multiple_pages? = length(pages) > 1
 
     {entries, next_object_id} =
       Enum.reduce(pages, {[], first_page_object_id}, fn page, {entries, next_object_id} ->
-        annotations = WriterValidator.prepare_link_annotations(page, pdf_version)
+        annotations = WriterValidator.prepare_link_annotations(page, pdf_version, tagged?)
         WriterValidator.reserve_container_entries(length(annotations))
 
         annotation_objects =
