@@ -33,7 +33,8 @@ lists, tables, links, figures and form controls. The root `<html lang>`
 provides the document language. The `lang:` option overrides it and can
 supply the language for a fragment. A nested `lang` attribute sets the
 language for its passage or phrase. Use `alt` on meaningful images and
-labels for interactive form controls. PDF 1.7 and PDF 2.0 use their
+labels for interactive form controls. Each visible image-map link uses its
+`<area alt>` text at the position of the mapped image. PDF 1.7 and PDF 2.0 use their
 respective standard tag sets. Visible content from an embedded HTML document
 appears at its host’s position in reading order. Each child document resolves
 its own field labels and can declare its own language. An iframe in a paragraph

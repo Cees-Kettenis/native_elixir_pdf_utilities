@@ -192,6 +192,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
 
   defp link_label(link, labels) do
     case Map.get(link, :pdf_semantic) do
+      {[%{role: "Link", alt: label} | _], _} when is_binary(label) ->
+        label
+
       {path, _} ->
         Enum.find_value(path, fn node ->
           if node.role == "Figure", do: node.alt, else: Map.get(labels, node.id)

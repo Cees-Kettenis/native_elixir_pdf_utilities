@@ -295,6 +295,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
           {node.style, path, next}
       end
 
+    # A reused map gets a fresh range of Link IDs at each image's source
+    # position. Keep the original area list shared, including its no-link masks.
+    {style, next} =
+      case style do
+        %{_image_map: %{areas: areas} = model} ->
+          {link_parent, first} = paragraph_path(parent_path, next)
+          count = length(areas)
+          HtmlValidator.reserve_render_resource(:max_work, count, :layout)
+          model = Map.put(model, :semantic_links, {link_parent, first, override})
+          {%{style | _image_map: model}, advance(first, count)}
+
+        _ ->
+          {style, next}
+      end
+
     {children, {resumed_path, next}} = walk(children, path, next, context)
 
     # Discard the roles introduced by this element while retaining any
@@ -383,6 +398,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
   end
 
   defp descriptor(id, role), do: %{id: id, role: role, alt: nil, attributes: nil}
+
+  @doc false
+  @spec image_map_link(map(), map(), non_neg_integer(), map()) :: map()
+  def image_map_link(box, model, index, area) do
+    case model do
+      %{semantic_links: {parent, first, lang}} ->
+        id = advance(first, index)
+        link = Map.merge(descriptor(id, "Link"), %{alt: area.alt, lang: lang})
+        Map.put(box, :pdf_semantic, {[link | parent], id})
+
+      _ ->
+        box
+    end
+  end
 
   @spec paint(map(), map()) :: map()
   def paint(box, style) do
