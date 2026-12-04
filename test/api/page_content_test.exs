@@ -346,6 +346,28 @@ defmodule NativeElixirPdfUtilities.PageContentTest do
     end
   end
 
+  test "adding and updating annotations diagnose malformed colors" do
+    source = File.read!(Paths.fixture("pdf_reader/classic-xref.pdf"))
+    note = %{type: :text, rect: [0, 0, 10, 10]}
+    assert {:ok, annotated} = Annotations.add(source, 1, note)
+    assert {:ok, [%{reference: ref}]} = Annotations.list(annotated)
+
+    for malformed <- [
+          [0.5 | :tail],
+          [0, 1, 0, 1 | :tail],
+          [0, 0, 0, 0, 0],
+          [0.4, 0.5],
+          [-0.1],
+          [1.1]
+        ] do
+      assert {:error, {:invalid_options, %{stage: :annotation, message: message}}} =
+               Annotations.add(source, 1, Map.put(note, :color, malformed))
+
+      assert {:error, {:invalid_options, %{stage: :annotation, message: ^message}}} =
+               Annotations.update(annotated, ref, %{color: malformed})
+    end
+  end
+
   test "validates annotation edit options and supplies an appearance when upgrading a legacy note" do
     assert {:ok, source} =
              NativeElixirPdfUtilities.HtmlToPdf.PdfWriter.render([%{size: {100, 100}, boxes: []}])

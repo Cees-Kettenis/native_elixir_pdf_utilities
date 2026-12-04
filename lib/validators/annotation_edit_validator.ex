@@ -339,13 +339,14 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
   end
 
   defp color(color) do
-    if is_list(color) and length(color) in [0, 1, 3, 4] and
-         Enum.all?(color, &(is_number(&1) and &1 >= 0 and &1 <= 1)) do
+    with {:ok, count} when count in [0, 1, 3, 4] <- CollectionValidator.bounded_length(color, 4),
+         true <- Enum.all?(color, &(is_number(&1) and &1 >= 0 and &1 <= 1)) do
       {:ok, color}
     else
-      error(
-        "annotation color must be empty or contain one Gray, three RGB or four CMYK components between zero and one"
-      )
+      _ ->
+        error(
+          "annotation color must be empty or contain one Gray, three RGB or four CMYK components between zero and one"
+        )
     end
   end
 
