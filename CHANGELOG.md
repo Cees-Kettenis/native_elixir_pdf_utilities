@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.0 - 2026-12-04
+
+### PDF versions and metadata
+
+- Supported older PDFs, including PDF 1.4, remain valid inputs. HTML rendering, merging, splitting and page selection default to PDF 1.7 output. Pass `pdf_version: 2` for PDF 2.0 output. Incremental edits detect the source version, keeping 2.0 inputs at 2.0 and targeting 1.7 for older PDFs. [Version rules](docs/pdf-information.md#updating-information)
+- `Info.get/1` prefers the Info dictionary on PDF 1.x and XMP on PDF 2.0, falling back to the other source for missing fields. Use `source: :info` for the previous dictionary-only read or `source: :prefer_xmp` for XMP-first reads on either version. [Metadata](docs/pdf-information.md#read-metadata)
+- HTML rendering accepts a document ICC profile with `output_intent:`. For PDF 2.0, `page_output_intents:` sets profiles by one-based page number after pagination. [Render options](docs/html-to-pdf-compatibility.md#render-options)
+
+### Forms, annotations and document assembly
+
+- Rebuilds retain supported bookmarks, page labels, layers, forms and embedded files. When names collide across inputs, merge adds the input number to field and attachment names. For example, two `customer` fields become `customer_1` and `customer_2`. Use the names returned by `Forms.fields/1` and `Attachments.list/1` on the merged PDF. [Merge rules and limits](docs/pdf-merging.md#what-the-output-keeps)
+- In PDF 2.0, associate an embedded file with the document or a page and identify its relationship, such as source data or a supplement. Page associations follow retained pages during assembly. [Associated files](docs/pdf-attachments.md#associate-a-file-with-a-pdf-or-page)
+- `Annotations` lists, adds and updates supported comments, text markup and stamps. Text extraction reads horizontal and vertical CJK text using bundled character maps. [Annotations](docs/pdf-annotations.md) · [Text extraction](docs/text-extraction.md)
+- Use `tagged: true` to preserve HTML reading order for headings, lists, tables, links and controls. A tagged fragment requires `lang:`. Flattening a supported tagged field keeps its visible value in reading order. [Tagged HTML](docs/html-to-pdf-examples.md#tagged-html) · [Form flattening](docs/pdf-forms.md#flatten-selected-fields)
+
+### Passwords and signatures
+
+- Read supported password-protected PDFs and write AES-128 protection for PDF 1.7 or AES-256 for PDF 2.0. Rebuilding under a replacement policy requires the source owner password. [Document protection](docs/pdf-reader.md#document-protection)
+- On approval-signed inputs without certification or field locks, metadata, outline and stamp edits append a revision outside the original signature. Merge, split and page selection produce unsigned copies and preserve visible signature artwork where supported. Certification and field locks still restrict edits. [Signed inputs](docs/pdf-reader.md#document-protection)
+
 ## 1.2.0 - 2026-11-30
 
 ### HTML and stylesheets

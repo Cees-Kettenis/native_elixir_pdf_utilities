@@ -56,7 +56,7 @@ See the [documentation](https://github.com/Cees-Kettenis/native_elixir_pdf_utili
 ```elixir
 def deps do
   [
-    {:native_elixir_pdf_utilities, "~> 1.2"}
+    {:native_elixir_pdf_utilities, "~> 1.3"}
   ]
 end
 ```
