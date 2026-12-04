@@ -169,7 +169,7 @@ defmodule NativeElixirPdfUtilities.Pdf.WriterReadbackLimitsGlobalStateTest do
   test "inherited page entries and incremental stream Length use the same cap", ctx do
     assert {:ok, context} = Reader.read_validated(ctx.pdf)
     assert {:ok, input} = MergeValidator.prepare(context)
-    assert {:ok, [input]} = MergeValidator.prepare_remapping([input], 3)
+    assert {:ok, [input]} = MergeValidator.prepare_assembly_remapping([input], 3)
 
     # The input dictionary fits, but materializing inherited Rotate adds an entry.
     [page] = input.pages
@@ -372,7 +372,7 @@ defmodule NativeElixirPdfUtilities.Pdf.WriterReadbackLimitsGlobalStateTest do
     assert {:ok, outlined} = Outlines.put(ctx.pdf, [{"Page", 1}])
     assert {:ok, context} = Reader.read_validated(outlined)
     assert {:ok, input} = MergeValidator.prepare(context)
-    assert {:ok, inputs} = MergeValidator.prepare_remapping([input], 3)
+    assert {:ok, inputs} = MergeValidator.prepare_assembly_remapping([input], 3)
     Limits.install(%{ctx.limits | max_depth: 1})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =

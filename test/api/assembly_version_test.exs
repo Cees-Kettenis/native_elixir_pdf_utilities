@@ -41,6 +41,29 @@ defmodule NativeElixirPdfUtilities.AssemblyVersionTest do
     assert id != original
   end
 
+  test "public object numbers and assembled references resolve reused source objects" do
+    alias NativeElixirPdfUtilities.Validators.MergeValidator
+
+    source = File.read!(Paths.fixture("pdf_reader/reused-object-generation.pdf"))
+    assert {:ok, context} = Reader.read_validated(source)
+    assert {:ok, input} = MergeValidator.prepare(context)
+    assert {:ok, [first, second]} = MergeValidator.prepare_remapping([input, input], 19)
+    # The second input reuses the same source identities in a new output range.
+    assert first.map == %{{1, 0} => 19, {2, 0} => 20, {3, 0} => 21, {4, 1} => 22}
+    assert second.map == Map.new(first.map, fn {ref, id} -> {ref, id + 4} end)
+
+    for version <- [1, 2] do
+      assert {:ok, [split]} = Split.by_page(source, pdf_version: version)
+      assert {:ok, selected} = Transform.pick_pages(source, [1], pdf_version: version)
+
+      for pdf <- [split, selected] do
+        assert {:ok, %{document: doc, pages: [page]}} = Reader.read_validated(pdf)
+        assert {:ref, {_, 0}} = ref = page.dictionary["AuditProbe"]
+        assert Reader.resolve(doc, ref) == {:ok, {:string, "reused object"}}
+      end
+    end
+  end
+
   test "threads the requested version through each split and transform entry point" do
     source = pdf(["", ""], tree: "/Rotate 90 /CropBox [10 10 90 90]")
 

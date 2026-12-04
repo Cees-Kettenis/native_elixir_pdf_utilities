@@ -39,16 +39,22 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
           }
         }
 
-  @typedoc "A validated input ready for reference allocation and PDF writing."
-  @type input_context :: %{
+  @typedoc "Fields of a prepared merge input, parameterized by the value stored in its remapping table."
+  @type input_context(destination) :: %{
           required(:objects) => [object_context()],
           required(:pages) => [PdfValidator.ref()],
           required(:inherited) => inherited_pages(),
           required(:outlines) => [OutlineValidator.imported_item()],
           optional(:layers) => map() | nil,
           optional(:output_intents) => map(),
-          optional(:map) => %{optional(PdfValidator.ref()) => PdfValidator.ref()}
+          optional(:map) => %{optional(PdfValidator.ref()) => destination}
         }
+
+  @typedoc "A validated input whose allocated map takes source {object, generation} references to integer output object numbers."
+  @type input_context :: input_context(non_neg_integer())
+
+  @typedoc false
+  @type assembly_input :: input_context(PdfValidator.ref())
 
   @doc """
   Validates the public merge input boundary.
@@ -169,11 +175,25 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
   end
 
   @doc """
-  Allocates non-colliding output identifiers and validates complete reference remapping.
+  Allocates consecutive output object numbers starting at `start_id` across all inputs.
+
+  Each returned input has a `:map` keyed by the original `{object, generation}`
+  reference. Its values are integer output object numbers.
   """
   @spec prepare_remapping([input_context()], pos_integer()) ::
           {:ok, [input_context()]} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_remapping(inputs, start_id) do
+    prepare_remapping(inputs, start_id, &Function.identity/1)
+  end
+
+  @doc false
+  @spec prepare_assembly_remapping([input_context()], pos_integer()) ::
+          {:ok, [assembly_input()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_assembly_remapping(inputs, start_id) do
+    prepare_remapping(inputs, start_id, &{&1, 0})
+  end
+
+  defp prepare_remapping(inputs, start_id, destination) do
     case is_list(inputs) and is_integer(start_id) and start_id > 0 do
       true ->
         with :ok <- validate_generated_entry_count(start_id) do
@@ -199,7 +219,8 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
                              operation: :merge,
                              module: __MODULE__
                            ),
-                         {:ok, id_map, next_id} <- allocate_dense_ids(objects, next_id) do
+                         {:ok, id_map, next_id} <-
+                           allocate_dense_ids(objects, next_id, destination) do
                       {:cont,
                        {:ok, [Map.put(input, :map, id_map) | prepared], next_id, page_count}}
                     else
@@ -238,7 +259,7 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
     end
   end
 
-  defp allocate_dense_ids(objects, next_id) do
+  defp allocate_dense_ids(objects, next_id, destination) do
     output_entry_limit = merged_output_entry_limit()
 
     Enum.reduce_while(objects, {:ok, %{}, next_id}, fn object, {:ok, id_map, next_id} ->
@@ -250,7 +271,8 @@ defmodule NativeElixirPdfUtilities.Validators.MergeValidator do
               {:halt, resource_limit_error("merged object count exceeds the limit")}
 
             false ->
-              {:cont, {:ok, Map.put(id_map, {object, generation}, {next_id, 0}), next_id + 1}}
+              {:cont,
+               {:ok, Map.put(id_map, {object, generation}, destination.(next_id)), next_id + 1}}
           end
 
         _ ->

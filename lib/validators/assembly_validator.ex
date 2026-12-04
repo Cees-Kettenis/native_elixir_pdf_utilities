@@ -34,7 +34,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
 
   @doc "Validates and remaps a complete rebuild, then prepares its header and trailer."
   @spec prepare_output([MergeValidator.input_context()], PdfVersionValidator.target(), keyword()) ::
-          {:ok, {[MergeValidator.input_context()], map()}}
+          {:ok, {[MergeValidator.assembly_input()], map()}}
           | {:error, Diagnostics.detailed_error()}
   def prepare_output(inputs, target, opts \\ []) do
     with {:ok, catalog, page_intents} <-
@@ -43,7 +43,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
          {:ok, inputs} <- AssemblyAttachmentValidator.prepare(inputs, target),
          {:ok, inputs} <- AssemblyFormValidator.prepare_merge_fields(inputs, target),
          {:ok, inputs} <-
-           MergeValidator.prepare_remapping(
+           MergeValidator.prepare_assembly_remapping(
              inputs,
              if(AssemblyCatalogValidator.has_info?(inputs), do: 4, else: 3)
            ),
