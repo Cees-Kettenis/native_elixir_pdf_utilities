@@ -83,7 +83,10 @@ See [qpdf’s cross-reference stream documentation](https://qpdf.readthedocs.io/
 ## Document protection
 
 The standard password handler supports RC4 revisions 2 and 3, revision 4
-including AES-128, and AES-256 revisions 5 and 6. Revision 5 is read-only.
+including AES-128, and AES-256 revisions 5 and 6. A revision 5 PDF can be
+read with its password. Writing a new revision or a new file under that
+policy returns a diagnostic. To migrate it, rebuild with the source owner
+password and an explicit replacement `encryption:` policy.
 Omitting `password:` tries the empty user password. Authentication failures
 return `:encrypted_pdf` without including credentials.
 
