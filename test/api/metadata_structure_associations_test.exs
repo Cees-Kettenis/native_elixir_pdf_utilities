@@ -756,6 +756,39 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     end)
   end
 
+  test "XMP scan admits packet bytes and attribute work before calling the consumer" do
+    xml = ~s(<report author="Editor" pages="1"/>)
+    maximum = Limits.get(:max_work)
+
+    scan = fn available ->
+      ResourceBudgetValidator.with_budget(fn ->
+        :ok = ResourceBudgetValidator.reserve(:max_work, maximum - available, :metadata)
+
+        XmpValidator.scan(xml, [], fn event, events ->
+          case event do
+            {:startElement, _, _, _, _} ->
+              send(self(), :admitted_element)
+              [:element | events]
+
+            _ ->
+              events
+          end
+        end)
+      end)
+    end
+
+    for available <- [byte_size(xml) - 1, byte_size(xml) + 1] do
+      assert {:error, {:resource_limit_exceeded, %{stage: :metadata, message: message}}} =
+               scan.(available)
+
+      assert message =~ "max_work"
+      refute_received :admitted_element
+    end
+
+    assert {:ok, [:element], ""} = scan.(byte_size(xml) + 2)
+    assert_received :admitted_element
+  end
+
   test "supplies the required legacy ModDate when an XMP update adds it to a PDF with PieceInfo" do
     xml = "<RDF xmlns='#{@rdf}'/>"
     source = pdf(catalog: "/Metadata 5 0 R /PieceInfo << >>", objects: [stream(xml)])

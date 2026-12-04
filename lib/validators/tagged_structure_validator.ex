@@ -8,7 +8,8 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
     PdfTreeValidator,
     PdfValidator,
     PdfVersionValidator,
-    ResourceBudgetValidator
+    ResourceBudgetValidator,
+    XmpValidator
   }
 
   @pdfua_namespace ~c"http://www.aiim.org/pdfua/ns/id/"
@@ -567,19 +568,14 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
   end
 
   defp xmp_claims(xml) do
-    result =
-      :xmerl_sax_parser.stream(xml, [
-        :disallow_entities,
-        {:external_entities, :none},
-        {:event_fun, &identification_event/3},
-        {:event_state, {MapSet.new(), nil}}
-      ])
-
-    case result do
+    case XmpValidator.scan(xml, {MapSet.new(), nil}, &identification_event/2) do
       {:ok, {claims, _}, _rest} ->
         {:ok, claims}
 
-      _ ->
+      {:error, _} = error ->
+        error
+
+      :invalid_xml ->
         # Keep opaque metadata unless the packet refers to a schema we need to check.
         schema =
           Enum.find_value([{@pdfua_namespace, "PDF/UA"}, {@pdfa_namespace, "PDF/A"}], fn
@@ -596,7 +592,7 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
   end
 
   # Match expanded XML names so both default and prefixed namespaces work.
-  defp identification_event(event, _location, {claims, pending} = state) do
+  defp identification_event(event, {claims, pending} = state) do
     case {event, pending} do
       {{:startElement, uri, name, _, attributes}, _} ->
         claims =

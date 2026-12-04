@@ -96,6 +96,10 @@ preparation starts a budget when no enclosing one exists. Cache-retention checks
 apply to the cache's lifetime; exceeding them evicts entries rather than failing
 an otherwise valid document.
 
+When a metadata read or PDF assembly parses XMP, XML events count toward
+`max_entries`, element nesting uses `max_depth`, and the packet bytes and
+element attributes count toward `max_work`.
+
 Initial URL form values charge their source bytes to `max_work`. When validating
 an internationalized host requires Punycode decoding, the same budget also
 covers the characters traversed to insert each decoded character.

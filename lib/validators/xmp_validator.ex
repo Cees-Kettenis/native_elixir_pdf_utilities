@@ -83,18 +83,58 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
     %{tree: tree, dictionary: %{}, fields: %{}, subject: ""}
   end
 
+  @doc "Scans XMP events under shared XML limits, leaving packet interpretation to the caller."
+  @spec scan(binary(), state, (term(), state -> state)) ::
+          {:ok, state, binary()} | :invalid_xml | {:error, Diagnostics.detailed_error()}
+        when state: term()
+  def scan(packet, initial, handler) do
+    ResourceBudgetValidator.with_budget(fn ->
+      with :ok <- ResourceBudgetValidator.reserve(:max_work, byte_size(packet), :metadata) do
+        event_fun = fn event, _location, {state, depth} ->
+          with :ok <- ResourceBudgetValidator.reserve(:max_entries, 1, :metadata),
+               {:ok, depth} <- event_depth(event, depth) do
+            {handler.(event, state), depth}
+          else
+            failure -> throw({:xmp_error, failure})
+          end
+        end
+
+        case :xmerl_sax_parser.stream(packet, [
+               :disallow_entities,
+               {:external_entities, :none},
+               {:event_fun, event_fun},
+               {:event_state, {initial, 0}}
+             ]) do
+          {:ok, {state, 0}, rest} -> {:ok, state, rest}
+          {:xmp_error, _, failure, _, _} -> failure
+          _ -> :invalid_xml
+        end
+      end
+    end)
+  end
+
+  defp event_depth(event, depth) do
+    case event do
+      {:startElement, _, _, _, attributes} ->
+        if depth >= Limits.get(:max_depth) do
+          Diagnostics.error(:limits, :resource_limit_exceeded, "XMP exceeds max_depth")
+        else
+          with :ok <- ResourceBudgetValidator.reserve(:max_work, length(attributes), :metadata),
+               do: {:ok, depth + 1}
+        end
+
+      {:endElement, _, _, _} ->
+        {:ok, depth - 1}
+
+      _ ->
+        {:ok, depth}
+    end
+  end
+
   defp parse(packet) do
-    state = %{stack: [], nodes: [], declarations: [], depth: 0}
+    state = %{stack: [], nodes: [], declarations: []}
 
-    result =
-      :xmerl_sax_parser.stream(packet, [
-        :disallow_entities,
-        {:external_entities, :none},
-        {:event_fun, &event/3},
-        {:event_state, state}
-      ])
-
-    case result do
+    case scan(packet, state, &xml_event/2) do
       {:ok, %{nodes: nodes, stack: []}, rest} ->
         if Regex.match?(~r/\A(?:[ \r\t\n]|<\?xpacket[ \t]+end=["'][rw]["'][ \t]*\?>)*\z/, rest) do
           nodes = Enum.reverse(nodes, [{:raw, rest}])
@@ -103,18 +143,11 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
           invalid_packet()
         end
 
-      {:xmp_error, _, failure, _, _} ->
-        failure
+      {:error, _} = error ->
+        error
 
-      _ ->
+      :invalid_xml ->
         invalid_packet()
-    end
-  end
-
-  defp event(event, _location, state) do
-    case ResourceBudgetValidator.reserve(:max_entries, 1, :metadata) do
-      :ok -> xml_event(event, state)
-      failure -> throw({:xmp_error, failure})
     end
   end
 
@@ -130,15 +163,6 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
         }
 
       {:startElement, uri, name, {prefix, _}, attrs} ->
-        depth = state.depth + 1
-
-        if depth > Limits.get(:max_depth) do
-          throw(
-            {:xmp_error,
-             Diagnostics.error(:limits, :resource_limit_exceeded, "XMP exceeds max_depth")}
-          )
-        end
-
         attrs =
           Enum.map(attrs, fn {uri, prefix, name, value} ->
             {to_string(uri), to_string(name), to_string(prefix), to_string(value)}
@@ -151,13 +175,13 @@ defmodule NativeElixirPdfUtilities.Validators.XmpValidator do
         node =
           {to_string(uri), to_string(name), to_string(prefix), state.declarations ++ attrs, []}
 
-        %{state | stack: [node | state.stack], declarations: [], depth: depth}
+        %{state | stack: [node | state.stack], declarations: []}
 
       {:endElement, _, _, _} ->
         [{uri, name, prefix, attrs, children} | stack] = state.stack
 
         append(
-          %{state | stack: stack, depth: state.depth - 1},
+          %{state | stack: stack},
           {uri, name, prefix, attrs, Enum.reverse(children)}
         )
 
