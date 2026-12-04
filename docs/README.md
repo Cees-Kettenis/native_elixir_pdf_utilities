@@ -14,6 +14,7 @@ Choose the task you want to perform.
 | Add or read bookmarks | [Outlines](pdf-outlines.md) |
 | Add a watermark, stamp, letterhead, or page numbers | [Stamping](pdf-stamping.md) |
 | Inspect, fill, or flatten form fields | [PDF forms](pdf-forms.md) |
+| Add or edit notes, replies, and highlights | [PDF annotations](pdf-annotations.md) |
 | Embed files or list attachments | [PDF attachments](pdf-attachments.md) |
 | Check whether a PDF can be read | [PDF validation](pdf-validation.md) |
 | Use image assets and handle image failures | [Image processing](image-processing.md) |

@@ -96,6 +96,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "docs/pdf-outlines.md",
         "docs/pdf-stamping.md",
         "docs/pdf-forms.md",
+        "docs/pdf-annotations.md",
         "docs/pdf-attachments.md",
         "docs/html-to-pdf-compatibility.md",
         "docs/html-to-pdf-examples.md"
