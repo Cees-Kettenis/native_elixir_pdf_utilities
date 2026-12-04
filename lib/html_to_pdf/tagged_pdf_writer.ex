@@ -99,7 +99,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
       |> then(fn groups -> Enum.flat_map(Enum.uniq_by(controls, & &1.name), &groups[&1.name]) end)
       |> Enum.group_by(& &1.page)
 
-    initial = %{elements: %{}, parents: [], objects: [], next_parent: length(pages)}
+    initial = %{
+      elements: %{},
+      cell_attributes: %{},
+      parents: [],
+      objects: [],
+      next_parent: length(pages)
+    }
 
     pages
     |> Enum.zip(context.pages)
@@ -120,13 +126,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
     reference = {:ref, page.ref}
 
     {marked, state} =
-      Enum.flat_map_reduce(source.boxes, state, fn
-        %{pdf_marked: {_role, mcid}, pdf_semantic: {[%{id: parent} | _], _} = semantic}, state ->
-          item = %{"Type" => {:name, "MCR"}, "Pg" => reference, "MCID" => mcid}
-          {[parent], add_item(state, semantic, {number, mcid}, item)}
+      Enum.flat_map_reduce(source.boxes, state, fn box, state ->
+        state =
+          case box do
+            %{pdf_cell_attributes: entries} ->
+              %{state | cell_attributes: Enum.into(entries, state.cell_attributes)}
 
-        _, state ->
-          {[], state}
+            _ ->
+              state
+          end
+
+        case box do
+          %{pdf_marked: {_role, mcid}, pdf_semantic: {[%{id: parent} | _], _} = semantic} ->
+            item = %{"Type" => {:name, "MCR"}, "Pg" => reference, "MCID" => mcid}
+            {[parent], add_item(state, semantic, {number, mcid}, item)}
+
+          _ ->
+            {[], state}
+        end
       end)
 
     annotations = page.dictionary["Annots"] || []
@@ -365,7 +382,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TaggedPdfWriter do
 
       elements =
         Enum.map(elements, fn {id, element} ->
-          {Map.fetch!(ids, id), 0, {:value, element_value(element, ids, root, ns)}}
+          attributes = Map.get(state.cell_attributes, id, element.attributes)
+
+          {Map.fetch!(ids, id), 0,
+           {:value, element_value(%{element | attributes: attributes}, ids, root, ns)}}
         end)
 
       IncrementalWriter.write(context, objects ++ elements ++ fields ++ state.objects, version)

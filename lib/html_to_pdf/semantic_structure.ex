@@ -309,6 +309,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
           {Map.put(node.style, :_pdf_list_marker, marker),
            [descriptor(advance(next), "LBody") | path], advance(next, 2)}
 
+        role when role in ["TH", "TD"] ->
+          {Map.put(node.style, :_pdf_cell_id, hd(path).id), path, next}
+
         role when role in ["Figure", "Form", "Span", "Link"] ->
           {Map.put(node.style, :_pdf_semantic, {path, next}), path, advance(next)}
 
@@ -392,30 +395,48 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure do
         %{descriptor(next, role) | alt: alt}
 
       role when role in ["TH", "TD"] ->
-        %{descriptor(next, role) | attributes: table_attributes(role, attrs)}
+        %{descriptor(next, role) | attributes: table_attributes(node.style[:_table_cell])}
 
       _ ->
         descriptor(next, role)
     end
   end
 
-  defp table_attributes(role, attrs) do
+  defp table_attributes(cell) do
     scope =
-      case {role, attrs["scope"]} do
-        {"TH", "row"} -> %{"Scope" => {:name, "Row"}}
-        {"TH", "col"} -> %{"Scope" => {:name, "Column"}}
+      case {cell[:tag], cell[:scope]} do
+        {"th", :row} -> %{"Scope" => {:name, "Row"}}
+        {"th", :col} -> %{"Scope" => {:name, "Column"}}
         _ -> %{}
       end
 
     spans =
-      Enum.reduce([{"rowspan", "RowSpan"}, {"colspan", "ColSpan"}], scope, fn {attr, key}, acc ->
-        case Integer.parse(String.slice(attrs[attr] || "", 0, 7)) do
-          {value, ""} when value > 1 -> Map.put(acc, key, value)
-          _ -> acc
-        end
-      end)
+      for {key, span} <- [{"RowSpan", cell[:rowspan]}, {"ColSpan", cell[:colspan]}],
+          is_integer(span) and span > 1,
+          into: scope,
+          do: {key, span}
 
     if map_size(spans) > 0, do: Map.put(spans, "O", {:name, "Table"})
+  end
+
+  @doc false
+  @spec placed_cell([map()], map(), pos_integer()) :: [map()]
+  def placed_cell(boxes, style, rowspan) do
+    # HTML can imply rows beyond the last painted row of a group. Keep the
+    # logical model intact and record the actual PDF cell attributes on its
+    # fragments, including any fragments shared with a nested table.
+    case style do
+      %{_pdf_cell_id: id, _table_cell: cell} when cell.rowspan != rowspan ->
+        entry = {id, table_attributes(%{cell | rowspan: rowspan})}
+
+        Enum.map(
+          boxes,
+          &Map.put(&1, :pdf_cell_attributes, [entry | Map.get(&1, :pdf_cell_attributes, [])])
+        )
+
+      _ ->
+        boxes
+    end
   end
 
   defp descriptor(id, role), do: %{id: id, role: role, alt: nil, attributes: nil}

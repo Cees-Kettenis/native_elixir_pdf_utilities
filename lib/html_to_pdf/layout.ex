@@ -10100,6 +10100,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               Map.get(baseline_offsets, {index, column}, 0.0)
             )
 
+          cell_boxes = SemanticStructure.placed_cell(cell_boxes, cell.style, rowspan)
+
           cell_boxes =
             if visibility_plan != nil and
                  Enum.all?(

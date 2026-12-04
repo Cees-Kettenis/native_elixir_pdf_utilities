@@ -944,6 +944,64 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
              Attachments.list(pdf)
   end
 
+  test "tagged table cells retain resolved spans and header scopes across page breaks" do
+    for version <- [1, 2], rowspan <- [0, 2, 5] do
+      html = """
+      <style>tbody tr {height:34pt}</style>
+      <table><thead><tr><th scope="cOl" colspan="02">Columns</th></tr></thead>
+      <tbody><tr><th scope="RoW" rowspan="#{rowspan}">Group</th><td>First</td></tr>
+      <tr hidden><td>Hidden</td></tr><tr><td>Second</td></tr></tbody>
+      <tbody><tr><td rowspan="4" colspan="2">Last group</td></tr></tbody></table>
+      """
+
+      assert {:ok, pdf} =
+               HtmlToPdf.render(html,
+                 tagged: true,
+                 lang: "en",
+                 pdf_version: version,
+                 page_size: {180, 102},
+                 margin: 12
+               )
+
+      context = read(pdf)
+      assert length(context.pages) > 1
+      owner = {:name, "Table"}
+
+      assert table_cell_attributes(context) == [
+               {"TH", %{"O" => owner, "ColSpan" => 2, "Scope" => {:name, "Column"}}},
+               {"TH", %{"O" => owner, "RowSpan" => 2, "Scope" => {:name, "Row"}}},
+               {"TD", nil},
+               {"TD", nil},
+               {"TD", %{"O" => owner, "ColSpan" => 2}}
+             ]
+    end
+  end
+
+  test "nested clipped cells keep separate PDF attributes" do
+    html = """
+    <table><tbody><tr><td rowspan="7"><table><tr><th rowspan="4" scope="COL">Inner</th></tr>
+    </table></td><td>First</td></tr><tr><td>Second</td></tr></tbody>
+    <tbody><tr><td rowspan="4">Last</td></tr></tbody></table>
+    """
+
+    for version <- [1, 2] do
+      assert {:ok, pdf} = HtmlToPdf.render(html, tagged: true, lang: "en", pdf_version: version)
+      context = read(pdf)
+
+      expected = [
+        {"TD", %{"O" => {:name, "Table"}, "RowSpan" => 2}},
+        {"TH", %{"O" => {:name, "Table"}, "Scope" => {:name, "Column"}}},
+        {"TD", nil},
+        {"TD", nil},
+        {"TD", nil}
+      ]
+
+      assert table_cell_attributes(context) == expected
+      assert {:ok, selected} = Transform.pick_pages(pdf, [1], pdf_version: version)
+      assert table_cell_attributes(read(selected)) == expected
+    end
+  end
+
   test "tags labeled static controls, table headers, blank pages and the PDF 2.0 grouping roles" do
     png =
       File.read!(
@@ -1062,6 +1120,24 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
              TaggedPdfWriter.finish(draft, [page], [], tagged: true, lang: "en")
 
     assert message =~ "HTML Link structure"
+  end
+
+  defp table_cell_attributes(context) do
+    walk = fn walk, kids ->
+      Enum.flat_map(List.wrap(kids), fn kid ->
+        case Reader.resolve(context.document, kid) do
+          {:ok, %{"S" => {:name, role}, "K" => children} = element} ->
+            cell = if role in ["TH", "TD"], do: [{role, element["A"]}], else: []
+            cell ++ walk.(walk, children)
+
+          _ ->
+            []
+        end
+      end)
+    end
+
+    {:ok, root} = Reader.dictionary(context.document, context.catalog["StructTreeRoot"])
+    walk.(walk, root["K"])
   end
 
   defp read(pdf) do

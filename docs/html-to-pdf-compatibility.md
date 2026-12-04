@@ -346,7 +346,8 @@ subset.
 | Feature | Support |
 | --- | --- |
 | Layout | Automatic/fixed sizing, nested tables, separate/collapsed borders |
-| Spans | `colspan` and `rowspan`; rowspans stop at row-group boundaries |
+| Spans | `colspan` and `rowspan` are supported. Rowspans stop at the row-group boundary, and `rowspan="0"` extends to that boundary. |
+| Tagged cells | PDF cell spans reflect the printed grid. Header cells with `scope="row"` or `scope="col"` carry the corresponding PDF scope. Explicit `headers` references and group scopes are outside the tagged PDF subset. |
 | Empty cells | `empty-cells: show/hide` in separate-border tables; ignored with collapsed borders |
 
 With `width: auto`, tables can take up the available inline width even when a
