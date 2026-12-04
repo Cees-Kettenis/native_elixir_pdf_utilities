@@ -23,12 +23,13 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
   def validate_for_target(document, pages, source_version, target, opts) do
     case {source_version, target} do
       {{2, 0}, {2, 0}} ->
-        validate_annotations(document, pages, &validate_appearance/4, opts)
+        validate_annotations(document, pages, target, &validate_appearance/4, opts)
 
       {source, {1, 7}} ->
         validate_annotations(
           document,
           pages,
+          target,
           fn document, annotation, number, opts ->
             with :ok <- validate_pdf20_entries(document, annotation, number, target, opts) do
               if source == {2, 0},
@@ -43,6 +44,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
         validate_annotations(
           document,
           pages,
+          target,
           fn document, annotation, number, opts ->
             with :ok <- validate_text_encoding(document, annotation, number, target, opts) do
               validate_appearance(document, annotation, number, opts)
@@ -53,11 +55,12 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
     end
   end
 
-  defp validate_annotations(document, pages, validate, opts) do
+  defp validate_annotations(document, pages, target, validate, opts) do
     PdfValidator.with_reader_budget(fn ->
       PdfValidator.with_reference_resolution(opts, fn opts ->
         Enum.reduce_while(pages, :ok, fn {_ref, number, page}, :ok ->
-          with {:ok, annotations} <- PdfValidator.resolve(document, page["Annots"], opts),
+          with :ok <- validate_tabs(document, page, number, target, opts),
+               {:ok, annotations} <- PdfValidator.resolve(document, page["Annots"], opts),
                :ok <-
                  validate_page_annotations(document, annotations || [], number, validate, opts) do
             {:cont, :ok}
@@ -67,6 +70,28 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
         end)
       end)
     end)
+  end
+
+  defp validate_tabs(document, page, number, target, opts) do
+    # ISO 32000-1 Table 30 supports R, C and S in base PDF 1.7.
+    if target == {1, 7} and Map.has_key?(page, "Tabs") do
+      with {:ok, mode} <- PdfValidator.resolve(document, page["Tabs"], opts) do
+        case mode do
+          {:name, order} when order in ["A", "W"] ->
+            PdfVersionValidator.require_version(
+              target,
+              {2, 0},
+              "source page #{number} /Tabs /#{order} in base PDF",
+              opts
+            )
+
+          _ ->
+            :ok
+        end
+      end
+    else
+      :ok
+    end
   end
 
   defp validate_page_annotations(document, annotations, number, validate, opts) do
@@ -92,26 +117,37 @@ defmodule NativeElixirPdfUtilities.Validators.PdfAnnotationValidator do
   end
 
   defp validate_pdf20_entries(document, annotation, number, target, opts) do
-    annotation
-    |> Map.take(@pdf20_annotation_keys)
-    |> Enum.reduce_while(:ok, fn {key, value}, :ok ->
-      case PdfValidator.resolve(document, value, opts) do
-        {:ok, nil} ->
-          {:cont, :ok}
+    # /Path is versioned on these three annotation subtypes. The same key
+    # on a private annotation does not establish a PDF 2.0 dependency.
+    subtype = if Map.has_key?(annotation, "Path"), do: annotation["Subtype"]
 
-        {:ok, _value} ->
-          {:halt,
-           PdfVersionValidator.require_version(
-             target,
-             {2, 0},
-             "source page #{number} annotation /#{key}",
-             opts
-           )}
+    with {:ok, subtype} <- PdfValidator.resolve(document, subtype, opts) do
+      keys =
+        if subtype in [{:name, "Ink"}, {:name, "Polygon"}, {:name, "PolyLine"}],
+          do: ["Path" | @pdf20_annotation_keys],
+          else: @pdf20_annotation_keys
 
-        error ->
-          {:halt, error}
-      end
-    end)
+      annotation
+      |> Map.take(keys)
+      |> Enum.reduce_while(:ok, fn {key, value}, :ok ->
+        case PdfValidator.resolve(document, value, opts) do
+          {:ok, nil} ->
+            {:cont, :ok}
+
+          {:ok, _value} ->
+            {:halt,
+             PdfVersionValidator.require_version(
+               target,
+               {2, 0},
+               "source page #{number} annotation /#{key}",
+               opts
+             )}
+
+          error ->
+            {:halt, error}
+        end
+      end)
+    end
   end
 
   defp validate_text_encoding(document, annotation, number, target, opts) do

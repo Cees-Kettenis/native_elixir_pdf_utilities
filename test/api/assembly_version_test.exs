@@ -464,6 +464,87 @@ defmodule NativeElixirPdfUtilities.AssemblyVersionTest do
              )
   end
 
+  test "tab order follows the retained page and target base version" do
+    for mode <- ~w(A W R C S), entry <- ["/#{mode}", "5 0 R"] do
+      input = pdf(["", "/Tabs #{entry}"], objects: [{5, "/#{mode}"}])
+      assert {:ok, compatible} = Transform.pick_pages(input, [1])
+      assert {:ok, %{pages: [page]}} = Reader.read_validated(compatible)
+      refute Map.has_key?(page.dictionary, "Tabs")
+
+      for {target, result} <- [
+            {1, Transform.pick_pages(input, [2])},
+            {2, Transform.pick_pages(input, [2], pdf_version: 2)}
+          ] do
+        if target == 1 and mode in ["A", "W"] do
+          assert {:error, {:unsupported_pdf_feature, diagnostic}} = result
+          assert diagnostic.stage == :version
+          assert diagnostic.message =~ "source page 2 /Tabs /#{mode}"
+        else
+          assert {:ok, rebuilt} = result
+          assert {:ok, %{document: doc, pages: [page]}} = Reader.read_validated(rebuilt)
+          assert {:ok, {:name, ^mode}} = Reader.resolve(doc, page.dictionary["Tabs"])
+        end
+      end
+    end
+
+    assert {:ok, _} = Merge.merge([pdf(["/Tabs 4 0 R"], objects: [{4, "null"}])])
+    cycle = pdf(["/Tabs 4 0 R"], objects: [{4, "4 0 R"}])
+    assert {:error, {:invalid_pdf_input, %{stage: :resolution}}} = Merge.merge([cycle])
+  end
+
+  test "geometry paths require PDF 2.0 on their owning annotation subtypes" do
+    path = "[[1 1] [2 4 5 6 7 8]]"
+
+    for subtype <- ~w(Ink Polygon PolyLine Other) do
+      fallback = if subtype == "Ink", do: "/InkList [[1 1 7 8]]", else: ""
+
+      annotation =
+        "<< /Subtype 6 0 R /Rect [0 0 10 10] /Path 7 0 R #{fallback} /AP << /N 8 0 R >> >>"
+
+      input =
+        pdf(["/Annots [5 0 R]", ""],
+          objects: [
+            {5, annotation},
+            {6, "/#{subtype}"},
+            {7, path},
+            {8, stream("1 1 m 2 4 5 6 7 8 c S", "/Subtype /Form /BBox [0 0 10 10]")}
+          ]
+        )
+
+      assert {:ok, _} = Transform.pick_pages(input, [2])
+      assert {:ok, retained} = Transform.pick_pages(input, [1], pdf_version: 2)
+      assert {:ok, %{document: doc, pages: [page]}} = Reader.read_validated(retained)
+      [ref] = page.dictionary["Annots"]
+      assert {:ok, annot} = Reader.dictionary(doc, ref)
+      assert {:ok, [[1, 1], [2, 4, 5, 6, 7, 8]]} = Reader.resolve(doc, annot["Path"])
+
+      for result <- [
+            Merge.merge([input]),
+            Split.by_page(input),
+            Transform.rotate_pages(input, 90)
+          ] do
+        if subtype == "Other" do
+          assert {:ok, _} = result
+        else
+          assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: msg}}} = result
+          assert msg =~ "source page 1 annotation /Path"
+        end
+      end
+    end
+
+    for path <- ["", "/Path null", "/Path 5 0 R"] do
+      input =
+        pdf(["/Annots [4 0 R]"],
+          objects: [
+            {4, "<< /Subtype /Ink /Rect [0 0 10 10] /InkList [[1 1 7 8]] #{path} >>"},
+            {5, "null"}
+          ]
+        )
+
+      assert {:ok, _} = Merge.merge([input])
+    end
+  end
+
   test "accepts PDF 1.7 annotation opacity and null PDF 2.0 entries" do
     source =
       pdf(["/Annots [20 0 R]"],
