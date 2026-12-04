@@ -82,16 +82,26 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
   end
 
   @doc "Checks filenames and descriptions of existing embedded files before a PDF 2.0 upgrade."
-  @spec validate_pdf20_upgrade(PdfValidator.document(), map()) ::
+  @spec validate_pdf20_upgrade(PdfValidator.document(), map(), PdfValidator.version() | nil) ::
           :ok | {:error, Diagnostics.detailed_error()}
-  def validate_pdf20_upgrade(document, catalog) do
+  def validate_pdf20_upgrade(document, catalog, version) do
     PdfValidator.with_reference_resolution([missing_reference: :null], fn opts ->
       with {:ok, names} <- PdfValidator.optional_entry(document, catalog, "Names", %{}, opts),
            {:ok, names} <- PdfValidator.dictionary(document, names, opts),
            {:ok, tree} <- PdfValidator.optional_entry(document, names, "EmbeddedFiles", nil, opts),
-           {:ok, entries, _keys} <- name_tree(document, tree) do
-        Enum.reduce_while(entries, :ok, fn {_name, spec}, :ok ->
-          case validate_file_spec_text(document, spec, "/Names /EmbeddedFiles", opts) do
+           {:ok, entries, keys} <- name_tree(document, tree, version) do
+        Enum.reduce_while(entries, :ok, fn {name, spec}, :ok ->
+          checked =
+            with :ok <-
+                   PdfVersionValidator.validate_legacy_text(
+                     document,
+                     {:string, Map.fetch!(keys, name)},
+                     "/Names /EmbeddedFiles key",
+                     opts
+                   ),
+                 do: validate_file_spec_text(document, spec, "/Names /EmbeddedFiles", opts)
+
+          case checked do
             :ok -> {:cont, :ok}
             {:error, _} = failure -> {:halt, failure}
           end
@@ -123,23 +133,21 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
 
   defp inspect_files(context) do
     document = context.document
+    version = get_in(context, [:declaration, :version])
 
     with {:ok, names_value} <-
            PdfValidator.optional_entry(document, context.catalog, "Names", %{}),
          {:ok, names} <- PdfValidator.dictionary(document, names_value),
-         {:ok, entries, keys} <- name_tree(document, Map.get(names, "EmbeddedFiles")),
+         {:ok, entries, keys} <- name_tree(document, Map.get(names, "EmbeddedFiles"), version),
          {:ok, associations} <- associations(context),
          locations = index_locations(associations),
          {:ok, inspected_entries} <- inspect_entries(document, entries, locations) do
       Enum.reduce_while(inspected_entries, {:ok, [], 0}, fn {name, value}, {:ok, files, total} ->
         with {:ok, spec} <- PdfValidator.dictionary(document, value),
-             {:ok, filename_value} <-
-               PdfValidator.optional_entry(document, spec, "UF", Map.get(spec, "F")),
-             {:ok, filename_value} <- PdfValidator.resolve(document, filename_value),
-             {:ok, filename} <- text(filename_value),
+             {:ok, filename} <- filename(document, spec, version),
              {:ok, description_value} <-
                PdfValidator.optional_entry(document, spec, "Desc", {:string, ""}),
-             {:ok, description} <- text(description_value),
+             {:ok, description} <- text(description_value, version),
              {:ok, ef} <- PdfValidator.dictionary(document, Map.get(spec, "EF")),
              {:ok, unicode_stream} <-
                PdfValidator.resolve(document, ef["UF"], missing_reference: :null),
@@ -323,11 +331,11 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
     end
   end
 
-  defp name_tree(document, root) do
+  defp name_tree(document, root, version) do
     if is_nil(root) do
       {:ok, [], %{}}
     else
-      state = %{nodes: 0, seen: MapSet.new(), keys: %{}, entries: []}
+      state = %{nodes: 0, seen: MapSet.new(), keys: %{}, entries: [], version: version}
 
       with {:ok, state} <- collect_node(document, root, 0, state),
            do: {:ok, Enum.reverse(state.entries), state.keys}
@@ -390,7 +398,7 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
       [key, ref | rest] ->
         with true <- map_size(state.keys) < Limits.get(:max_entries),
              :ok <- ResourceBudgetValidator.reserve(:max_work, 1, :limits),
-             {:ok, name} <- text(key),
+             {:ok, name} <- text(key, state.version),
              false <- Map.has_key?(state.keys, name),
              {:ok, ref, _spec} <- PdfValidator.dictionary_with_ref(document, ref) do
           collect_pairs(document, rest, %{
@@ -411,10 +419,29 @@ defmodule NativeElixirPdfUtilities.Validators.AttachmentValidator do
 
   defp invalid_tree, do: error("embedded file name tree requires Names pairs or Kids")
 
-  defp text(value) do
+  @doc "Reads the Unicode filename or the display name of a platform file specification."
+  @spec filename(PdfValidator.document(), map(), PdfValidator.version() | nil) ::
+          {:ok, String.t()} | {:error, Diagnostics.detailed_error()}
+  def filename(document, spec, version) do
+    with {:ok, unicode} <- PdfValidator.resolve(document, spec["UF"]) do
+      if is_nil(unicode) do
+        # /F is a platform byte string. Keep the established display and lookup
+        # convention independently of the PDF version used for text strings.
+        with {:ok, platform} <- PdfValidator.resolve(document, spec["F"]),
+             do: decode_text(platform, &InfoValidator.decode_metadata_text/1)
+      else
+        text(unicode, version)
+      end
+    end
+  end
+
+  defp text(value, version),
+    do: decode_text(value, &InfoValidator.decode_metadata_text(&1, version))
+
+  defp decode_text(value, decode) do
     case value do
       {kind, bytes} when kind in [:string, :hex] ->
-        case InfoValidator.decode_metadata_text(bytes) do
+        case decode.(bytes) do
           :error -> error("attachment text has invalid encoding")
           result -> result
         end

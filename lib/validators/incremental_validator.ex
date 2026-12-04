@@ -199,7 +199,11 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
            :ok <- OutlineValidator.validate_pdf20_upgrade(document, catalog) do
         # Attachment writes retain the existing file specifications when they
         # rebuild the name tree. Newly authored file text uses the target encoding.
-        AttachmentValidator.validate_pdf20_upgrade(context.document, context.catalog)
+        AttachmentValidator.validate_pdf20_upgrade(
+          context.document,
+          context.catalog,
+          context.declaration.version
+        )
       end
     else
       :ok

@@ -27,6 +27,21 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodecTest do
     assert InfoCodec.decode_text(<<0>>, 1) == :error
   end
 
+  test "bounded decoding charges the decoded text under the source version" do
+    marked = <<0xEF, 0xBB, 0xBF, "Report">>
+
+    for {version, expected} <- [{{1, 7}, "ï»¿Report"}, {{2, 0}, "Report"}] do
+      limit = byte_size(expected)
+      assert InfoCodec.decode_text(marked, limit, version) == {:ok, expected}
+      assert InfoCodec.decode_text(marked, limit - 1, version) == :limit_exceeded
+      assert InfoCodec.decode_text(marked, 128, version) == {:ok, expected}
+    end
+
+    invalid_utf8 = <<0xEF, 0xBB, 0xBF, 0xFF>>
+    assert InfoCodec.decode_text(invalid_utf8, 8, {1, 7}) == {:ok, "ï»¿ÿ"}
+    assert InfoCodec.decode_text(invalid_utf8, 8, {2, 0}) == :error
+  end
+
   test "encodes ASCII as literal values and Unicode as UTF-16BE hexadecimal values" do
     assert InfoCodec.encode_text("Title") == {:string, "Title"}
 

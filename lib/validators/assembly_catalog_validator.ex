@@ -7,6 +7,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
   alias NativeElixirPdfUtilities.Validators.{
     AssemblyFormValidator,
     AssociatedFileValidator,
+    AttachmentValidator,
     InfoValidator,
     OutlineValidator,
     PdfTreeValidator,
@@ -268,7 +269,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
       case PdfValidator.resolve(document, value, missing_reference: :null) do
         {:ok, {kind, <<0xEF, 0xBB, 0xBF, _::binary>> = bytes}}
         when kind in [:hex, :string] and version >= {2, 0} and target < {2, 0} ->
-          case InfoValidator.decode_metadata_text(bytes) do
+          case InfoValidator.decode_metadata_text(bytes, version) do
             {:ok, text} -> {:ok, Map.put(acc, key, InfoCodec.encode_text(text))}
             :error -> invalid("/Info /#{key} has invalid UTF-8")
             error -> error
@@ -468,7 +469,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
          {:ok, entries} <- PdfTreeValidator.entries(document, names["EmbeddedFiles"], "Names"),
          {:ok, named} <-
            reduce_pairs(entries, [], fn {key, value}, acc ->
-             with {:ok, tree_name} <- attachment_name({:hex, key}),
+             with {:ok, tree_name} <- attachment_name(key, version),
                   {:ok, entry} <-
                     attachment_entry(document, value, key, tree_name, version, target, opts) do
                {:ok, [entry | acc]}
@@ -487,9 +488,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
 
   defp attachment_entry(document, value, key, name, version, target, opts) do
     with {:ok, reference, spec} <- PdfValidator.dictionary_with_ref(document, value),
-         {:ok, filename} <- PdfValidator.optional_entry(document, spec, "UF", spec["F"]),
-         {:ok, filename} <- PdfValidator.resolve(document, filename),
-         {:ok, filename} <- attachment_name(filename),
+         {:ok, filename} <- AttachmentValidator.filename(document, spec, version),
          :ok <-
            validate_texts(
              document,
@@ -502,21 +501,25 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyCatalogValidator do
              target,
              opts
            ) do
-      {:ok, %{key: key, name: name, source_key: key, filename: filename, value: reference}}
+      {:ok,
+       %{
+         key: key,
+         name: name,
+         source_key: key,
+         source_name: name,
+         filename: filename,
+         value: reference
+       }}
+    else
+      {:error, {:invalid_attachment, _}} -> invalid("embedded file requires a valid filename")
+      failure -> failure
     end
   end
 
-  defp attachment_name(value) do
-    case value do
-      {kind, bytes} when kind in [:hex, :string] ->
-        case InfoValidator.decode_metadata_text(bytes) do
-          {:ok, name} -> {:ok, name}
-          :error -> invalid("embedded file has an invalid filename")
-          error -> error
-        end
-
-      _ ->
-        invalid("embedded file requires a filename")
+  defp attachment_name(bytes, version) do
+    case InfoValidator.decode_metadata_text(bytes, version) do
+      :error -> invalid("embedded file lookup key has invalid text encoding")
+      result -> result
     end
   end
 

@@ -110,17 +110,17 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
           {:ok, info()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_info(context, source \\ :auto) do
     ResourceBudgetValidator.with_budget(fn ->
-      with {:ok, document, dictionary} <- information_dictionary(context) do
+      with {:ok, _document, dictionary} <- information_dictionary(context) do
         cond do
           source == :info ->
-            normalized_info(document, dictionary, nil)
+            normalized_info(context, dictionary, nil)
 
           source == :prefer_xmp or get_in(context, [:declaration, :version]) == {2, 0} ->
             with {:ok, metadata} <- XmpValidator.load(context),
-                 do: normalized_info(document, dictionary, metadata)
+                 do: normalized_info(context, dictionary, metadata)
 
           true ->
-            with {:ok, info} <- normalized_info(document, dictionary, nil),
+            with {:ok, info} <- normalized_info(context, dictionary, nil),
                  do: fill_missing_from_xmp(context, info)
         end
       end
@@ -155,11 +155,13 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     end
   end
 
-  defp normalized_info(document, dictionary, metadata) do
+  defp normalized_info(context, dictionary, metadata) do
+    version = get_in(context, [:declaration, :version])
+
     Enum.reduce_while(@field_keys, {:ok, %{}}, fn {field, key}, {:ok, info} ->
       value =
         case XmpValidator.value(metadata, key) do
-          :absent -> normalized_existing_value(document, dictionary, field, key)
+          :absent -> normalized_existing_value(context.document, dictionary, field, key, version)
           value -> value
         end
 
@@ -177,7 +179,7 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     ResourceBudgetValidator.with_budget(fn ->
       with {:ok, document, dictionary} <- information_dictionary(context),
            {:ok, metadata} <- XmpValidator.load(context),
-           {:ok, _info} <- normalized_info(document, dictionary, nil),
+           {:ok, _info} <- normalized_info(context, dictionary, nil),
            {:ok, piece_info} <-
              PdfValidator.optional_entry(document, context.catalog, "PieceInfo", nil),
            {:ok, legacy} <- PdfValidator.optional_entry(document, document.trailer, "Info", nil),
@@ -292,7 +294,7 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     with {:ok, document, dictionary} <- information_dictionary(context),
          {:ok, _info} <-
            ResourceBudgetValidator.with_budget(fn ->
-             normalized_info(document, dictionary, nil)
+             normalized_info(context, dictionary, nil)
            end),
          true <- is_map(patch) do
       with {:ok, updated} <- prepare_legacy_patch(dictionary, patch),
@@ -356,10 +358,10 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     end
   end
 
-  defp normalized_existing_value(document, dictionary, field, key) do
+  defp normalized_existing_value(document, dictionary, field, key, version) do
     case PdfValidator.optional_entry(document, dictionary, key, nil) do
       {:ok, nil} -> {:ok, nil}
-      {:ok, value} -> decode_existing_value(field, value)
+      {:ok, value} -> decode_existing_value(field, value, version)
       {:error, _reason} -> error(:info, "PDF information field #{field} cannot be resolved")
     end
   end
@@ -367,8 +369,14 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
   @doc "Decodes and charges the UTF-8 bytes retained from one PDF metadata string."
   @spec decode_metadata_text(binary()) ::
           {:ok, String.t()} | :error | {:error, {atom(), Diagnostics.diagnostic()}}
-  def decode_metadata_text(bytes) do
-    case InfoCodec.decode_text(bytes, ResourceBudgetValidator.remaining(:max_decoded_bytes)) do
+  @spec decode_metadata_text(binary(), PdfValidator.version() | nil) ::
+          {:ok, String.t()} | :error | {:error, {atom(), Diagnostics.diagnostic()}}
+  def decode_metadata_text(bytes, version \\ {2, 0}) do
+    case InfoCodec.decode_text(
+           bytes,
+           ResourceBudgetValidator.remaining(:max_decoded_bytes),
+           version
+         ) do
       {:ok, text} ->
         with :ok <- ResourceBudgetValidator.reserve(:max_decoded_bytes, byte_size(text), :limits),
              do: {:ok, text}
@@ -381,16 +389,16 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     end
   end
 
-  defp decode_existing_value(field, value) do
+  defp decode_existing_value(field, value, version) do
     case {field, value} do
       {field, {kind, bytes}} when field in @text_fields and kind in [:string, :hex] ->
-        case decode_metadata_text(bytes) do
+        case decode_metadata_text(bytes, version) do
           :error -> error(:info, "PDF information field #{field} has invalid text encoding")
           result -> result
         end
 
       {field, {kind, bytes}} when field in @date_fields and kind in [:string, :hex] ->
-        with {:ok, date_text} <- decode_metadata_text(bytes),
+        with {:ok, date_text} <- decode_metadata_text(bytes, version),
              {:ok, date_time, _date} <- PdfDateValidator.parse_date(date_text) do
           {:ok, date_time}
         else

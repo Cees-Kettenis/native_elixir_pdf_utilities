@@ -25,7 +25,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
 
             {inputs, _} =
               Enum.map_reduce(indexed, used, fn {input, index}, used ->
-                rename_input(input, index, counts, used)
+                rename_input(input, index, counts, used, target)
               end)
 
             inputs
@@ -64,7 +64,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
     end)
   end
 
-  defp rename_input(input, index, counts, used) do
+  defp rename_input(input, index, counts, used, target) do
     entries = get_in(input, [:catalog_features, :attachments]) || []
 
     collisions =
@@ -93,7 +93,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
           entry =
             if entry.key && counts[{:name, entry.name}] > 1 do
               name = Map.fetch!(changes, entry.name)
-              bytes = renamed_key(entry.key, entry.name, name)
+              bytes = renamed_key(entry.key, entry.name, name, target)
               %{entry | name: name, key: bytes}
             else
               entry
@@ -198,8 +198,7 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
         id = {index, entry.source_key}
 
         if MapSet.member?(fixed, id) do
-          {:ok, name} = InfoCodec.decode_text(entry.source_key)
-          {id, name, entry.source_key}
+          {id, entry.source_name, entry.source_key}
         else
           {id, entry.name, entry.key}
         end
@@ -240,9 +239,9 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyAttachmentValidator do
   # Name-tree keys are byte strings. Keep the author's encoding even when the
   # new name would also be representable in ASCII; readers use these keys to
   # sort the tree and to locate embedded go-to targets.
-  defp renamed_key(bytes, name, replacement) do
+  defp renamed_key(bytes, name, replacement, target) do
     case bytes do
-      <<0xEF, 0xBB, 0xBF, _::binary>> ->
+      <<0xEF, 0xBB, 0xBF, _::binary>> when target == {2, 0} ->
         <<0xEF, 0xBB, 0xBF, replacement::binary>>
 
       <<0xFE, 0xFF, _::binary>> ->

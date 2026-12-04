@@ -1,7 +1,17 @@
 defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
   use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.{Attachments, Forms, HtmlToPdf, Merge, Split, Transform}
+  alias NativeElixirPdfUtilities.{
+    Attachments,
+    Forms,
+    HtmlToPdf,
+    Info,
+    Merge,
+    Outlines,
+    Split,
+    Transform
+  }
+
   alias NativeElixirPdfUtilities.Pdf.Reader
 
   test "retains a shared field's surviving values, appearances, and widget parents" do
@@ -975,6 +985,132 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     assert {:ok, output} = Merge.merge([first, later], pdf_version: 2)
     {doc, _catalog} = opened(output)
     assert {:ok, %{"Title" => {:string, "first"}}} = Reader.resolve(doc, doc.trailer["Info"])
+  end
+
+  test "metadata, outline titles and Unicode filenames follow the effective source version" do
+    marked = "<EFBBBF5265706F7274>"
+
+    for {header, catalog_version, expected} <- [
+          {"1.7", "", "ï»¿Report"},
+          {"1.7", "/Version /2.0", "Report"},
+          {"2.0", "", "Report"}
+        ] do
+      source =
+        pdf([""],
+          version: header,
+          info: "<< /Title #{marked} >>",
+          catalog:
+            "#{catalog_version} /Outlines 23 0 R /Names << /EmbeddedFiles << /Names [#{marked} 20 0 R] >> >>",
+          objects: [
+            {20, "<< /F (platform) /UF #{marked} /Desc #{marked} /EF << /F 21 0 R >> >>"},
+            {21, stream("payload", "/Type /EmbeddedFile")},
+            {23, "<< /Type /Outlines /First 24 0 R /Last 24 0 R /Count 1 >>"},
+            {24, "<< /Parent 23 0 R /Title #{marked} /Dest [3 0 R /Fit] >>"}
+          ]
+        )
+
+      assert {:ok, %{title: ^expected}} = Info.get(source)
+      assert {:ok, updated} = Info.put(source, %{author: "Editor"})
+      assert {:ok, %{title: ^expected, author: "Editor"}} = Info.get(updated)
+      assert {:ok, [%{title: ^expected}]} = Outlines.get(updated)
+
+      assert {:ok, [%{filename: ^expected, description: ^expected}]} = Attachments.list(updated)
+      assert {:ok, "payload"} = Attachments.extract(updated, expected)
+    end
+  end
+
+  test "assembly validates attachment lookup keys under their effective encoding" do
+    for {version, target} <- [{"1.7", 1}, {"2.0", 2}] do
+      source =
+        pdf([""],
+          version: version,
+          catalog: "/Names << /EmbeddedFiles << /Names [<EFBBBFFF> 20 0 R] >> >>",
+          objects: [
+            {20, "<< /F (report.txt) /EF << /F 21 0 R >> >>"},
+            {21, stream("payload", "/Type /EmbeddedFile")}
+          ]
+        )
+
+      case target do
+        1 ->
+          assert {:ok, output} = Merge.merge([source], pdf_version: target)
+          assert attachment_key_contents(output) == %{<<0xEF, 0xBB, 0xBF, 0xFF>> => "payload"}
+          assert {:ok, "payload"} = Attachments.extract(output, "report.txt")
+
+        2 ->
+          assert {:error, {:invalid_pdf_input, %{stage: :document_structure, message: message}}} =
+                   Merge.merge([source], pdf_version: target)
+
+          assert message =~ "lookup key has invalid text encoding"
+      end
+    end
+  end
+
+  test "legacy lookup keys retain their prefix when merging distinct and colliding filenames" do
+    make = fn key, payload ->
+      pdf([""],
+        catalog: "/Names << /EmbeddedFiles << /Names [#{key} 20 0 R] >> >>",
+        objects: [
+          {20, "<< /UF #{key} /F (sample.txt) /EF << /F 21 0 R >> >>"},
+          {21, stream(payload, "/Type /EmbeddedFile")}
+        ]
+      )
+    end
+
+    bytes = <<0xEF, 0xBB, 0xBF, "sample.txt">>
+    marked = make.("<#{Base.encode16(bytes)}>", "first")
+    plain = make.("(sample.txt)", "second")
+    assert {:ok, distinct} = Merge.merge([marked, plain])
+    assert {:ok, "first"} = Attachments.extract(distinct, "ï»¿sample.txt")
+    assert {:ok, "second"} = Attachments.extract(distinct, "sample.txt")
+
+    assert {:ok, repeated} = Merge.merge([marked, marked])
+
+    for index <- 1..2 do
+      assert attachment_key_contents(repeated)[<<0xEF, 0xBB, 0xBF, "sample_#{index}.txt">>] ==
+               "first"
+
+      assert {:ok, "first"} = Attachments.extract(repeated, "ï»¿sample_#{index}.txt")
+    end
+  end
+
+  test "platform filenames retain display lookup and source bytes after page selection" do
+    source =
+      pdf([""],
+        catalog: "/Names << /EmbeddedFiles << /Names [(key) 20 0 R] >> >>",
+        objects: [
+          {20, "<< /UF null /F 22 0 R /EF << /F 21 0 R >> >>"},
+          {21, stream("payload", "/Type /EmbeddedFile")},
+          {22, "<636166E92E747874>"}
+        ]
+      )
+
+    assert {:ok, selected} = Transform.pick_pages(source, [1])
+
+    for output <- [source, selected] do
+      assert {:ok, [%{filename: "café.txt"}]} = Attachments.list(output)
+      assert {:ok, "payload"} = Attachments.extract(output, "café.txt")
+      {document, catalog} = opened(output)
+      [_, spec] = catalog["Names"]["EmbeddedFiles"]["Names"]
+      assert {:ok, %{"F" => platform}} = Reader.resolve(document, spec)
+      assert {:ok, {:hex, <<"caf", 0xE9, ".txt">>}} = Reader.resolve(document, platform)
+    end
+  end
+
+  test "an incremental upgrade diagnoses a legacy attachment lookup key that would change meaning" do
+    source =
+      pdf([""],
+        catalog: "/Names << /EmbeddedFiles << /Names [<EFBBBF78> 20 0 R] >> >>",
+        objects: [
+          {20, "<< /F (x) /EF << /F 21 0 R >> >>"},
+          {21, stream("payload", "/Type /EmbeddedFile")}
+        ]
+      )
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+             Info.put(source, %{author: "Editor"}, pdf_version: 2)
+
+    assert message =~ "/Names /EmbeddedFiles key"
   end
 
   test "attachment keys are compared by the public filename lookup's decoded identity" do

@@ -113,7 +113,13 @@ defmodule NativeElixirPdfUtilities.Validators.OutlineValidator do
                      page_lookup,
                      named_destinations,
                      1,
-                     %{items: 0, title_bytes: 0, seen: %{}, layer_groups: layer_groups},
+                     %{
+                       items: 0,
+                       title_bytes: 0,
+                       seen: %{},
+                       layer_groups: layer_groups,
+                       version: get_in(context, [:declaration, :version])
+                     },
                      []
                    ) do
               {:ok, items}
@@ -519,7 +525,7 @@ defmodule NativeElixirPdfUtilities.Validators.OutlineValidator do
   defp decode_title(document, value, budget) do
     with {:ok, value} <- PdfValidator.resolve(document, value),
          {kind, bytes} when kind in [:string, :hex] and is_binary(bytes) <- value,
-         {:ok, title} <- decode_title_text(bytes) do
+         {:ok, title} <- decode_title_text(bytes, budget.version) do
       normalize_title(title, budget)
     else
       {:error, {:resource_limit_exceeded, _diagnostic}} = error -> error
@@ -527,8 +533,8 @@ defmodule NativeElixirPdfUtilities.Validators.OutlineValidator do
     end
   end
 
-  defp decode_title_text(bytes) do
-    case InfoValidator.decode_metadata_text(bytes) do
+  defp decode_title_text(bytes, version) do
+    case InfoValidator.decode_metadata_text(bytes, version) do
       {:error, {:resource_limit_exceeded, _diagnostic}} = error ->
         # When other reads already used bytes, the shared allowance is the
         # first bound we hit. Decoding further just to classify it locally
