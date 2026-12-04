@@ -44,6 +44,10 @@ defmodule NativeElixirPdfUtilities.DocumentProtectionTest do
       for password <- ["reader", "owner"] do
         assert {:ok, ^version} = Info.version(pdf, password: password)
         assert {:ok, %{title: "Protected title"}} = Info.get(pdf, password: password)
+
+        assert {:ok, %{title: "Protected title"}} =
+                 Info.get(pdf, password: password, source: :prefer_xmp)
+
         assert {:ok, "Independent protected text"} = Text.extract(pdf, password: password)
         assert {:ok, %{objects: _}} = Reader.read(pdf, password: password)
         assert {:ok, validated} = Reader.read_validated(pdf, password: password)

@@ -3,8 +3,8 @@ defmodule NativeElixirPdfUtilities.Info do
   Reads PDF document information and page geometry and updates common metadata.
 
   Information updates append an incremental revision. The existing PDF bytes
-  and unspecified metadata remain available. Common properties are read from
-  document-level XMP with a per-field fallback to the Info dictionary.
+  and unspecified metadata remain available. Metadata reads select the preferred store for each
+  field using the effective PDF version.
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
@@ -15,7 +15,7 @@ defmodule NativeElixirPdfUtilities.Info do
   alias NativeElixirPdfUtilities.Validators.IncrementalValidator
   alias NativeElixirPdfUtilities.Validators.{PdfVersionValidator, ProtectionValidator}
 
-  @typedoc "Common fields from the active PDF information dictionary."
+  @typedoc "Common document metadata fields."
   @type info :: InfoValidator.info()
 
   @typedoc """
@@ -32,8 +32,10 @@ defmodule NativeElixirPdfUtilities.Info do
           | Reader.error_reason()
 
   @doc """
-  Returns common fields from XMP, falling back to the active PDF information
-  dictionary for fields absent from XMP.
+  Returns common metadata fields. PDF 1.x prefers the active Info dictionary
+  and PDF 2.0 prefers document-level XMP. Each uses the other store for missing
+  fields. Pass `source: :info` to read only the dictionary, or
+  `source: :prefer_xmp` to prefer XMP for any version.
 
   Missing fields are returned as `nil`. PDF dates are validated and converted
   to `NaiveDateTime`; timezone suffixes are validated while the written
@@ -43,9 +45,11 @@ defmodule NativeElixirPdfUtilities.Info do
           {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def get(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :get_info, fn ->
-      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:get_info),
+      with {:ok, opts} <- InfoValidator.read_options(opts) |> own_error(:get_info),
            {:ok, context} <- read_context(pdf, :get_info, opts[:password]),
-           {:ok, info} <- InfoValidator.prepare_info(context) |> own_error(:get_info) do
+           {:ok, info} <-
+             InfoValidator.prepare_info(context, Keyword.get(opts, :source, :auto))
+             |> own_error(:get_info) do
         {:ok, info}
       end
     end)

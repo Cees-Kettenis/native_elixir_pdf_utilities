@@ -28,9 +28,17 @@ does not certify that every document feature conforms to that version.
 | `:title`, `:author`, `:subject`, `:keywords`, `:producer` | String or `nil` |
 | `:creation_date`, `:modification_date` | `NaiveDateTime` or `nil` |
 
-Each field uses the document-level XMP property when present and falls back to
-the active `/Info` dictionary when absent. Dates retain the document's
-wall-clock time after validation of the timezone suffix.
+The effective PDF version determines which store wins when a field appears in
+both. PDF 1.x prefers the active `/Info` dictionary and uses document-level XMP
+for missing fields. PDF 2.0 prefers XMP and uses `/Info` for missing fields.
+An empty string counts as a value. Dates retain the document's wall-clock time
+after validation of the timezone suffix.
+
+Pass `source: :info` for the v1.2 dictionary-only behavior, or
+`source: :prefer_xmp` for XMP-first reads on any version. When PDF 1.x supplies
+a common field in `/Info`, malformed optional XMP leaves the available fields
+readable. XMP-first reads and XMP-only documents report malformed XMP.
+Resource limits apply whenever the selected mode reads a store.
 
 ## Updating information
 

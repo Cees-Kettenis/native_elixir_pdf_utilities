@@ -16,6 +16,7 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
   alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
   alias NativeElixirPdfUtilities.Validators.CollectionValidator
 
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
   alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
   alias NativeElixirPdfUtilities.Validators.XmpValidator
 
@@ -86,18 +87,72 @@ defmodule NativeElixirPdfUtilities.Validators.InfoValidator do
     end
   end
 
+  @doc false
+  @spec read_options(term()) :: {:ok, keyword()} | {:error, Diagnostics.detailed_error()}
+  def read_options(opts) do
+    if Keyword.keyword?(opts) and
+         Keyword.get_values(opts, :source) in [[], [:auto], [:info], [:prefer_xmp]] do
+      with {:ok, _} <- ProtectionValidator.input_options(Keyword.delete(opts, :source)),
+           do: {:ok, opts}
+    else
+      Diagnostics.error(
+        :options,
+        :invalid_options,
+        "expected an optional password and a metadata source of :auto, :info or :prefer_xmp"
+      )
+    end
+  end
+
   @doc """
-  Reads and validates the common fields in a shared PDF context.
+  Reads common fields using the effective PDF version or an explicit metadata source.
   """
-  @spec prepare_info(PdfValidator.context()) ::
+  @spec prepare_info(PdfValidator.context(), :auto | :info | :prefer_xmp) ::
           {:ok, info()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_info(context) do
+  def prepare_info(context, source \\ :auto) do
     ResourceBudgetValidator.with_budget(fn ->
-      with {:ok, document, dictionary} <- information_dictionary(context),
-           {:ok, metadata} <- XmpValidator.load(context) do
-        normalized_info(document, dictionary, metadata)
+      with {:ok, document, dictionary} <- information_dictionary(context) do
+        cond do
+          source == :info ->
+            normalized_info(document, dictionary, nil)
+
+          source == :prefer_xmp or get_in(context, [:declaration, :version]) == {2, 0} ->
+            with {:ok, metadata} <- XmpValidator.load(context),
+                 do: normalized_info(document, dictionary, metadata)
+
+          true ->
+            with {:ok, info} <- normalized_info(document, dictionary, nil),
+                 do: fill_missing_from_xmp(context, info)
+        end
       end
     end)
+  end
+
+  defp fill_missing_from_xmp(context, info) do
+    missing = Enum.filter(@field_keys, fn {field, _} -> is_nil(info[field]) end)
+
+    if missing == [] do
+      {:ok, info}
+    else
+      optional = length(missing) < map_size(@field_keys)
+
+      case XmpValidator.load(context) do
+        {:ok, metadata} ->
+          Enum.reduce_while(missing, {:ok, info}, fn {field, key}, {:ok, info} ->
+            case XmpValidator.value(metadata, key) do
+              :absent -> {:cont, {:ok, info}}
+              {:ok, value} -> {:cont, {:ok, Map.put(info, field, value)}}
+              {:error, {:invalid_pdf_input, _}} when optional -> {:cont, {:ok, info}}
+              failure -> {:halt, failure}
+            end
+          end)
+
+        {:error, {:invalid_pdf_input, _}} when optional ->
+          {:ok, info}
+
+        failure ->
+          failure
+      end
+    end
   end
 
   defp normalized_info(document, dictionary, metadata) do

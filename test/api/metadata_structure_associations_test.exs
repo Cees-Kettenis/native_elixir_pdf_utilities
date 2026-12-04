@@ -44,7 +44,7 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
               author: "First",
               keywords: "",
               creation_date: ~N[2025-06-01 00:00:00]
-            }} = Info.get(pdf)
+            }} = Info.get(pdf, source: :prefer_xmp)
 
     assert {:ok, edited} =
              Info.put(pdf, %{title: "Updated & ready", author: "New author", subject: nil})
@@ -76,6 +76,107 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
     refute Map.has_key?(dictionary, "Title")
   end
 
+  test "reads each field from the source preferred by the effective version" do
+    xml =
+      ~s(<RDF xmlns="#{@rdf}" xmlns:d="#{@dc}"><Description d:title="XMP" d:creator="Creator" d:description="Summary"/></RDF>)
+
+    legacy = "<< /Title (Info) /Keywords (Keywords) /Subject () >>"
+
+    for {header, catalog, title, subject} <- [
+          {"1.4", "", "Info", ""},
+          {"1.7", "", "Info", ""},
+          {"1.7", "/Version /2.0", "XMP", "Summary"},
+          {"2.0", "", "XMP", "Summary"}
+        ] do
+      source =
+        pdf(
+          version: header,
+          catalog: "/Metadata 5 0 R #{catalog}",
+          trailer: "/Info 6 0 R",
+          objects: [stream(xml), legacy]
+        )
+
+      assert {:ok, %{title: ^title, subject: ^subject, author: "Creator", keywords: "Keywords"}} =
+               Info.get(source)
+
+      assert {:ok, %{title: "Info", subject: "", author: nil}} = Info.get(source, source: :info)
+
+      assert {:ok, %{title: "XMP", subject: "Summary", keywords: "Keywords"}} =
+               Info.get(source, source: :prefer_xmp)
+    end
+
+    for opts <- [
+          [source: nil],
+          [source: :typo],
+          [source: :info, source: :info],
+          [extra: true],
+          :info
+        ] do
+      assert {:error, {:invalid_options, %{stage: :options, operation: :get_info}}} =
+               Info.get(<<>>, opts)
+    end
+  end
+
+  test "optional XMP errors preserve available legacy fields and strict reads report them" do
+    for xml <- [
+          "<RDF",
+          ~s(<RDF xmlns="#{@rdf}" xmlns:xmp="#{@xmp}"><Description xmp:CreateDate="bad"/></RDF>)
+        ] do
+      for version <- ["1.7", "2.0"] do
+        source =
+          pdf(
+            version: version,
+            catalog: "/Metadata 5 0 R",
+            trailer: "/Info 6 0 R",
+            objects: [stream(xml), "<< /Title (Info) >>"]
+          )
+
+        assert {:ok, %{title: "Info", creation_date: nil}} = Info.get(source, source: :info)
+
+        assert {:error, {:invalid_pdf_input, %{stage: :metadata}}} =
+                 Info.get(source, source: :prefer_xmp)
+
+        if version == "1.7" do
+          assert {:ok, %{title: "Info", creation_date: nil}} = Info.get(source)
+        else
+          assert {:error, {:invalid_pdf_input, %{stage: :metadata}}} = Info.get(source)
+        end
+      end
+    end
+  end
+
+  test "consults XMP only for missing legacy fields and preserves resource failures" do
+    xml =
+      "<RDF xmlns='#{@rdf}'><Description>" <>
+        String.duplicate("<n>", Limits.get(:max_depth)) <>
+        String.duplicate("</n>", Limits.get(:max_depth)) <> "</Description></RDF>"
+
+    partial = "/Title (Info)"
+
+    complete =
+      partial <>
+        " /Subject () /Author () /Producer () /Keywords () /CreationDate (D:2024) /ModDate (D:2024)"
+
+    for {fields, expected} <- [{partial, :limited}, {complete, :ok}] do
+      source =
+        pdf(
+          catalog: "/Metadata 5 0 R",
+          trailer: "/Info 6 0 R",
+          objects: [stream(xml), "<< #{fields} >>"]
+        )
+
+      assert {:ok, %{title: "Info"}} = Info.get(source, source: :info)
+
+      case expected do
+        :limited ->
+          assert {:error, {:resource_limit_exceeded, %{operation: :get_info}}} = Info.get(source)
+
+        :ok ->
+          assert {:ok, %{title: "Info", author: ""}} = Info.get(source)
+      end
+    end
+  end
+
   test "reads and patches XMP descriptions that identify the document" do
     subject = "urn:uuid:3879cc1e-ab46-4a2e-9173-41b77568c88c"
 
@@ -95,7 +196,7 @@ defmodule NativeElixirPdfUtilities.MetadataStructureAssociationsTest do
       )
 
     assert {:ok, %{title: "Original XMP", creation_date: ~N[2025-01-01 00:00:00]}} =
-             Info.get(source)
+             Info.get(source, source: :prefer_xmp)
 
     for version <- [1, 2] do
       assert {:ok, edited} =
