@@ -363,7 +363,14 @@ defmodule NativeElixirPdfUtilities.Validators.AssemblyValidator do
        ) do
     selected_refs = Map.new(selected_pages, &{&1.ref, true})
 
-    links = %{selected: selected_refs, pages: all_page_refs, actions: %{}, annotations: %{}}
+    links = %{
+      selected: selected_refs,
+      pages: all_page_refs,
+      actions: %{},
+      annotations: %{},
+      catalog: catalog,
+      names: nil
+    }
 
     selected_pages
     |> Enum.with_index(1)

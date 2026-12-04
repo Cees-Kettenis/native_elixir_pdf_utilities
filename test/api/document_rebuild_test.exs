@@ -37,6 +37,144 @@ defmodule NativeElixirPdfUtilities.DocumentRebuildTest do
     assert {:ok, []} = Forms.fields(cover)
   end
 
+  test "widget activation and additional actions follow their source destinations through assembly" do
+    for target <- [1, 2], additional <- ["26 0 R", "<< /U 24 0 R /Fo 25 0 R >>"] do
+      source =
+        pdf(["/Annots [21 0 R 22 0 R 23 0 R]", ""],
+          catalog:
+            "/Names << /Dests << /Names [(Details) [4 0 R /FitH 42]] >> >> /AcroForm << /Fields [20 0 R] >> /URI << /Base (https://example.org/) >>",
+          objects: [
+            {20, "<< /FT /Btn /Ff 65536 /T (Go) /Kids [21 0 R 22 0 R] >>"},
+            {21,
+             "<< /Subtype /Widget /Rect [1 1 40 20] /P 3 0 R /Parent 20 0 R /A 24 0 R /AA #{additional} /AP << /N 27 0 R >> >>"},
+            {22,
+             "<< /Subtype /Widget /Rect [1 22 40 41] /P 3 0 R /Parent 20 0 R /AA #{additional} /AP << /N 27 0 R >> >>"},
+            {23, "<< /Subtype /Link /Rect [1 42 40 61] /Dest (Details) >>"},
+            {24, "<< /S /GoTo /D (Details) >>"},
+            {25,
+             "<< /S /URI /URI (guide) /Next [24 0 R << /S /GoToR /F (other.pdf) /D (Details) >>] >>"},
+            {26, "<< /U 24 0 R /Fo 25 0 R >>"},
+            {27, appearance()}
+          ]
+        )
+
+      opts = [pdf_version: target]
+      assert {:ok, merged} = Merge.merge([source, source], opts)
+      assert {:ok, [%{name: "Go_1"}, %{name: "Go_2"}]} = Forms.fields(merged)
+      assert {:ok, reordered} = Transform.pick_pages(merged, [4, 3, 1, 2], opts)
+      assert {:ok, [single, _]} = Split.by_page(source, opts)
+
+      for {output, owner, destination} <- [
+            {merged, 1, 2},
+            {merged, 3, 4},
+            {reordered, 2, 1},
+            {reordered, 3, 4},
+            {single, 1, nil}
+          ] do
+        {doc, _catalog} = opened(output)
+        [first, second | links] = page_dictionary(doc, Enum.at(doc.pages, owner - 1))["Annots"]
+        assert {:ok, widget} = Reader.dictionary(doc, first)
+        assert {:ok, other} = Reader.dictionary(doc, second)
+        if destination, do: assert(widget["AA"] == other["AA"])
+        assert widget["AP"] == other["AP"]
+        assert {:ok, %{"Kids" => [^first, ^second]}} = Reader.dictionary(doc, widget["Parent"])
+        assert {:ok, events} = Reader.dictionary(doc, widget["AA"])
+        assert {:ok, focus} = Reader.dictionary(doc, events["Fo"])
+        assert focus["URI"] == {:string, "https://example.org/guide"}
+
+        remote = %{
+          "S" => {:name, "GoToR"},
+          "F" => {:string, "other.pdf"},
+          "D" => {:string, "Details"}
+        }
+
+        if destination do
+          expected = [{:ref, Enum.at(doc.pages, destination - 1).ref}, {:name, "FitH"}, 42]
+          [link] = links
+          assert {:ok, %{"Dest" => ^expected}} = Reader.dictionary(doc, link)
+          assert widget["A"] == events["U"]
+          assert {:ok, %{"D" => ^expected}} = Reader.dictionary(doc, events["U"])
+          assert focus["Next"] == [widget["A"], remote]
+        else
+          assert links == []
+          refute Map.has_key?(widget, "A")
+          refute Map.has_key?(events, "U")
+          assert focus["Next"] == [remote]
+        end
+      end
+    end
+  end
+
+  test "removing a widget activation keeps its suppressed mouse-up action inactive" do
+    events = "<< /U << /S /GoTo /D [3 0 R /Fit] >> /Fo << /S /Named /N /FirstPage >> >>"
+
+    for additional <- [events, "24 0 R"], order <- ["20 0 R 21 0 R", "21 0 R 20 0 R"] do
+      make_widget = fn name, primary ->
+        "<< /Subtype /Widget /FT /Btn /Ff 65536 /T (#{name}) /P 3 0 R /Rect [0 0 40 20] /AP << /N 22 0 R >> /AA #{additional} #{primary} >>"
+      end
+
+      source =
+        pdf(["/Annots [#{order}]", ""],
+          catalog: "/AcroForm << /Fields [20 0 R 21 0 R] >>",
+          objects: [
+            {20, make_widget.("Primary", "/A << /S /GoTo /D [4 0 R /Fit] >>")},
+            {21, make_widget.("MouseUp", "")},
+            {22, appearance()},
+            {24, events}
+          ]
+        )
+
+      for target <- [1, 2], selection <- [[1], [2, 1]] do
+        assert {:ok, output} = Transform.pick_pages(source, selection, pdf_version: target)
+        {doc, catalog} = opened(output)
+
+        assert {:ok, %{"Fields" => [primary, fallback]}} =
+                 Reader.dictionary(doc, catalog["AcroForm"])
+
+        assert {:ok, primary} = Reader.dictionary(doc, primary)
+        assert {:ok, fallback} = Reader.dictionary(doc, fallback)
+        assert {:ok, primary_events} = Reader.dictionary(doc, primary["AA"])
+        assert {:ok, events} = Reader.dictionary(doc, fallback["AA"])
+        assert events["U"]["D"] == [{:ref, List.last(doc.pages).ref}, {:name, "Fit"}]
+        assert events["Fo"] == %{"S" => {:name, "Named"}, "N" => {:name, "FirstPage"}}
+        assert primary_events["Fo"] == events["Fo"]
+
+        if selection == [1] do
+          refute Map.has_key?(primary, "A")
+          refute Map.has_key?(primary_events, "U")
+        else
+          assert primary["A"]["D"] == [{:ref, hd(doc.pages).ref}, {:name, "Fit"}]
+          assert primary_events["U"] == events["U"]
+        end
+      end
+    end
+  end
+
+  test "widget additional actions accept PDF null and diagnose a non-dictionary" do
+    for {entry, valid?} <- [{"null", true}, {"[]", false}] do
+      source =
+        pdf(["/Annots [20 0 R]"],
+          catalog: "/AcroForm << /Fields [20 0 R] >>",
+          objects: [
+            {20,
+             "<< /Subtype /Widget /FT /Btn /Ff 65536 /T (Go) /Rect [0 0 40 20] /P 3 0 R /AA 21 0 R /AP << /N 22 0 R >> >>"},
+            {21, entry},
+            {22, appearance()}
+          ]
+        )
+
+      if valid? do
+        assert {:ok, output} = Transform.pick_pages(source, [1])
+        assert {:ok, [%{name: "Go"}]} = Forms.fields(output)
+      else
+        assert {:error, {:invalid_pdf_input, %{stage: :annotations, message: message}}} =
+                 Transform.pick_pages(source, [1])
+
+        assert message =~ "widget /AA"
+      end
+    end
+  end
+
   test "two copies of a five-page form keep separate field values and repeated widgets" do
     assert {:ok, source} = Merge.merge([shared_form(), pdf(["", "", ""])])
     assert {:ok, merged} = Merge.merge([source, source])
