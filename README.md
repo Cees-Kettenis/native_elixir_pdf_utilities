@@ -20,9 +20,6 @@ Beyond rendering, it merges, transforms, splits, and stamps PDFs, fills forms,
 embeds attachments, extracts embedded text, and reads and updates metadata and
 bookmarks.
 
-**[Try the live demo](https://pdf-demo.curious-code.fyi/)** to render HTML to PDF,
-merge PDFs, or fill a PDF form.
-
 Document operations have configurable limits for untrusted inputs, including a
 five-minute deadline and a 1 GiB observed BEAM worker-memory allowance by default.
 Applications control concurrency. For services that render untrusted SVGs, see
