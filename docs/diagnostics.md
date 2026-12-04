@@ -43,8 +43,8 @@ Operation labels can differ from function names, such as `:stamp_text` or `:read
 | `:invalid_options`                                         | Option names, types, and accepted values in the task guide               |
 | `:invalid_html`, `:unsupported_html`, `:invalid_css`   | The source location and [supported HTML/CSS](html-to-pdf-compatibility.md) |
 | `:invalid_pdf_input`                                       | Whether the input is a complete, readable PDF                            |
-| `:encrypted_pdf`                                           | Supply an unencrypted PDF; decryption is not supported                   |
-| `:unsupported_pdf_feature`, `:unsupported_text_encoding` | The relevant operation's supported inputs                                |
+| `:encrypted_pdf`                                           | Pass a valid user or owner password with `password:`. Omitting it tries the empty user password.                   |
+| `:unsupported_pdf_feature`, `:unsupported_text_encoding` | Check the operation’s supported inputs. An unsupported security handler or protected write can return `:unsupported_pdf_feature`. See [document protection](pdf-reader.md#document-protection).                                |
 | `:resource_limit_exceeded`                                 | Document size/complexity and your [configured limits](resource-limits.md)  |
 
 ## Forms and attachments

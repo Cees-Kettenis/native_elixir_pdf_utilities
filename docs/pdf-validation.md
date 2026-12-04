@@ -30,8 +30,8 @@ intend to use and handle its result.
 | Problem | Result |
 | --- | --- |
 | Missing or malformed document structure | `:invalid_pdf_input` |
-| Encrypted content | `:encrypted_pdf` |
-| A feature the operation cannot process | `:unsupported_pdf_feature` |
+| Encrypted PDF that cannot be opened with the supplied or default password | `:encrypted_pdf` |
+| A feature the operation cannot process, including an unsupported security handler when a password is supplied | `:unsupported_pdf_feature` |
 | Input or processing limits exceeded | `:resource_limit_exceeded` |
 
 Failures include a [diagnostic](diagnostics.md) explaining the problem. The
