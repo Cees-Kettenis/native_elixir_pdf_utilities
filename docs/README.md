@@ -16,6 +16,7 @@ Choose the task you want to perform.
 | Inspect, fill, or flatten form fields | [PDF forms](pdf-forms.md) |
 | Add or edit notes, replies, and highlights | [PDF annotations](pdf-annotations.md) |
 | Embed files or list attachments | [PDF attachments](pdf-attachments.md) |
+| Choose a PDF output version or check feature support | [PDF version support](pdf-validation.md#pdf-version-support) |
 | Check whether a PDF can be read | [PDF validation](pdf-validation.md) |
 | Use image assets and handle image failures | [Image processing](image-processing.md) |
 | Handle an error | [Diagnostics](diagnostics.md) |
