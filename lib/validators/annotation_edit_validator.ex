@@ -8,6 +8,8 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
     CollectionValidator,
     IncrementalValidator,
     PdfAnnotationValidator,
+    TaggedEditValidator,
+    TaggedStructureValidator,
     PdfValidator
   }
 
@@ -52,6 +54,7 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
            {:ok, entries} <- page_annotations(context, page),
            :ok <- reply_parent(type, input[:reply_to], entries),
            {:ok, fields} <- validate_fields(type, input),
+           :ok <- appearance_font(context, type, fields, true),
            :ok <- IncrementalValidator.validate_object_capacity(context, 2) do
         id = context.document.trailer["Size"]
         reference = {:ref, {id, 0}}
@@ -63,12 +66,34 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
           |> apply_patch(fields)
           |> Map.put("AP", %{"N" => {:ref, {id + 1, 0}}})
 
-        {:ok,
-         [
-           {id, 0, {:value, dictionary}},
-           appearance_object(id + 1, type, fields),
-           object(page.ref, Map.put(page.dictionary, "Annots", entries ++ [reference]))
-         ]}
+        description = fields.contents || fields.name
+
+        with {:ok, {tags, structure}} <-
+               TaggedEditValidator.prepare(
+                 context,
+                 [page],
+                 {:annotation, reference, description},
+                 id + 2
+               ),
+             {:ok, page_dict} <-
+               tagged_tab_order(context, page.dictionary, entries, tags[page.ref]) do
+          dictionary =
+            case tags[page.ref] do
+              nil ->
+                dictionary
+
+              %{key: key} ->
+                dictionary |> Map.put("StructParent", key) |> put_text("Contents", description)
+            end
+
+          {:ok,
+           [
+             {id, 0, {:value, dictionary}},
+             appearance_object(id + 1, type, fields),
+             object(page.ref, Map.put(page_dict, "Annots", entries ++ [reference]))
+             | structure
+           ]}
+        end
       end
     end)
   end
@@ -85,17 +110,56 @@ defmodule NativeElixirPdfUtilities.Validators.AnnotationEditValidator do
            {:ok, original} <- inspect_fields(context, dictionary, type),
            {:ok, regenerate?} <- regenerate?(context, number, dictionary, patch),
            {:ok, fields} <- update_fields(type, original, patch, regenerate?) do
-        dictionary =
+        patch =
+          if type == :stamp and dictionary["StructParent"] != nil and
+               Map.has_key?(patch, :name) and not Map.has_key?(patch, :contents) and
+               original.contents == original.name do
+            Map.put(patch, :contents, fields.name)
+          else
+            patch
+          end
+
+        edited =
           if regenerate? do
             keys = Enum.uniq(Map.keys(patch) ++ [:rect, :name, :quad_points])
-            apply_patch(dictionary, Map.take(fields, keys))
+
+            apply_patch(
+              dictionary,
+              Map.take(fields, keys) |> Map.merge(Map.take(patch, [:contents]))
+            )
           else
             apply_patch(dictionary, patch)
           end
 
-        revise(context, reference, dictionary, type, fields, regenerate?)
+        with :ok <- appearance_font(context, type, fields, regenerate?),
+             {:ok, tags} <-
+               TaggedEditValidator.update_annotation(context, reference, dictionary, edited),
+             {:ok, objects} <- revise(context, reference, edited, type, fields, regenerate?) do
+          {:ok, objects ++ tags}
+        end
       end
     end)
+  end
+
+  defp tagged_tab_order(context, page, entries, tag) do
+    cond do
+      is_nil(tag) ->
+        {:ok, page}
+
+      entries == [] ->
+        {:ok, Map.put(page, "Tabs", {:name, "S"})}
+
+      true ->
+        with {:ok, tabs} <- PdfValidator.optional_entry(context.document, page, "Tabs", nil),
+             :ok <- TaggedStructureValidator.allow_annotation_tabs(context, tabs),
+             do: {:ok, page}
+    end
+  end
+
+  defp appearance_font(context, type, fields, regenerate?) do
+    if regenerate? and type == :stamp and fields.color != [],
+      do: TaggedStructureValidator.allow_standard_annotation_font(context),
+      else: :ok
   end
 
   defp edit_reference(reference) do

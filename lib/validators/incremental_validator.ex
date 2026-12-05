@@ -13,7 +13,8 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     PdfAnnotationValidator,
     PdfValidator,
     PdfVersionValidator,
-    RetainedTextValidator
+    RetainedTextValidator,
+    TaggedStructureValidator
   }
 
   @type request :: PdfVersionValidator.target() | nil
@@ -148,7 +149,7 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
              Enum.with_index(context.pages, fn page, index ->
                {page.ref, index + 1, Map.get(changes, page.ref, %{value: page.dictionary}).value}
              end),
-           :ok <- validate_upgrade_text(context, document, catalog),
+           :ok <- validate_upgrade(context, document, catalog),
            {:ok, {objects, document}} <-
              if(source != target and catalog["AcroForm"] != nil,
                do: prepare_form_upgrade(context, catalog, document, objects, source),
@@ -194,9 +195,17 @@ defmodule NativeElixirPdfUtilities.Validators.IncrementalValidator do
     end
   end
 
-  defp validate_upgrade_text(context, document, catalog) do
+  defp validate_upgrade(context, document, catalog) do
     if context.declaration.version < {2, 0} do
-      with :ok <- InfoValidator.validate_pdf20_upgrade(document),
+      with :ok <-
+             TaggedStructureValidator.check_revision_claims(
+               document,
+               catalog,
+               context.declaration.version,
+               {2, 0},
+               false
+             ),
+           :ok <- InfoValidator.validate_pdf20_upgrade(document),
            :ok <- OutlineValidator.validate_pdf20_upgrade(document, catalog) do
         # Attachment writes retain the existing file specifications when they
         # rebuild the name tree. Newly authored file text uses the target encoding.

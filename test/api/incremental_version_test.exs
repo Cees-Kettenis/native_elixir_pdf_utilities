@@ -2,6 +2,7 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
   use ExUnit.Case, async: true
 
   alias NativeElixirPdfUtilities.{
+    Annotations,
     Attachments,
     Forms,
     HtmlToPdf,
@@ -30,6 +31,84 @@ defmodule NativeElixirPdfUtilities.IncrementalVersionTest do
         assert [{:hex, <<_::128>>}, {:hex, <<_::128>>}] = document.trailer["ID"]
       end
     end
+  end
+
+  test "incremental upgrades preserve the version required by a retained XMP accessibility claim" do
+    namespace = "http://www.aiim.org/pdfua/ns/id/"
+
+    for claim <- [
+          ~s(xmlns:ua="#{namespace}" ua:part="1"/>),
+          ~s(xmlns:ua="#{namespace}"><ua:part>1</ua:part></rdf:Description>)
+        ] do
+      xml =
+        ~s(<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" #{claim}</rdf:RDF>)
+
+      source =
+        pdf("1.7",
+          catalog: "/Metadata 4 0 R",
+          objects: [stream(xml, "/Type /Metadata /Subtype /XML")]
+        )
+
+      assert {:ok, ^source} = Info.put(source, %{})
+      assert {:ok, updated} = Info.put(source, %{title: "Review"})
+      assert_revision(source, updated, "1.7")
+
+      for result <- [
+            Info.put(source, %{}, pdf_version: 2),
+            Info.put(source, %{title: "Review"}, pdf_version: 2),
+            Outlines.put(source, [%{title: "First", page: 1}], pdf_version: 2)
+          ] do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} = result
+        assert message =~ "PDF/UA-1 claim requires PDF 1.7"
+      end
+    end
+
+    for body <- ["null", stream("opaque application metadata", "/Type /Metadata /Subtype /XML")] do
+      source = pdf("1.7", catalog: "/Metadata 4 0 R", objects: [body])
+      assert {:ok, updated} = Info.put(source, %{}, pdf_version: 2)
+      assert_revision(source, updated, "2.0")
+    end
+  end
+
+  test "rubber stamp appearances respect imported font embedding claims" do
+    stamp = %{type: :stamp, rect: [0, 0, 80, 16], name: "Approved", contents: "Approved"}
+
+    for {urn, part} <- [{"pdfua", 1}, {"pdfa", 2}] do
+      packet =
+        ~s(<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:id="http://www.aiim.org/#{urn}/ns/id/" id:part="#{part}"/></rdf:RDF>)
+
+      source =
+        pdf("1.7",
+          catalog: "/Metadata 4 0 R",
+          objects: [stream(packet, "/Type /Metadata /Subtype /XML")]
+        )
+
+      assert {:error, {:unsupported_pdf_feature, %{message: message}}} =
+               Annotations.add(source, 1, stamp)
+
+      assert message =~ "unembedded font"
+    end
+
+    source =
+      pdf("1.7",
+        catalog: "/Metadata 4 0 R",
+        objects: [
+          stream(
+            ~s(<metadata xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" pdfaid:part="unspecified"/>),
+            "/Type /Metadata /Subtype /XML"
+          )
+        ]
+      )
+
+    assert {:ok, _} = Annotations.add(source, 1, stamp)
+
+    broken =
+      pdf("1.7",
+        catalog: "/Metadata 4 0 R",
+        objects: [stream("invalid", "/Type /Metadata /Subtype /XML /Filter /FlateDecode")]
+      )
+
+    assert {:error, _} = Annotations.add(broken, 1, stamp)
   end
 
   test "empty edits honor omission, matching, higher and lower explicit targets" do

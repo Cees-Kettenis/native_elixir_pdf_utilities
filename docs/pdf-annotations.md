@@ -34,6 +34,13 @@ stamps accept the standard PDF names, such as `"Approved"`, `"Draft"` and
 `"Confidential"`. A reply uses `type: :reply` with the parent in `:reply_to`.
 Both annotations must be on the same page.
 
+On a tagged page, supply nonempty `:contents` to describe the new annotation.
+A named rubber stamp can use its visible name as the description. The comment
+follows that page’s existing content in reading order. An edit
+that would remove its only accessible description returns
+`unsupported_pdf_feature`. On a PDF/UA document, use `Stamp.text/3` to
+paint a status such as “APPROVED” with an embedded font.
+
 References are local to a PDF's active object table. List annotations again
 after merging or selecting pages. A directly stored annotation has no reference
 for updates. Edits generate usable normal appearances. Text-only edits keep

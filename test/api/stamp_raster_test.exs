@@ -16,6 +16,34 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
     {:ok, artifact_dir: directory}
   end
 
+  test "tagged stamps keep selectable words and add one paragraph to the reading order",
+       %{artifact_dir: directory} do
+    alias NativeElixirPdfUtilities.HtmlToPdf
+
+    for version <- [1, 2] do
+      [ordinary, tagged] =
+        for tagged? <- [false, true] do
+          {:ok, source} =
+            HtmlToPdf.render("<p>Original</p>", lang: "en", tagged: tagged?, pdf_version: version)
+
+          {:ok, output} = Stamp.text(source, "Approuvé par Alice")
+          path = Path.join(directory, "stamp-#{version}-#{tagged?}.pdf")
+          File.write!(path, output)
+          {boxes, 0} = System.cmd("pdftotext", ["-bbox", path, "-"])
+
+          if tagged? do
+            {order, 0} = System.cmd("pdfinfo", ["-struct-text", path])
+            assert order =~ ~r/"Original".*P \(block\).*"Approuvé par Alice"/s
+          end
+
+          Regex.scan(~r/<word [^>]+>[^<]+<\/word>/u, boxes)
+        end
+
+      assert length(ordinary) == 4
+      assert tagged == ordinary
+    end
+  end
+
   test "page imports preserve layer visibility and independently switchable artwork",
        %{
          artifact_dir: directory

@@ -577,11 +577,36 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
   end
 
   defp check_conformance(mixed, owner, target, opts) do
-    with {input, _} <- owner,
-         {:ref, _} = ref <- get_in(input, [:catalog_features, :metadata]),
-         version_change = elem(input.source_version, 0) != elem(target, 0),
-         true <- mixed or version_change or target < {2, 0},
-         {:ok, xml} <- Reader.decoded_stream(input.metadata_document, ref),
+    case owner do
+      {%{catalog_features: %{metadata: {:ref, _} = reference}} = input, _} ->
+        check_metadata_claims(
+          input.metadata_document,
+          reference,
+          input.source_version,
+          target,
+          mixed,
+          opts
+        )
+
+      _ ->
+        :ok
+    end
+  end
+
+  @doc false
+  @spec check_metadata_claims(
+          map(),
+          PdfValidator.value(),
+          PdfValidator.version(),
+          PdfVersionValidator.target(),
+          boolean(),
+          keyword()
+        ) :: :ok | {:error, Diagnostics.detailed_error()}
+  def check_metadata_claims(document, metadata, source, target, mixed, opts) do
+    version_change = elem(source, 0) != elem(target, 0)
+
+    with true <- mixed or version_change or target < {2, 0},
+         {:ok, xml} <- Reader.decoded_stream(document, metadata),
          {:ok, claims} <- xmp_claims(xml) do
       cond do
         mixed and
@@ -623,6 +648,69 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
     else
       {:error, _} = error -> error
       _ -> :ok
+    end
+  end
+
+  @doc false
+  @spec check_revision_claims(
+          map(),
+          map(),
+          PdfValidator.version(),
+          PdfVersionValidator.target(),
+          boolean()
+        ) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def check_revision_claims(doc, catalog, source, target, mixed) do
+    ref = catalog["Metadata"]
+
+    with {:ok, value} <- PdfValidator.resolve(doc, ref, missing_reference: :null) do
+      if is_nil(value), do: :ok, else: check_metadata_claims(doc, ref, source, target, mixed, [])
+    end
+  end
+
+  @doc "Checks a new annotation appearance that uses an unembedded standard font."
+  @spec allow_standard_annotation_font(map()) :: :ok | {:error, Diagnostics.detailed_error()}
+  def allow_standard_annotation_font(context) do
+    with {:ok, claims} <- annotation_claims(context) do
+      if MapSet.size(claims) > 0,
+        do:
+          unsupported(
+            "the rubber-stamp appearance uses an unembedded font; use Stamp.text for this claimed document"
+          ),
+        else: :ok
+    end
+  end
+
+  @doc "Checks whether keeping the tab order of existing annotations preserves the claimed PDF/UA profile."
+  @spec allow_annotation_tabs(map(), PdfValidator.value()) ::
+          :ok | {:error, Diagnostics.detailed_error()}
+  def allow_annotation_tabs(context, tabs) do
+    with false <- tabs == {:name, "S"},
+         {:ok, claims} <- annotation_claims(context) do
+      if MapSet.member?(claims, :pdfua1) or MapSet.member?(claims, :pdfua_other) or
+           (MapSet.member?(claims, :pdfua2) and tabs not in [{:name, "A"}, {:name, "W"}]),
+         do:
+           unsupported(
+             "keeping the existing annotation tab order would invalidate the PDF/UA claim"
+           ),
+         else: :ok
+    else
+      true -> :ok
+      error -> error
+    end
+  end
+
+  defp annotation_claims(context) do
+    doc = context.document
+    ref = context.catalog["Metadata"]
+
+    with {:ok, value} <- PdfValidator.resolve(doc, ref, missing_reference: :null),
+         false <- is_nil(value),
+         {:ok, xml} <- Reader.decoded_stream(doc, ref) do
+      xmp_claims(xml)
+    else
+      true -> {:ok, MapSet.new()}
+      error -> error
     end
   end
 
@@ -688,7 +776,11 @@ defmodule NativeElixirPdfUtilities.Validators.TaggedStructureValidator do
             end
 
           @pdfa_part ->
-            if Integer.parse(value) == {4, ""}, do: :pdfa4
+            case Integer.parse(value) do
+              {4, ""} -> :pdfa4
+              {part, ""} when part in 1..3 -> :pdfa
+              _ -> nil
+            end
 
           @pdfa_conformance ->
             if value in ["A", "a"], do: :pdfa_level_a

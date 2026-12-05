@@ -103,7 +103,13 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              font_face,
              settings
            ) do
-      {:ok, %{target_pages: target_pages, appearances: appearances, target_version: target}}
+      {:ok,
+       %{
+         target_pages: target_pages,
+         appearances: appearances,
+         target_version: target,
+         tag_edit: :text
+       }}
     end
   end
 
@@ -123,7 +129,13 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
          {:ok, texts} <- page_number_texts(target_pages, length(context.pages), format, numbering),
          {:ok, font_face} <- selected_font(options, texts),
          {:ok, appearances} <- text_appearances(target_pages, texts, font_face, settings) do
-      {:ok, %{target_pages: target_pages, appearances: appearances, target_version: target}}
+      {:ok,
+       %{
+         target_pages: target_pages,
+         appearances: appearances,
+         target_version: target,
+         tag_edit: :pagination
+       }}
     end
   end
 
@@ -176,16 +188,19 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
             %{rotation: appearance.rotation, pivot: appearance.pivot}
           end)
 
-        prepare_overlay_pages(
-          target_context,
-          target_pages,
-          overlay_context,
-          page_numbers(length(appearances)),
-          :exact,
-          1.0,
-          transforms,
-          target
-        )
+        with {:ok, plan} <-
+               prepare_overlay_pages(
+                 target_context,
+                 target_pages,
+                 overlay_context,
+                 page_numbers(length(appearances)),
+                 :exact,
+                 1.0,
+                 transforms,
+                 target
+               ) do
+          {:ok, Map.put(plan, :tag_edit, Map.get(text_plan, :tag_edit, :overlay))}
+        end
 
       _ ->
         error(:validation, :invalid_pdf_input, "prepared text stamp is malformed")

@@ -21,6 +21,11 @@ File.write!("confidential.pdf", confidential)
 Text stamps default to centered, 12-point text. Watermarks default to centered
 text, an automatically fitted size, 15% opacity, and 45-degree clockwise rotation.
 
+On a tagged PDF, each text stamp or text watermark becomes a paragraph at the end
+of the selected page’s reading order. If a structure element spans pages and
+has no suitable insertion point on the selected page, the edit returns
+`unsupported_pdf_feature`. Running page numbers are pagination artifacts.
+
 ## Page numbers
 
 ```elixir
@@ -65,7 +70,9 @@ individual characters.
 
 ## PDF overlays
 
-Use another PDF's artwork as a letterhead or overlay:
+Use another PDF's artwork as a letterhead or overlay on an untagged target.
+On a tagged target, imported artwork has no supplied reading order or text
+equivalent and returns `unsupported_pdf_feature`.
 
 ```elixir
 {:ok, letterhead} = File.read("letterhead.pdf")
