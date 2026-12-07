@@ -4,27 +4,13 @@ Native Elixir PDF Utilities renders application documents and edits existing
 PDFs. After 1.0, we want to make it easier to use existing HTML and CSS, work
 with PDFs from other applications, and build document workflows in Elixir.
 
-The versions below are planned targets. Scope and version numbers may change
-as the work develops. These milestones describe future work; the
-[user guide](docs/README.md) covers what is available today, and
-[CHANGELOG.md](CHANGELOG.md) lists published releases.
+The [user guide](docs/README.md) covers supported features. The
+[changelog](CHANGELOG.md) records changes by version. Future milestone
+scope and version numbers may change as the work develops.
 
 Version 1.x will preserve the documented public API and supported workflows.
 Minor releases add compatible features, patch releases fix bugs, and intentional
 breaking changes require a new major version.
-
-## 1.3.0: PDF specification compatibility and conformance
-
-Aim for near-complete support for the document features in the PDF specification
-versions we support. Broaden reading and writing support for fonts, images,
-colour, transparency, annotations, metadata, embedded files, accessibility
-structure, and document security.
-
-Generated and edited PDFs should meet the applicable specification requirements
-and work consistently in independent PDF viewers and tools. Preserve document
-features such as form fields, bookmarks, page labels, and attachments when an
-operation should keep them. Publish the supported PDF versions and feature
-coverage, with conformance checks and fixtures from other PDF producers.
 
 ## 1.4.0: Document comparison and change reports
 
