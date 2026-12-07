@@ -1,63 +1,67 @@
 # Checking a PDF
 
-Use `Reader.read/1` to check that the library can read a PDF's document
-structure:
+Use `Reader.read/1` to check whether the library can read a PDF's objects and
+page tree. If you want to extract text, fill a form, or merge pages, call that
+operation directly. Each operation checks what it needs from the file.
 
 ```elixir
 alias NativeElixirPdfUtilities.Pdf.Reader
 
-with {:ok, pdf} <- File.read("report.pdf"),
-     {:ok, document} <- Reader.read(pdf) do
-  {:ok, length(document.pages)}
-end
+{:ok, pdf} = File.read("report.pdf")
+{:ok, document} = Reader.read(pdf)
+length(document.pages)
 ```
 
-You do not need to call this before another PDF operation. Each operation
-checks its own input.
-
-## What success means
-
-A successful read means the library can parse the active PDF objects and page
-tree. It does not certify PDF/A compliance, visual correctness, digital
-signatures, or support for every operation on the document.
-
-For example, a PDF can have a readable page tree but a font encoding that
-[text extraction](text-extraction.md) cannot decode. Call the operation you
-intend to use and handle its result.
-
-## Common problems
-
-| Problem | Result |
+| Error | What to check |
 | --- | --- |
-| Missing or malformed document structure | `:invalid_pdf_input` |
-| Encrypted PDF that cannot be opened with the supplied or default password | `:encrypted_pdf` |
-| A feature the operation cannot process, including an unsupported security handler when a password is supplied | `:unsupported_pdf_feature` |
-| Input or processing limits exceeded | `:resource_limit_exceeded` |
+| `:invalid_pdf_input` | Check that the file is complete and readable. |
+| `:encrypted_pdf` | Try a valid user or owner password. |
+| `:unsupported_pdf_feature` | Check the feature named in `diagnostic.message`. |
+| `:resource_limit_exceeded` | Check the file size and the limit named in the diagnostic. |
 
-Failures include a [diagnostic](diagnostics.md) explaining the problem. The
-library does not repair damaged PDFs. For authenticated reading, see
-[document protection](pdf-reader.md#document-protection). To check encryption
-without loading encrypted content, use [Info.encrypted?/1](pdf-information.md#encryption-status).
+Use `Info.encrypted?/1` to check whether a file is encrypted.
+[PDF information](pdf-information.md#encryption-status) · [Passwords](pdf-reader.md#document-protection) · [Diagnostics](diagnostics.md) · [Resource limits](resource-limits.md)
 
-See [PDF reader](pdf-reader.md) for object inspection and supported structures,
-and [Resource limits](resource-limits.md) for size and processing bounds.
+## PDF feature index
+
+| Feature | API and guide |
+| --- | --- |
+| HTML and CSS to PDF, forms, tags, ICC output intents and encryption | `HtmlToPdf.render/2`, `HtmlToPdf.render_file/3`. [HTML and CSS support](html-to-pdf-compatibility.md) |
+| Cross-reference tables, cross-reference streams, hybrid references, object streams, dictionaries and decoded streams | `Reader.read/2`, `Reader.read_validated/2`, `Reader.resolve/2`, `Reader.dictionary/2`, `Reader.fetch/3`, `Reader.decoded_stream/2`. [PDF reader](pdf-reader.md) |
+| Stream filters and predictors | `FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, `LZWDecode`, TIFF predictor 2 and PNG predictors 10–15. [Streams](pdf-reader.md#streams) |
+| Syntax tokens, byte spans and stream lengths | `Tokenizer.new/1`, `Tokenizer.next/1`, `Tokenizer.peek/1`, `Tokenizer.next_with_span/1`, `Tokenizer.tokenize_all/1`, `Tokenizer.tokenize_all_with_spans/1`, `Tokenizer.pending_stream_length/1`. [Tokenizer](pdf-tokenizer.md) |
+| Metadata, `/Info`, XMP, version, encryption status, page count, MediaBox and UserUnit | `Info.get/2`, `Info.put/3`, `Info.version/2`, `Info.encrypted?/1`, `Info.page_count/2`, `Info.page_sizes/2`. [PDF information](pdf-information.md) |
+| Plain text, positioned spans, CJK CMaps, `ToUnicode`, `Identity-H`, `Identity-V`, Type 3 text and `/ActualText` | `Text.extract/2`, `Text.extract_file/2`, `Text.extract_spans/2`, `Text.extract_file_spans/2`. [Text extraction](text-extraction.md) |
+| Merge, page labels, named destinations, layers, forms and attachment collisions | `Merge.merge/2`. [Combining PDFs](pdf-merging.md#what-the-output-keeps) |
+| Split by page, range or cut point. Select, reorder, delete or rotate pages. | `Split.by_page/2`, `Split.by_ranges/3`, `Split.after_page/3`, `Transform.pick_pages/3`, `Transform.delete_pages/3`, `Transform.rotate_pages/3`. [Page transforms](pdf-page-transforms.md) |
+| Outline bookmarks, destinations and heading detection | `Outlines.get/2`, `Outlines.put/3`, `Outlines.detect/2`, `Outlines.automatic/2`. [Outlines](pdf-outlines.md) |
+| Text stamps, watermarks, PDF overlays, letterhead and page numbers | `Stamp.text/3`, `Stamp.watermark/3`, `Stamp.overlay/3`, `Stamp.page_numbers/2`. [Stamping](pdf-stamping.md) |
+| AcroForm text, checkbox, radio, choice fields, fill and flatten | `Forms.fields/2`, `Forms.fill/3`, `Forms.flatten/2`. [PDF forms](pdf-forms.md) |
+| Text notes, replies, highlights, underlines, strikeouts and named rubber stamps | `Annotations.list/2`, `Annotations.add/4`, `Annotations.update/4`. [PDF annotations](pdf-annotations.md) |
+| Embedded files, MIME types, document and page associated files | `Attachments.list/2`, `Attachments.extract/3`, `Attachments.embed/3`. [PDF attachments](pdf-attachments.md) |
+| RC4, AES-128, AES-256, user and owner passwords, permissions, approval and certification signatures | [Document protection](pdf-reader.md#document-protection) |
 
 ## PDF version support
 
-Read an input according to its effective version. A valid higher catalog
-`/Version` takes precedence over the header. Supported older files, including
-PDF 1.4, can be opened directly. An older input can use features introduced
-in its own version or a supported extension. The reader reports well-formed
-extension declarations. A compatible same-version revision can keep them. A
-rebuild that cannot preserve their effect returns a diagnostic. [Reader guide](pdf-reader.md#supported-inputs)
+Supported inputs include PDF 1.4, 1.7, and 2.0. Use `Info.version/1` to find
+the effective version. A valid higher catalog `/Version` takes precedence over
+the file header. [PDF reader](pdf-reader.md#supported-inputs)
 
-| Operation | Default output in v1.3.0 | Explicit target |
-| --- | --- | --- |
-| Render HTML, merge, split, select or rotate pages | PDF 1.7. Earlier releases could render ordinary HTML as PDF 1.4. | `pdf_version: 1` selects 1.7. `pdf_version: 2` selects 2.0. Rebuilding a 2.0 file as 1.7 requires every retained feature to fit. |
-| Append an edit to an existing PDF | Keep an effective PDF 2.0 input at 2.0. Target 1.7 for older inputs. | An incremental revision can keep or raise the effective version. Lowering it requires a rebuild. A supported empty edit can return the original bytes. |
+The reader reports well-formed extension declarations. Compatible same-version
+edits can preserve them. A rebuild returns a diagnostic if it cannot keep their
+effect.
 
-For example, a metadata edit and a page selection on the same input can produce
-different versions. This single-page file has no features requiring 2.0.
+| Operation | Default output |
+| --- | --- |
+| Render HTML, merge, split, select or rotate pages | PDF 1.7. Earlier releases could render ordinary HTML as PDF 1.4. |
+| Append an edit | PDF 2.0 for 2.0 inputs. PDF 1.7 for older inputs. An empty edit can return the original bytes. |
+
+Pass `pdf_version: 1` for PDF 1.7 or `pdf_version: 2` for PDF 2.0. An edit can
+keep or raise the version. Lowering it requires a rebuild, and every retained
+feature must fit the target. An invalid option returns `:invalid_options`.
+An incompatible feature returns `:unsupported_pdf_feature` at `:version`.
+
+Here a title edit keeps PDF 2.0, and selecting the page rebuilds it as 1.7.
 
 ```elixir
 alias NativeElixirPdfUtilities.{HtmlToPdf, Info, Transform}
@@ -71,51 +75,26 @@ alias NativeElixirPdfUtilities.{HtmlToPdf, Info, Transform}
 
 ### Read, write and preserve
 
-The input column includes supported older PDFs. The two output columns describe
-what the named operation creates or keeps. A feature's introduction in PDF 1.5,
-for example, does not select a 1.5 output target. Clause numbers refer to the
-[PDF 1.7 specification][pdf17] and the [PDF 2.0 specification][pdf20].
+The read column includes older inputs. The output columns show what each target
+can create or keep. Clause numbers refer to the [PDF 1.7 specification](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf)
+and the [PDF 2.0 specification](https://pdfa.org/resource/iso-32000-2/).
 
-| Feature and ISO 32000 clause | Read, including older inputs | Write or preserve in PDF 1.7 | Write or preserve in PDF 2.0 | Reproducible checks |
+| Feature | Read | PDF 1.7 output | PDF 2.0 output | Checks |
 | --- | --- | --- | --- | --- |
-| File structure and revisions (§§7.5, 7.7, 14.4) | Read the active revision of classic, hybrid and cross-reference-stream files. Object and cross-reference streams start at 1.5. | Rebuild live references with output generations. Append edits after the original bytes. | Also write file identifiers and preserve the permanent identifier on a supported revision. | [Reader fixtures][xref], [version and ID cases][revisions] |
-| Text and replacement text (§§7.9.2, 9.10, 14.9.4) | Extract supported simple and composite fonts, including horizontal and vertical CJK. Interpret text strings and `/ActualText` using the effective version. | Retain supported fonts. Rebuilds convert supported form text, page-label prefixes and retained `/ActualText`. Other conversions, such as a UTF-8 annotation description that cannot be retained in 1.7, return a version diagnostic. | Read and write supported UTF-8 text strings with the version marker. Preserve the meaning of older text on upgrade. | [CJK and position cases][content], [replacement text and page labels][assembly], [form strings][forms] |
-| Images, colour and transparency (§§8.6, 8.9, 11, 14.11.5) | Read supported page resources. Assembly can copy encoded JPEG, JPEG 2000, CCITT and JBIG2 artwork without decoding its pixels. | Render supported 16-bit image and soft-mask samples (PDF 1.5). Write a document ICC output intent. | Also write page-specific output intents and retain supported image measurement data. | [Image samples][samples], [scan, ICC and page-intent cases][content] |
-| Navigation, layers and page selection (§§8.11, 12.3–12.6) | Inspect outlines and page geometry. Resolve retained named and explicit destinations. | Keep supported page labels, bookmarks, layer settings and link or widget actions tied to retained pages. Link quadrilaterals are available from 1.6. | Also retain page tab modes `/A` and `/W` and supported Ink, Polygon and PolyLine `/Path` geometry. Selecting only compatible pages can still produce 1.7. | [Rebuild and action cases][rebuild], [target limits][assembly], [link geometry][quads], [layer settings after selection][layers] |
-| Forms and comments (§§12.5, 12.7) | Inspect supported AcroForm fields, widgets and review annotations. | Render interactive fields from supported HTML controls. Fill and flatten supported fields. Add or update notes, replies, markup and named stamps with appearances. | Render, fill and flatten the same supported fields. Supply usable appearances for retained annotations where 2.0 requires them. | [HTML form creation and fill][htmlforms], [independent form and annotation cases][content], [retained values and defaults][forms] |
-| Metadata (§§14.3.2–14.3.3) | `Info.get/1` prefers the Info dictionary on 1.x and XMP on 2.0, falling back per field. XMP metadata streams start at 1.4. | Update supported metadata fields. Keep unrelated XMP on supported edits. | Write metadata updates to XMP. An incompatible retained PDF/UA-1 claim blocks an upgrade. | [Source precedence and XMP round trips][metadata], [upgrade diagnostics][revisions] |
-| Embedded and associated files (§7.11; PDF 2.0 §14.13) | List embedded files and extract supported payloads. Ordinary embedded file streams start at 1.3. | Embed named files and preserve their payloads on assembly. Standard document/page associations require 2.0. | Also create and retain document or page associations with a relationship. Page associations follow retained pages. | [Association and extraction cases][metadata], [merge collisions][rebuild] |
-| Tagged content (§§14.7–14.9) | Read and retain supported logical structure. Tagged PDF dates to 1.4. | Generate tagged HTML with a language. Preserve one supported tag tree on assembly. Accessible page edits can append a stamp paragraph or a review annotation. | Also write native structure namespaces and deeper heading roles. Both targets mark running page numbers as artifacts. An ambiguous reading-order insertion returns a diagnostic. | [HTML and rebuild cases][metadata], [edit ownership][tags], [stamp reading order and word positions][stamps] |
-| Passwords and signatures (§§7.6, 12.8) | Authenticate supported Standard handler revisions 2–6. Inspect approval or certification restrictions before editing. | Write new AES-128 (R4). Permitted revisions preserve the supported input protection and the original signed bytes. | Write new AES-256 (R6). Both targets can make explicitly unsigned copies of unrestricted approval-signed inputs, preserving supported visible signature artwork. | [Credentials, permissions and signed workflows][protection], [protection limits](pdf-reader.md#document-protection) |
+| File structure (§§7.5, 7.7, 14.4) | Read the latest revision, including object and cross-reference streams (PDF 1.5). | Rebuild references or append edits after the original bytes. | Also write file IDs and keep the permanent ID on supported revisions. | [Reader](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/pdf/reader_cross_references_test.exs), [revisions](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/incremental_version_test.exs) |
+| Text (§§7.9.2, 9.10, 14.9.4) | Extract supported fonts, including horizontal and vertical CJK. Decode `/ActualText` for the input version. | Convert supported form text, page labels, and `/ActualText`. Some strings, such as UTF-8 annotation descriptions, need 2.0. | Supports UTF-8 PDF text strings and preserves supported older text on upgrade. | [CJK](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/page_content_test.exs), [conversion](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/assembly_version_test.exs), [forms](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/form_text_version_test.exs) |
+| Images and colour (§§8.6, 8.9, 11, 14.11.5) | Inspect page images and colour profiles. | Copy encoded JPEG, JPEG 2000, CCITT, and JBIG2. Write 16-bit image and mask samples (PDF 1.5) and a document ICC output intent. | Also write per-page output intents and retain supported image measurements. | [Samples](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/html_to_pdf/images/png_decoder_test.exs), [colour](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/page_content_test.exs) |
+| Page navigation (§§8.11, 12.3–12.6) | Inspect outlines, destinations, and page geometry. | Keep supported labels, bookmarks, layers, and link or widget actions on retained pages. Link quadrilaterals date to PDF 1.6. | Also keep `/Tabs /A`, `/Tabs /W`, and `/Path` for Ink, Polygon, and PolyLine annotations. | [Actions](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/document_rebuild_test.exs), [versions](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/assembly_version_test.exs), [quads](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/html_to_pdf/layout/affine_drawing_geometry_test.exs), [layers](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/transform_test.exs) |
+| Forms and comments (§§12.5, 12.7) | Inspect supported fields, widgets, and annotations. | Generate HTML form fields, fill or flatten fields, and add or edit comments, markup, and named stamps. | Same operations, with usable appearances required for applicable retained annotations. | [HTML fields](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/forms_test.exs), [annotations](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/page_content_test.exs), [values](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/form_text_version_test.exs) |
+| Metadata (§§14.3.2–14.3.3) | Prefer `/Info` on 1.x and XMP on 2.0, with fallback per field. XMP dates to PDF 1.4. | Update common fields and keep unrelated XMP. | Update common fields in XMP. A retained PDF/UA-1 claim blocks upgrade to 2.0. | [Metadata](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/metadata_structure_associations_test.exs), [upgrades](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/incremental_version_test.exs) |
+| Attachments (§7.11, PDF 2.0 §14.13) | List and extract embedded files (PDF 1.3). | Embed files and keep their bytes through assembly. | Also associate files with the document or a page. Page associations move with the page. | [Associations](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/metadata_structure_associations_test.exs), [merges](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/document_rebuild_test.exs) |
+| Tagged PDFs (§§14.7–14.9) | Read tags that describe document structure and reading order (PDF 1.4). | Generate tagged HTML, retain one supported tag tree, and add supported stamps and comments in reading order. Running page numbers stay outside it. | Also write native tag namespaces and deeper headings. | [HTML](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/metadata_structure_associations_test.exs), [edits](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/tagged_incremental_edit_test.exs), [stamps](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/stamp_raster_test.exs) |
+| Passwords and signatures (§§7.6, 12.8) | Open supported password-protected files. Check signed edit permissions. | Write AES-128 (R4). Permitted edits keep the original signed bytes. | Write AES-256 (R6). Both targets can produce unsigned copies of unlocked approval-signed PDFs. | [Protection](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/document_protection_test.exs) |
 
-An invalid target gives `:invalid_options`. When a retained feature needs a
-different output version, expect `:unsupported_pdf_feature` at `:version`.
-Other diagnostics identify unsupported form operations, protection restrictions
-or structures the edit cannot preserve. An R5-encrypted input, for example,
-can be read and migrated by an owner-authorized rebuild with replacement
-encryption. Appending a revision under its original R5 policy is unsupported.
-[Diagnostics](diagnostics.md) · [Rebuild behaviour](pdf-merging.md#what-the-output-keeps)
-
-PDF/A, PDF/UA and PDF/X profile authoring and certification are outside this
-release. Preserving an imported claim or generating tags alone cannot establish
-conformance. Other unsupported workflows include digital signing and signature
-verification, OCR, secure redaction, full form authoring, XFA, JavaScript or
-launch-action execution, public-key and proprietary encryption, 3D and rich
-media authoring, geospatial authoring, Web Capture and advanced print production.
-
-[pdf17]: https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf
-[pdf20]: https://pdfa.org/resource/iso-32000-2/
-[xref]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/pdf/reader_cross_references_test.exs
-[revisions]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/incremental_version_test.exs
-[content]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/page_content_test.exs
-[assembly]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/assembly_version_test.exs
-[samples]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/html_to_pdf/images/png_decoder_test.exs
-[rebuild]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/document_rebuild_test.exs
-[quads]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/html_to_pdf/layout/affine_drawing_geometry_test.exs
-[forms]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/form_text_version_test.exs
-[metadata]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/metadata_structure_associations_test.exs
-[tags]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/tagged_incremental_edit_test.exs
-[stamps]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/stamp_raster_test.exs
-[protection]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/document_protection_test.exs
-[htmlforms]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/forms_test.exs
-[layers]: https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/3eac5eb2cd435c5d1a4252868563b3184eb3658b/test/api/transform_test.exs
+Each operation has its own limits. For example, a readable file can still have
+a font that text extraction cannot decode. PDF repair, OCR, secure redaction,
+digital signing and verification, and PDF/A, PDF/UA, or PDF/X authoring are
+outside this release. The same applies to full form authoring, XFA, JavaScript
+or launch-action execution, public-key and proprietary encryption, 3D, media
+and geospatial authoring, Web Capture, and advanced print production.
+[Text extraction](text-extraction.md) · [Rebuild behaviour](pdf-merging.md#what-the-output-keeps)

@@ -1,8 +1,8 @@
 # Inspecting PDF objects
 
-Use `NativeElixirPdfUtilities.Pdf.Reader` when you need individual PDF
-objects. For common tasks, use [information](pdf-information.md),
-[text extraction](text-extraction.md), or [merging](pdf-merging.md) directly.
+Use `Pdf.Reader` when you need to look inside a PDF, for example to inspect
+its page dictionaries or read a content stream. For common tasks, call the
+module that does the job directly. [Page count and metadata](pdf-information.md) · [Text extraction](text-extraction.md) · [Merging](pdf-merging.md)
 
 ## Read a PDF
 
@@ -14,85 +14,76 @@ alias NativeElixirPdfUtilities.Pdf.Reader
 {:ok, catalog} = Reader.dictionary(document, document.trailer["Root"])
 ```
 
-The document contains `:pages`, `:objects`, `:trailer`, `:xref`, `:xref_offset`,
-and the original `:binary`. Objects are keyed by `{object_number, generation}`.
-Each object has a parsed `:value`, optional raw `:stream`, `:tokens`, and
-`:offset`. Superseded and free objects are omitted.
+`document.pages` lists the pages. The catalog is the PDF's top-level
+dictionary. Use `document.objects` to look up an object by
+`{object_number, generation}` and get its parsed value or raw stream.
 
 ## Inspecting values
 
-Dictionary keys are strings. Values can be numbers, booleans, `nil`, lists,
-dictionaries, or tagged PDF values:
+Dictionary keys are strings. In addition to ordinary Elixir values, you may see
+these PDF values in tuples.
 
 | Value | Meaning |
 | --- | --- |
 | `{:name, "Page"}` | A PDF name |
-| `{:string, bytes}` or `{:hex, bytes}` | String bytes; not necessarily UTF-8 |
-| `{:ref, {object, generation}}` | An indirect reference |
+| `{:string, bytes}` or `{:hex, bytes}` | Raw string bytes in the PDF's encoding |
+| `{:ref, {object, generation}}` | A reference to another PDF object |
 
-`resolve/2` follows a reference. `dictionary/2` also checks that the resolved
-value is a dictionary. `fetch/3` resolves a dictionary and returns a key's value,
-or `nil` if absent; it does not resolve the returned value.
+`resolve/2` follows references. `dictionary/2` also checks that the result is a
+dictionary. `fetch/3` returns the value as stored, including any reference.
 
 ```elixir
 {:ok, pages_ref} = Reader.fetch(document, catalog, "Pages")
 {:ok, page_tree} = Reader.dictionary(document, pages_ref)
 ```
 
-Each `document.pages` entry has `:ref`, `:resources`, `:media_box`, and
-`:rotate`. Resolve `{:ref, page.ref}` for its dictionary. For page dimensions,
-use [Info.page_sizes/1](pdf-information.md#page-count-and-geometry).
-
-`read_validated/1` returns a richer context with `:document`, `:catalog`,
-`:catalog_ref`, `:declaration`, `:page_tree_ref`, and `:pages`. The declaration
-records the effective version and well-formed extensions. Its page entries
-also expose the page dictionary, CropBox, and inherited values.
-Pass `password:` to `read_validated/2` for protected documents. The same
-extraction permission governs both reader interfaces.
+Use `Reader.read_validated/1` to get the catalog, effective version, extension
+declarations, and page dictionaries with inherited values in one call. For
+width, height, and rotation, use `Info.page_sizes/1`. [Page geometry](pdf-information.md#page-count-and-geometry)
 
 ## Streams
 
-`Reader.decoded_stream(document, stream_reference)` returns `{:ok, bytes}`.
-Supported filters are `FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`,
-`RunLengthDecode`, and `LZWDecode`, including their PDF abbreviations. TIFF
-predictor 2 and PNG predictors 10 through 15 are supported.
+A stream holds bytes such as page drawing instructions or an embedded file.
+Use `Reader.decoded_stream(document, ref)` to decode them. It supports
+`FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`, `RunLengthDecode`, and
+`LZWDecode`, including their PDF abbreviations. It also supports TIFF predictor
+2 and PNG predictors 10 through 15.
 
-Unknown filters return `:unsupported_pdf_feature`. Malformed or truncated
-compressed streams return an error rather than partial decoded bytes.
-
-Standalone decoding uses the operation time and memory limits described in
-[Resource limits](resource-limits.md#operation-allowance). Decoding inside
-another document operation shares that operation's allowance.
+Unsupported filters return `:unsupported_pdf_feature`. Damaged streams return
+an error. Decoding shares the calling operation's limits. [Resource limits](resource-limits.md#operation-allowance)
 
 ## Supported inputs
 
-The reader supports classic cross-reference tables, cross-reference streams,
-object streams, hybrid files, and incremental revisions. It reads the active
-revision. For password-protected input, pass `password:` to `Reader.read/2`.
-User-password access needs the extraction permission to return resolved objects.
+The reader opens the latest revision of a PDF. It supports classic
+cross-reference tables, cross-reference streams, object streams, and hybrid
+files. An unknown cross-reference entry hides any older entry for that object.
+If the object is required, the reader reports it as missing.
 
-An unknown cross-reference stream entry resolves to `nil` and shadows any
-older entry for the same object. If a required object resolves to `nil`, the
-reader reports the missing structure. Operations that cannot preserve an
-unknown extension's effect return `:unsupported_pdf_feature`.
-
-Object zero is the free-list head. The reader also accepts the narrow free
-record written by qpdf 12.4.2 when all live generations fit in one byte.
-See [qpdf’s cross-reference stream documentation](https://qpdf.readthedocs.io/en/stable/object-streams.html#cross-reference-stream-data).
+Compatible edits can keep an extension declared in the file. Rebuilds that
+cannot preserve its effect return `:unsupported_pdf_feature`. [PDF version support](pdf-validation.md#pdf-version-support)
 
 ## Document protection
 
-The standard password handler supports RC4 revisions 2 and 3, revision 4
-including AES-128, and AES-256 revisions 5 and 6. A revision 5 PDF can be
-read with its password. Writing a new revision or a new file under that
-policy returns a diagnostic. To migrate it, rebuild with the source owner
-password and an explicit replacement `encryption:` policy.
-Omitting `password:` tries the empty user password. Authentication failures
-return `:encrypted_pdf` without including credentials.
+### Open a protected PDF
+
+Pass `password:` to `Reader.read/2`, `Reader.read_validated/2`, or the operation
+you want to run. Omitting it tries the empty user password. A user password
+allows the operations permitted by the file. An owner password grants full
+password access. Reading objects with a user password requires extraction
+permission. A failed login returns `:encrypted_pdf`.
 
 ```elixir
 {:ok, text} = NativeElixirPdfUtilities.Text.extract(pdf, password: user_password)
+```
 
+The reader supports standard password encryption revisions 2 through 6,
+including RC4, AES-128, and AES-256. For an AES-256 revision 5 file, use the
+owner password and explicit replacement `encryption:` to rebuild it under
+new protection. Editing it under its original policy returns a diagnostic.
+
+### Write a protected PDF
+
+```elixir
 {:ok, encrypted_pdf} =
   NativeElixirPdfUtilities.HtmlToPdf.render("<p>Report</p>",
     pdf_version: 2,
@@ -104,45 +95,33 @@ return `:encrypted_pdf` without including credentials.
   )
 ```
 
-New encryption uses AES-128 revision 4 in PDF 1.7 and AES-256 revision 6 in
-PDF 2.0. Supply a distinct, non-empty owner password. The user password
-defaults to the empty string. Omitting `permissions:` allows all operations.
-An explicit list can include `:print`, `:modify`, `:extract`, `:annotate`,
-`:fill_forms`, and `:assemble`. Use `encrypt_metadata: false` to leave document
-metadata streams readable without a password.
+PDF 1.7 uses AES-128 (revision 4). PDF 2.0 uses AES-256 (revision 6). Use a
+distinct, non-empty owner password. The user password defaults to empty.
+Omit `permissions:` to allow all operations, or list `:print`, `:modify`,
+`:extract`, `:annotate`, `:fill_forms`, and `:assemble` as needed. Set
+`encrypt_metadata: false` to leave metadata readable without a password.
 
-New AES output includes the top-level `/Encrypt /Length` for compatibility
-with released readers such as qpdf 12.4.2. This is an exception to Table 20,
-which limits that entry to `/V 2` or `/V 3`. The crypt-filter dictionary also
-records its own length in bytes.
+Single-source edits and rebuilds keep compatible protection. To replace it,
+rebuild with the source owner password and `encryption:`. A protected merge
+requires an owner password for each protected input and an output policy.
 
-Single-source edits and rebuilds preserve compatible protection. Rebuilds can
-replace it using explicit `encryption:` and the source owner password. Merging
-protected inputs requires explicit output encryption and an owner password
-for each protected input. A user password allows only operations permitted
-by the source. An owner password removes password restrictions.
+New AES output includes a top-level `/Encrypt /Length` for compatibility with
+qpdf 12.4.2, an exception to the ISO 32000 Table 20 rule that limits the entry
+to `/V 2` or `/V 3`. The library can open password-authenticated files with
+ISO/TS 32004 integrity protection. Edits and rebuilds return a diagnostic.
 
-Edits and rebuilds of PDFs with ISO/TS 32004 integrity protection return a
-diagnostic. Password-authenticated reads can open these inputs. Integrity
-verification requires a PDF MAC-aware reader.
+### Edit a signed PDF
 
-Certified files allow supported incremental fills under effective permission
-level 2 or 3, and supported annotation edits under level 3, subject to
-FieldMDP locks. The strictest level from DocMDP and signed signature field
-locks applies. Allowed edits append to the original signed bytes. An approval-signed PDF
-without certification or field locks also permits metadata, outline and stamp
-updates. The original signature covers its signed revision. Later changes are
-outside that signature.
+Allowed edits append to the original bytes. The signature still covers the
+revision it signed. Signature permissions and field locks apply even with the
+owner password.
 
-Merge, split and page selection produce unsigned copies of an unlocked
-approval-signed input. A visible signature becomes a stamp using its original
-appearance. A visible widget with no usable appearance, or one whose reading
-order cannot be preserved, returns a diagnostic. Assembly of certified or field-locked
-inputs returns a diagnostic. An unlocked legacy approval-signed input can
-receive the usual PDF 1.7 incremental revision. Upgrading a signed PDF to
-2.0 returns a diagnostic. Permission checks use the
-signed revision’s structure. Cryptographic signature verification is a
-separate feature.
+| Input | What the library can do |
+| --- | --- |
+| Certified PDF | Fill supported fields at permission level 2 or 3. Edit supported annotations at level 3. Field locks still apply. |
+| Approval-signed PDF with no certification or field locks | Edit metadata, outlines, or stamps. Merge, split, or select pages into an unsigned copy and keep usable signature artwork as a stamp. |
 
-See [Checking a PDF](pdf-validation.md), [Diagnostics](diagnostics.md), and
-[Resource limits](resource-limits.md) for failure handling.
+Rebuilds of certified or field-locked files return a diagnostic. Copying a
+visible signature requires usable artwork and a reading order the library can
+preserve. Upgrading a signed PDF to 2.0 returns a diagnostic. Use a signature
+verifier to check cryptographic validity.

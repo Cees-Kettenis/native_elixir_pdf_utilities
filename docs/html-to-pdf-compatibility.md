@@ -1,700 +1,496 @@
 # HTML and CSS support
 
-Render static reports, invoices, forms and labels. Start with the
-[examples](html-to-pdf-examples.md) for a complete template.
+Render the supported static HTML and CSS subset to PDF for reports, invoices,
+labels and forms.
+[Working examples](html-to-pdf-examples.md)
+
+| To check | See |
+| --- | --- |
+| Elements and styles | [HTML elements](#html-element-index), [CSS features](#css-support), [CSS properties](#css-property-index) |
+| Page sizes, breaks and headers | [Page setup](#page-size-and-margins), [pagination](#pagination), [tables](#table-page-breaks) |
+| Images and fonts | [Images](#images-and-backgrounds), [asset loading](#assets-and-local-files), [fonts](#fonts-and-text) |
+| Editable or tagged output | [Forms](#forms), [PDF options](#pdf-output-options) |
 
 ## HTML support
 
-| Content | Supported |
+| Content | Support |
 | --- | --- |
-| Text | Headings, paragraphs, sections, inline formatting, quotations and preformatted text |
-| Lists | Ordered, unordered and description lists, including nesting and numbering |
-| Tables | Captions, column/row groups, spanning cells and repeated headings |
-| Images | PNG, JPEG, SVG and responsive `picture`/`srcset`/`sizes` selection |
-| Links | URI and same-document fragment destinations, including static image maps |
-| Forms | Initial artwork and supported editable PDF fields |
-| Embedded documents | Authorized local HTML, plaintext and supported images; iframe `srcdoc` |
-| Math | Native MathML equations |
+| Text and lists | Headings, paragraphs, inline formatting, quotes, preformatted text and nested lists |
+| Tables | Captions, row and column groups, spanning cells and repeating headers |
+| Images and links | PNG, JPEG, SVG, responsive `<picture>`, `srcset` and `sizes`, URI and fragment links, static image maps |
+| Forms | Editable fields and static controls |
+| Embedded documents | Authorized local HTML, text and images, plus iframe `srcdoc` |
+| Equations | [MathML](#mathml-in-html) |
 
-HTML must be UTF-8. Close nonvoid elements by default; `html_recovery: true`
-accepts supported omitted closing tags and nonvoid trailing slashes. JavaScript,
-event handlers and linked stylesheets are excluded. Put CSS in a `<style>` block,
-use a `style` attribute on one element, or pass a CSS file through `:stylesheets`.
+Use UTF-8 and close nonvoid elements. Set `html_recovery: true` to allow
+supported omitted closing tags and trailing slashes. Supply CSS in
+`<style>` blocks, `style` attributes or `:stylesheets`.
 
-Rendering checks the supported subset, not complete HTML validity.
+### HTML element index
+
+These elements are recognized in the static HTML renderer. Placement,
+attributes and fallback content still follow the rules for each element.
+
+| Use | Elements |
+| --- | --- |
+| Document and sections | `<html>`, `<head>`, `<body>`, `<title>`, `<meta>`, `<base>`, `<style>`, `<main>`, `<article>`, `<aside>`, `<nav>`, `<section>`, `<search>`, `<header>`, `<footer>`, `<address>`, `<hgroup>`, `<h1>`, `<h2>`, `<h3>`, `<h4>`, `<h5>`, `<h6>`, `<div>` |
+| Text and figures | `<p>`, `<span>`, `<pre>`, `<blockquote>`, `<q>`, `<figure>`, `<figcaption>`, `<hr>`, `<br>`, `<wbr>`, `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<mark>`, `<small>`, `<sub>`, `<sup>`, `<ins>`, `<del>`, `<abbr>`, `<cite>`, `<code>`, `<data>`, `<dfn>`, `<kbd>`, `<samp>`, `<time>`, `<var>`, `<bdi>`, `<bdo>`, `<ruby>`, `<rb>`, `<rt>`, `<rp>`, `<rtc>` |
+| Lists | `<ul>`, `<ol>`, `<li>`, `<menu>`, `<dir>`, `<dl>`, `<dt>`, `<dd>` |
+| Tables | `<table>`, `<caption>`, `<colgroup>`, `<col>`, `<thead>`, `<tbody>`, `<tfoot>`, `<tr>`, `<th>`, `<td>` |
+| Images and links | `<img>`, `<picture>`, `<source>`, `<a>`, `<map>`, `<area>` |
+| Forms | `<form>`, `<input>`, `<textarea>`, `<select>`, `<option>`, `<optgroup>`, `<button>`, `<label>`, `<fieldset>`, `<legend>`, `<datalist>`, `<output>`, `<meter>`, `<progress>`, `<selectedcontent>` |
+| Disclosure and composition | `<details>`, `<summary>`, `<dialog>`, `<template>`, `<slot>` |
+| Embedded content and fallback | `<iframe>`, `<object>`, `<embed>`, `<frame>`, `<frameset>`, `<noframes>`, `<noembed>`, `<noscript>`, `<canvas>` |
+| Legacy markup | `<acronym>`, `<basefont>`, `<bgsound>`, `<big>`, `<blink>`, `<center>`, `<font>`, `<keygen>`, `<listing>`, `<nobr>`, `<plaintext>`, `<strike>`, `<tt>`, `<xmp>` |
+| Script markup | `<script>` |
+
+Frames and embedded content have restricted static behavior. Elements such as
+`<canvas>` can supply fallback content. `<script>` can hold data but does not
+execute. Custom HTML element names can be styled as static containers.
+
+For tagged output, `lang` sets the document language. `aria-hidden` can
+exclude content from the tag tree while leaving it visible.
+[Tagged HTML example](html-to-pdf-examples.md#tagged-html)
+
+#### Input types
+
+Recognized `type` values for `<input>` are `button`, `checkbox`, `color`, `date`, `datetime-local`, `email`, `file`, `hidden`, `image`, `month`, `number`, `password`, `radio`, `range`, `reset`, `search`, `submit`, `tel`, `text`, `time`, `url`, `week`.
+See the [forms guide](pdf-forms.md#html-field-names-and-compatibility) for which
+types produce editable fields.
 
 ### Visibility and composition
 
-Supports initial disclosure states, hidden/inert content, declarative shadow
-roots, slots and named template replacement. Scripts and later DOM updates do
-not run. Ordinary images inside hidden or `display:none` content, a closed dialog,
-or the closed body of a disclosure can be skipped. Visible inert content still
-loads its images. Named template replacement validates the resources of the
-source content it replaces.
+The renderer uses the document's initial state, including hidden content,
+disclosures, dialogs, declarative shadow roots, slots and named templates.
+Ordinary images in hidden content can be skipped. Visible inert content still
+loads images, and template replacement still validates resources in the original
+content.
 
-On ordinary HTML containers, `display: contents` removes the wrapper box and
-keeps its children visible. On a textarea, input, select, iframe, image or
-HTML-hosted SVG, it suppresses the element and its printed content. Suppressed
-controls produce no PDF widget. An eager image still requires a valid source.
+`display: contents` removes a container's box and keeps its children. It
+suppresses inputs, textareas, selects, iframes, images and HTML-hosted SVG.
+Suppressed controls produce no PDF widget. Eager images still need a valid source.
 
 ### Forms
 
-Text inputs, textareas, checkboxes, radios and supported selects become editable
-fields. Buttons stay artwork; hidden inputs produce no output. Use `forms: :static`
-for artwork only. Other input types have restrictions; mutable sliders and temporal
-pickers are unsupported. See [PDF forms](pdf-forms.md) for names, values and filling.
-
-Supported child-document controls remain editable but cannot repeat across pages
-or page furniture. Unsupported widget transforms return diagnostics.
+Text inputs, textareas, checkboxes, radios and supported selects become
+editable fields. Use `forms: :static` to print their values as artwork.
+Buttons print as artwork and hidden inputs produce no output. Sliders and
+date/time pickers lack editable PDF controls. Editable controls in child
+documents cannot repeat across pages or in headers and footers.
+[PDF forms](pdf-forms.md)
 
 ## CSS support
 
-| Area | Supported |
+| Area | Support |
 | --- | --- |
-| Selectors | Namespaces, tags, classes, IDs, attributes, descendant/child/sibling combinators, `:is()`/`:where()`/`:not()`/`:has()`, filtered positions, `:lang()`/`:dir()` and initial control/link/disclosure states |
-| Styles | Cascade, inheritance, CSS-wide keywords, `all`, `!important`, layers, nesting, `@scope`, `@container`, custom properties, `@property`, `var()` and `currentColor` |
-| Layout | Block, inline, inline-block/table, flex, grid, flow-root, contents, logical box axes, sizing, margins, padding and gaps |
-| Text | Fonts, alignment, spacing, wrapping, whitespace, list markers, text decorations, shadows and emphasis |
-| Boxes | Colors, borders, rounded corners, [layered backgrounds and gradients](#images-and-backgrounds), [filters and masks](#compositing-effects-and-static-transforms) |
-| Generated content | `::before`, `::after`, `::marker`, replacement content, images, quotes, attribute fallbacks, nested counters and visual `@counter-style` definitions |
-| Printing | Print media queries, static `@supports`, named pages, margin boxes, cross-references, footnotes and page/column floats |
+| Selectors | Tags, classes, IDs, attributes, namespaces, combinators, `:is()`, `:where()`, `:not()`, `:has()`, position filters, language and direction, and initial control states |
+| Layout | Block, inline, flex, grid, subgrid, multi-column, floats, logical sizing, and print positioning |
+| Generated content | `::before`, `::after`, `::marker`, images, quotes, attributes, counters and visual counter styles |
+| Printing | Print media queries, static `@supports`, named pages, margin boxes, footnotes and floats |
+| Box painting | [Backgrounds](#images-and-backgrounds), [borders and colors](#colors-and-box-painting), [effects](#compositing-effects-and-static-transforms) |
 
-`@supports selector(...)` tests one complex selector in the stylesheet's namespace context.
-It evaluates to false if any nested selector is unsupported or a pseudo-element
-lacks static paint support.
+Invalid selector lists and malformed declarations are skipped. An invalid value
+for a supported property can stop the render. `::first-line` and unsupported
+control parts can return `:not_implemented`. [Diagnostics](diagnostics.md)
 
-Shadow styles support `:host()`, `:host-context()`, `::slotted()` and explicit
-`::part()` exports. Matching uses authored tree relationships across slot composition.
-The renderer skips rules with an invalid selector list. Within a valid rule, it
-skips malformed declarations such as `color:` and keeps the rest. An invalid
-value for a supported property can stop rendering with a [diagnostic](diagnostics.md).
-The renderer ignores unknown at-rules and `@import`.
-Direction selectors resolve initial HTML direction. Bidirectional
-layout and painting follow the rules in [Fonts and text](#fonts-and-text).
-Some pseudo-elements, including `::first-line` and unimplemented control
-parts, return `:not_implemented` when selected.
+### Selectors and at-rules by name
 
-Support is a subset of browser CSS. Lengths include physical units, selected-font
-`em`, `ex`, `ch`, `cap`, `ic`, `lh` and their root-relative forms. Physical and
-logical viewport units, including small, large and dynamic forms, use the same
-static print viewport. Child documents use their own viewport.
+| Area | Supported syntax |
+| --- | --- |
+| Tree and position | `:root`, `:scope`, `:empty`, `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` |
+| Selector functions | `:is()`, `:where()`, `:not()`, `:has()`, `:lang()`, `:dir()`, `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()` |
+| Initial state | `:enabled`, `:disabled`, `:checked`, `:unchecked`, `:indeterminate`, `:required`, `:optional`, `:valid`, `:invalid`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:default`, `:placeholder-shown`, `:open`, `:popover-open`, `:modal`, `:defined`, `:any-link`, `:link`, `:local-link` |
+| Painted pseudo-elements | `::before`, `::after`, `::marker`, `::first-letter`, `::footnote-call`, `::footnote-marker`, `::placeholder`, `::-webkit-input-placeholder`, `::picker-icon`, `::checkmark`, `::file-selector-button`, `::color-swatch`, `::slider-fill`, `::slider-thumb`, `::slider-track`, `::fill`, `::thumb`, `::track` |
+| Stylesheets | `@namespace`, `@media`, `@supports`, `@container`, `@layer`, `@scope`, `@property`, `@custom-media`, `@custom-selector`, `@function`, `@mixin`, `@apply`, `@contents`, `@private`, `@when`, `@else` |
+| Fonts and print | `@font-face`, `@font-feature-values`, `@font-palette-values`, `@counter-style`, `@color-profile`, `@position-try`, `@page`, `@footnote` |
+| Feature queries | `selector()`, `font-format()` and `font-tech()` |
+| Page geometry queries | `width`, `height`, `inline-size`, `block-size`, `aspect-ratio`, `orientation`, `resolution` and range comparisons |
+| Static media features | `color`, `color-index`, `monochrome`, `prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`, `prefers-reduced-transparency`, `prefers-reduced-data`, `forced-colors`, `inverted-colors`, `dynamic-range`, `color-gamut`, `update`, `overflow-block`, `overflow-inline`, `scripting` |
 
-Shared typed arithmetic supports calculated dimensions, box edges, text metrics,
-positions and transforms. Font units compute on the declaring element; percentages
-retain the consuming box's basis. Intrinsic dimensions support `min-content`,
-`max-content`, `fit-content` and static `calc-size()` calculations.
-
-Typed `attr()` supports raw strings, numeric units, `type()` and fallbacks.
-Attribute substitutions cannot supply resource URLs. `env()` supplies zero safe-area
-insets and a preferred text scale of one; unknown values require a fallback.
-Print conditions use 8-bit color, light colors and unchanged accessibility
-preferences. Font support queries report the formats and features the renderer
-can actually use. Imports and live device state remain excluded.
-
-Ordinary HTML text paints Unicode line/paragraph separators as spaces, matching Chromium.
-Ordinary newlines follow `white-space`.
+Pointer, focus and visited-link states use static print behavior.
 
 ### Cascade and custom properties
 
-Named, anonymous and nested `@layer` rules share order across stylesheets.
-Important declarations reverse that order. `revert-layer` restores the earlier
-layer; `revert` restores the element's user-agent and inherited styling.
-Shorthands reset omitted components and preserve later longhand overrides.
-CSS nesting supports `&`, selector lists and interleaved declarations.
-`@scope` supports explicit or owning-style roots, limits and scope proximity,
-including the existing shadow and slot boundaries.
-
-Custom properties preserve token boundaries and compute before inheritance.
-Missing variables, cycles and invalid substituted values use CSS defaulting for
-the affected property. Resource permissions and rendering limits still apply.
-Registered `@property` declarations support typed scalars, alternatives and lists,
-with their declared defaults and inheritance. Relative values use the declaring
-element's metrics. Invalid registrations are ignored. Use gradients directly in
-`background-image`. A gradient used as the value of a registered `<image>` property
-returns `:not_implemented`.
+Supports inheritance, `!important`, cascade layers, nesting, `@scope`,
+`@container`, CSS-wide keywords, `all`, `var()`, typed `@property` and
+`currentColor`. Layers support `revert-layer`, and nested selectors support
+`&`. Shadow styles support `:host()`, `:host-context()`,
+`::slotted()` and explicit `::part()` exports. `@supports selector(...)`
+checks one complex selector, including its nested selectors.
+Use gradients directly in `background-image`. A gradient assigned to a
+registered `<image>` custom property returns `:not_implemented`.
 
 ### Containment and container queries
 
-Size and inline-size containment use intrinsic placeholders for the affected
-axes. Layout and paint containment use an independent formatting context and
-clip descendant paint where required. In print, `content-visibility:auto`
-renders its children and `content-visibility:hidden` skips their paint.
-
-`@container` selects the nearest eligible ancestor by name and axis. Size
-conditions use the laid-out content box, and style conditions query custom
-properties. Container units use the nearest eligible ancestor for each axis,
-with the print viewport as the fallback. A query whose geometry keeps changing
-returns a diagnostic. Scroll-state conditions have no initial print state.
+Size, layout and paint containment apply in print. Size queries use the
+laid-out content box, style queries use custom properties, and container
+units fall back to the print viewport. `content-visibility: auto` shows child
+content in print. `content-visibility: hidden` skips child paint.
+Scroll-state queries have no initial print state.
 
 ### Static controls and viewport panels
 
-`field-sizing:content` sizes initial text fields and selects against their
-displayed content. Placeholder color, file chooser button paint, color swatches
-and selected range and gauge parts use the authored pseudo-element styles.
-Placeholder text stays separate from the PDF field value.
-
-Embedded viewport documents accept root scrollbar width, color and gutter
-properties. Gutters occupy layout space and scrollbar artwork uses the initial
-position. Static `zoom` scales computed box and text lengths.
-
-Block, flex and grid reading flows can set the logical text order in the PDF
-without moving the artwork. Scopes are resolved per page.
+`field-sizing: content` fits initial field values. Selected control parts and
+embedded scrollbars support styling. Static `zoom` scales computed lengths.
+Reading flows can set the PDF text order without moving the artwork.
 
 ### Advanced static layout
 
-Named anchors on boxes can position callouts within a containing block.
-`anchor()`, `anchor-size()`, `position-area` and `position-try` use the
-initial print geometry. A fallback can use a different area, flip a placement
-or select a named `@position-try` rule. Scoped names stay within their
-subtree. Static visibility checks can omit missing, hidden or overflowing
-callouts.
-
-Named flows move in-flow element or child content into block regions of equal
-definite widths. Regions can have different definite heights and live on
-different pages. Region breaks advance the flow and the last region uses its
-authored overflow policy. The selected Regions edition has no region-only
-style rules.
-
-Definite positioned exclusions reserve line space within their containing
-block. `wrap-through:none` skips that reservation. `shape-padding` reduces
-the usable line band of a definite `shape-inside` reference box.
-
-`line-grid:create` sets a grid from the selected font and line height.
-`line-snap` aligns line baselines or whole line boxes, and `box-snap` aligns
-block edges or text baselines. `line-height-step` and `block-step-size`
-control line and block rhythm independently.
-
-`grid-lanes` and `inline-grid-lanes` pack static cards into rows or columns
-with explicit spans and `fit-tolerance`. Grid and grid lanes can paint solid
-or patterned gap rules with break, visibility and inset controls. The
-renderer accepts a single width, style and color per rule axis.
-
-Selected border contours and corner shapes use bounded vector paths.
-`border-clip` and `border-limit` can restrict the visible part of an edge.
-Box-shadow longhands coordinate their layers using the offset list.
+| Feature | Support |
+| --- | --- |
+| Anchors | `anchor()`, `anchor-size()`, `position-area`, scoped names and position fallbacks |
+| Regions | Named flows across block regions of equal definite widths, with region breaks |
+| Shapes | Float shapes and images, basic `shape-inside` with a definite height, and positioned exclusions |
+| Line and block rhythm | `line-grid`, `line-snap`, `box-snap`, `line-height-step` and `block-step-size` |
+| Grid lanes | `grid-lanes` and `inline-grid-lanes` pack items into rows or columns with spans and `fit-tolerance`. Both grid layouts support gap rules. |
+| Flex and grid | Flex supports intrinsic and percentage bases, reverse wrapping and baseline alignment. Grid supports named lines and areas, `auto-fill`, `auto-fit`, dense placement and `subgrid`. |
 
 ### Declarative CSS values
 
-Use `@custom-media` and `@custom-selector` for aliases within a stylesheet.
-A selector alias has the specificity of its most specific branch.
-Circular aliases are ignored. Media tests use the print viewport.
-
-Use `@function` for static custom functions with typed parameters, defaults,
-and optional `returns` types. Definitions follow cascade layers and tree
-scope. Missing or invalid results default through the consuming property.
-`@mixin` and `@apply` expand within a stylesheet in declaration order.
-`@contents` accepts an authored block or a fallback, and `@private` keeps
-local values out of the element's public custom properties. URL tokens in
-function results and mixin arguments are unsupported. Author resource
-references directly in declarations so they retain their original owner.
-
-`@when`, `@else`, and the semicolon-separated branches of `if()` support
-static media and feature tests. `if()` can also check custom-property values.
-`first-valid()` selects the first valid whole value. `inherit()` reads a
-parent's custom property, and `sibling-index()` and `sibling-count()` use
-the element's tree position.
-
-`progress()`, `calc-mix()`, and the static interpolation functions accept
-numeric and dimensional values. Color interpolation uses the supported
-color spaces. Transform mixing and interpolation support compatible
-operation lists, including interpolation from identity. The renderer
-evaluates numeric easing, steps, and cubic Bézier easings without an
-animation timeline.
-
-`random()` and `random-item()` share a base within a render according to
-their named, element, and property cache keys. Specify `fixed <number>` for
-a reproducible base across renders. `cycle()` selects the value after the
-inherited value in its list, or starts with the first value.
-
-### Positioning and transforms
-
-Static, relative, absolute, fixed and printed sticky positioning are supported.
-Fixed artwork repeats on each page. Native controls appear on their first page only.
-A transformed containing block keeps its fixed
-children local. Sticky uses the initial print scrollport before pagination and
-retains its normal flow allocation. No scrolling is simulated. Transforms move
-artwork without reflow. Isolation, layout/paint containment and positioned stacking
-contexts preserve paint order. Static 3D projection and flattening are described
-under compositing below. Child-document form repetition restrictions still apply.
-
-Logical sizes, edges and insets follow `writing-mode` and `direction` during the
-cascade. Vertical and sideways text use the glyph orientation and font metrics
-described under typography below. Aspect ratios use the selected content or border box, and definite
-ratio-derived heights resolve descendant percentages. Flow roots contain margins;
-ordinary blocks collapse adjoining positive and negative margin sets.
-
-Flex layout supports intrinsic and percentage bases, automatic content minima,
-min/max freezing, reverse wrapping and shared first/last baseline alignment.
-Flex and grid accept `place-*` shorthands, safe/unsafe positions and distributed
-alignment. Grid supports named lines and areas, template shorthands, intrinsic
-and fit-content tracks, auto-fill/auto-fit, dense placement and subgrid tracks,
-names and gaps. Orthogonal flex/grid items retain their own writing plane;
-subgrids map inherited tracks and intrinsic contributions across those axes.
-
-Floats support physical and inline edges, clearance and formatting-context
-avoidance. `shape-outside` accepts circles, ellipses, rounded insets, polygons,
-reference boxes and images, with margins and alpha thresholds. Shape images use
-the ordinary image permissions and resource budgets. Selected `shape-inside`
-behavior supports basic shapes in boxes with a definite height; complete
-exclusions and multiple inside intervals remain unsupported.
-
-Multi-column blocks support column counts and preferred widths, normal or
-explicit gaps, rules, spanning blocks, column breaks and bounded balancing.
-Spanners can cross normal block ancestors; separate formatting contexts and
-fixed-position containing blocks stop that propagation.
-Definite-height blocks can overflow into additional horizontal columns.
-Automatic-height blocks use the remaining first-page space and continue in
-column sets on later pages. Flex/grid
-continuations retain whole lines and fitting item rows; nested columns use the
-final outer fragmentainer height when assigning their text.
-
-`visibility:hidden` preserves allocation and allows visible descendants;
-`force-hidden` suppresses the entire subtree. Hidden artwork creates no links or
-fields. Collapsed table tracks retain intrinsic sizing before removal; collapsed
-flex items retain a cross-axis strut. CSS table and ruby roles gain anonymous owners.
-
-Overflow axes and clip margins keep paint and annotation coordinates together.
-Text ellipses respect shaped clusters and painted positions. Static `line-clamp`
-uses the 21 March 2023 Overflow 4 grammar, including `max-lines`, `block-ellipsis`
-and `continue:discard`. Ordinary descendants share the line budget; independent
-formatting contexts keep their own line counts. `max-lines` alone does not force
-page breaks. These features do not add interactive scrolling.
-
-## Render options
-
-Pass options to `HtmlToPdf.render/2` or `render_file/3`.
-
-| Option | Default | Use |
-| --- | --- | --- |
-| `:page_size` | `:a4` | Named size, orientation tuple, dimension string or numeric tuple |
-| `:margin` | `0` | Points, CSS string or side map |
-| `:html_recovery` | `false` | Enable supported HTML recovery |
-| `:stylesheets` | `[]` | List of `{:css, css}` or `{:file, path}` |
-| `:base_url` | None | URL resolution base; a local directory also authorizes assets beneath it |
-| `:assets` | `%{}` | Map references to `{:bytes, bytes}` or `{:file, path}` |
-| `:asset_resolver` | None | Callback supplying approved asset bytes |
-| `:print_viewport` | Page-derived | Positive `{width, height}` in CSS pixels |
-| `:image_selection_density` | `1` | Positive responsive-image density |
-| `:default_font` | `"DejaVu Sans"` | Family name or fallback list |
-| `:fonts` | `[]` | Font definitions with `:family` and `:path` or `:data` |
-| `:system_font_discovery` | `true` | Look up installed fonts |
-| `:hyphenation_dictionaries` | `%{}` | Supply language-specific patterns and exceptions for automatic hyphenation. See [Automatic hyphenation and tabs](html-to-pdf-examples.md#automatic-hyphenation-and-tabs). |
-| `:unsupported_glyphs` | `:replace` | Replace missing characters or use `:error` |
-| `:compress_streams` | `true` | Compress eligible PDF streams |
-| `:subset_fonts` | `true` | Embed only needed TrueType or CFF outlines when permitted |
-| `:forms` | `:interactive` | Editable fields or `:static` artwork |
-| `:tagged` | `false` | Include the HTML reading order and semantics in the PDF. Tagged content inside a composited CSS group returns `:unsupported_pdf_feature`. See [Tagged HTML](html-to-pdf-examples.md#tagged-html). |
-| `:lang` | Root `<html lang>` for tagged output | A valid BCP 47 tag overrides the root language. Supply it for a tagged fragment or a tagged document without a valid root language. |
-| `:pdf_version` | `1` | Integer `1` writes PDF 1.7. Integer `2` writes PDF 2.0 |
-| `:output_intent` | None | Document output intent with a caller-supplied ICC profile |
-| `:page_output_intents` | `%{}` | PDF 2.0 output intents keyed by one-based page number after pagination |
-| `:metadata` | HTML title | Document information such as title and author |
-| `:outlines` | CSS-authored bookmarks | Omit or pass `nil` to use CSS. Pass `false` to disable bookmarks, `:headings` for visible headings, or a list for explicit bookmarks |
-| `:page_furniture` | Disabled | Header/footer templates and page-number tokens |
-
-A filesystem `:base_url` also resolves relative navigation links. For example,
-`href="guide.pdf"` can embed an absolute `file:` URI containing the local build
-directory in the PDF. Use absolute HTTPS links for published navigation and
-fragment links for destinations within the document.
-
-An output intent takes `:icc_profile` bytes, a `:subtype` of `GTS_PDFX`,
-`GTS_PDFA1` or `ISO_PDFE1`, and an `:output_condition_identifier`. Use a
-human-readable `:description` for a custom condition. Registered conditions can
-supply `:registry_name`. The supported ICC profile color spaces are Gray, RGB and
-CMYK. Supply an ICC v2 or v4 profile with the required tags for its model and
-class. LUT-based profiles need both transform directions. A page-level intent overrides a document-level intent with the same
-subtype on that page.
-
-### Page size and margins
-
-| Setting | Examples and limits |
-| --- | --- |
-| Page size | `:a4`, `:letter`, `{:a4, :landscape}` or `"100mm 60mm"` |
-| Numeric sizes | Both values ≤ 20: inches; otherwise points |
-| Margins | `36`, `"18mm 12mm"` or `%{top: 36, bottom: "12mm"}` |
-| `@page` | Named pages, `:first`, `:left`, `:right` and `:blank` selectors, page-specific geometry and decoration |
-| Print output | `page-orientation` rotation, crop and cross marks, bleed, and PDF trim and bleed boxes |
-
-Explicit `:page_size` and `:margin` options override CSS page sizes and margins.
-Stylesheet media queries use the requested page size, including margins, before
-CSS `@page` rules apply. Set `:print_viewport` to choose a different size for queries.
-
-When upgrading from v1.1.0, check templates that already set `page-orientation`,
-`marks` or `bleed`. A quarter turn swaps the finished page's width and height.
-Print marks and bleed can make the PDF sheet larger than the trimmed page.
-
-### Paged publishing
-
-| Feature | Supported behavior |
-| --- | --- |
-| Page selectors | Physical `:nth(An+B)` and named `:nth(An+B of name)` page groups. A named element with a forced page break establishes a group, which can contain pages belonging to another group. |
-| Running content | All 16 page-margin boxes, `counter(page)`, `counter(pages)`, `string-set` and `position: running(name)`. The draft `running: name` spelling also keeps a copy in body flow. |
-| References | `target-counter()`, `target-text()` and `leader()` for same-document references and tables of contents |
-| Breaks | Forced and avoided page/column break controls, recto/verso pages, and selected `box-decoration-break` and `margin-break` behavior |
-| Footnotes | `float: footnote`, `::footnote-call`, `::footnote-marker`, `@footnote`, keep policies and continuation across pages |
-| Floats | Static page and column placement, deferral, offsets and continuation |
-| Bookmarks | `bookmark-level`, `bookmark-label` and `bookmark-state`. Explicit `:outlines` options select the API outline behavior. |
-
-Reference targets need an ID in the same document. Running content keeps the
-source element's resource permissions. Pagination returns a diagnostic when it
-repeats a state, exhausts a resource budget or cannot advance through an
-oversized allocation across different page widths. Footnote and float
-continuations use one page size and margin configuration. Counter styles are visual.
-Spoken counter styles and live browser state are outside this static rendering
-subset.
-
-## Tables
+Supports typed calculations, `min-content`, `max-content`, `fit-content` and
+static `calc-size()`. Viewport units use the static print viewport or the
+embedded document's own viewport.
 
 | Feature | Support |
 | --- | --- |
-| Layout | Automatic/fixed sizing, nested tables, separate/collapsed borders |
-| Spans | `colspan` and `rowspan` are supported. Rowspans stop at the row-group boundary, and `rowspan="0"` extends to that boundary. |
-| Tagged cells | PDF cell spans reflect the printed grid. Header cells with `scope="row"` or `scope="col"` carry the corresponding PDF scope. Explicit `headers` references and group scopes are outside the tagged PDF subset. |
-| Empty cells | `empty-cells: show/hide` in separate-border tables; ignored with collapsed borders |
+| Numeric functions | `calc()`, `min()`, `max()`, `clamp()`, `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `hypot()`, `pow()`, `sqrt()`, `log()`, `exp()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()` |
+| Physical and font units | `pt`, `px`, `in`, `cm`, `mm`, `pc`, `q`, `em`, `rem`, `ex`, `rex`, `cap`, `rcap`, `ch`, `rch`, `ic`, `ric`, `lh`, `rlh` |
+| Viewport units | `vw`, `vh`, `vi`, `vb`, `vmin`, `vmax` and their small (`svw`, `svh`, `svi`, `svb`, `svmin`, `svmax`), large (`lvw`, `lvh`, `lvi`, `lvb`, `lvmin`, `lvmax`) and dynamic (`dvw`, `dvh`, `dvi`, `dvb`, `dvmin`, `dvmax`) forms |
+| Container units | `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax` |
+| Substitution | Typed `attr()` with fallbacks and selected `env()` values. Put resource URLs directly in declarations. |
+| Reuse | `@custom-media`, `@custom-selector`, typed `@function`, `@mixin`, `@apply`, `@contents` and `@private` |
+| Conditions and tree values | `@when`, `@else`, `if()`, `first-valid()`, `inherit()`, `sibling-index()` and `sibling-count()` |
+| Static numeric and style values | `progress()`, `calc-mix()`, interpolation, easing, `random()`, `random-item()` and `cycle()`. Use `fixed <number>` for repeatable random values. |
 
-With `width: auto`, tables can take up the available inline width even when a
-browser would shrink a short table to its contents. Set an explicit table width
-when a compact printed table is required.
+### Positioning and transforms
 
-Automatic tables can exceed their CSS `width` when cell contents need more space.
-The renderer preserves text size and does not shrink the page to fit; content
-beyond the page edge is clipped. Use a wider page or reduce content widths.
-Compared with v1.0.0, columns now preserve their minimum content widths instead
-of squeezing them and overlapping text. Existing narrow-page templates may
-therefore wrap differently or extend farther beyond the page.
+Static, relative, absolute, fixed and sticky positioning work in print.
+Fixed artwork repeats on each page. Native controls appear on their first
+page only. Sticky uses the initial scroll position. Transforms change paint
+without reflow. [Effects and form limits](#compositing-effects-and-static-transforms)
 
-A `script` or `template` directly inside `td`, `th` or `caption` fails validation,
-including scripts that hold only JSON data. Place it outside the table when
-printing the surrounding cell or caption text.
+Clipping applies to artwork and interactive regions. `visibility: hidden`
+reserves space and allows visible descendants. `force-hidden` hides the whole
+subtree. Static line clamping supports
+`max-lines`, `block-ellipsis` and `continue: discard` from the 21 March 2023
+Overflow 4 draft.
+
+## Render options
+
+Pass options to `HtmlToPdf.render/2` or `HtmlToPdf.render_file/3`.
+
+### HTML and layout options
+
+| Option | Default or use |
+| --- | --- |
+| `:page_size`, `:margin` | A4, zero margin. See [page setup](#page-size-and-margins). |
+| `:print_viewport` | Derived from the page. Override with positive `{width, height}` in CSS pixels. |
+| `:html_recovery` | `false` |
+| `:stylesheets` | List of `{:css, css}` or `{:file, path}` |
+| `:page_furniture` | Header and footer templates. Disabled by default. |
+
+### Image and font options
+
+| Option | Default or use |
+| --- | --- |
+| `:base_url`, `:assets`, `:asset_resolver` | Optional [asset sources](#assets-and-local-files) |
+| `:image_selection_density` | `1`, used for responsive images and `image-set()` |
+| `:default_font`, `:fonts` | DejaVu Sans by default. Register fonts with `:family` and `:path` or `:data`. |
+| `:system_font_discovery` | `true`. Set to `false` and supply fonts for reproducible output. |
+| `:hyphenation_dictionaries` | Language patterns or exceptions supplied by the caller. [Example](html-to-pdf-examples.md#automatic-hyphenation-and-tabs) |
+| `:unsupported_glyphs` | `:replace` or `:error` |
+
+### PDF output options
+
+| Option | Default or use |
+| --- | --- |
+| `:pdf_version` | `1` for PDF 1.7 by default. Set `2` for PDF 2.0. |
+| `:encryption` | Optional password protection. [Encryption options](pdf-reader.md#write-a-protected-pdf) |
+| `:compress_streams`, `:subset_fonts` | Both `true` |
+| `:forms` | `:interactive` or `:static` |
+| `:tagged`, `:lang` | Set `tagged: true` for reading order and semantics. `:lang` overrides root `<html lang>`. Supply a valid BCP 47 tag for a fragment or a document without a valid root language. Tagged content inside a composited CSS group returns `:unsupported_pdf_feature`. [Example](html-to-pdf-examples.md#tagged-html) |
+| `:metadata` | Title, author and other document information. Defaults to the HTML title and supported meta tags. |
+| `:outlines` | CSS bookmarks by default. Pass `false` to disable, `:headings` for visible headings, or a list for explicit bookmarks. |
+| `:output_intent`, `:page_output_intents` | Optional ICC profiles for the document or, in PDF 2.0, for individual pages keyed by one-based page number. |
+
+For an output intent, supply `:icc_profile`, `:subtype` and
+`:output_condition_identifier`. Supported subtypes are `GTS_PDFX`,
+`GTS_PDFA1` and `ISO_PDFE1`. Use an ICC v2 or v4 Gray, RGB or CMYK profile
+with the tags its model and class require. LUT profiles need both transform
+directions. Supply `:description` for a custom condition and optionally
+`:registry_name` for a registered one. A page intent overrides the matching
+document subtype on that page.
+
+### Page size and margins
+
+| Setting | Examples |
+| --- | --- |
+| Page size | `:a4`, `:letter`, `{:a4, :landscape}`, `"100mm 60mm"` |
+| Numeric sizes | Inches when both values are at most 20. Points otherwise. |
+| Margins | `36`, `"18mm 12mm"`, `%{top: 36, bottom: "12mm"}` |
+| `@page` | Named pages, `:first`, `:left`, `:right`, `:blank`, `size`, `page-orientation`, `marks` and `bleed` |
+
+Explicit size and margin options override CSS. Media queries use the requested
+page size before `@page` applies. Set `:print_viewport` to override the query
+size. A quarter turn swaps the finished page dimensions. Marks and bleed can
+make the sheet larger than the trimmed page.
+
+### Paged publishing
+
+| Feature | Support |
+| --- | --- |
+| Page groups | Physical `:nth(An+B)` and named `:nth(An+B of name)` |
+| Running content | All 16 margin boxes, `counter(page)`, `counter(pages)`, `string-set`, `position: running(name)` and draft `running: name` |
+| Margin boxes | `@top-left-corner`, `@top-left`, `@top-center`, `@top-right`, `@top-right-corner`, `@bottom-left-corner`, `@bottom-left`, `@bottom-center`, `@bottom-right`, `@bottom-right-corner`, `@left-top`, `@left-middle`, `@left-bottom`, `@right-top`, `@right-middle`, `@right-bottom` |
+| Cross-references | `target-counter()`, `target-text()` and `leader()`. Give each target a same-document ID. |
+| Breaks | Page and column breaks, recto/verso pages, selected `box-decoration-break` and `margin-break` |
+| Footnotes and floats | `float: footnote`, page and column floats, placement, deferral and continuation. Continuations use one page size and margin configuration. |
+| Bookmarks | `bookmark-level`, `bookmark-label` and `bookmark-state` |
+
+## Tables
+
+Tables support automatic and fixed layout, nesting, separate or collapsed
+borders, `rowspan` and `colspan`. `empty-cells` applies to separate borders.
+`rowspan="0"` extends to the end of its
+row group. PDF tags carry `scope="row"` and `scope="col"`. They omit
+`headers` references and row or column group scopes.
+
+Use an explicit width for compact tables. Wide cell contents can still push a
+table past that width and clip at the page edge. Widen the page or narrow the
+content if needed. Put `script` and `template` outside table cells and captions.
 
 ### Table page breaks
 
-| Content | Behavior |
-| --- | --- |
-| `<thead>` | Repeats in ordinary tables |
-| `<tbody>` | `break-inside: avoid` keeps fitting groups together; larger groups split between rows |
-| Individual rows | Continue at whole-line or atomic boundaries when they cannot fit; spanning cells retain their source geometry |
-| Oversized inline-block tables | Slice across pages without repeating headings |
+- Ordinary tables repeat `<thead>`. Oversized inline-block tables split
+  without repeating headers.
+- `break-inside: avoid` keeps a `<tbody>` together when it fits. Larger groups
+  split between rows, and oversized rows split at whole-line or atomic boundaries.
 
-[Grouped table example](html-to-pdf-examples.md#paginate-a-table-with-row-groups).
+[Paginated table example](html-to-pdf-examples.md#paginate-a-table-with-row-groups)
 
 ## Images and backgrounds
 
 | Feature | Support |
 | --- | --- |
-| Formats | PNG, JPEG and rasterized SVG; [image restrictions](image-processing.md) |
-| SVG text and links | Text becomes pixels; internal links are inactive |
-| Image styling | `object-fit`, `object-position`, rectangular `object-view-box`, `image-orientation`, `image-resolution` and `image-rendering` |
-| CSS images | URLs, linear/radial/conic gradients and their repeating forms, `image-set()`, static `image()`, `cross-fade()`, and same-document `element(#id)` for static images |
-| Backgrounds | Ordered layers, shorthand resets, independent sizes/positions/repetition, origin/clip boxes and fixed page attachment |
+| Formats | PNG, JPEG and SVG. SVG renders as pixels with inactive internal links. [Image restrictions](image-processing.md) |
+| Image styling | `object-fit`, `object-position`, rectangular `object-view-box`, Exif orientation, `image-resolution: from-image` and `image-rendering` (`smooth`, `high-quality`, `crisp-edges`, `pixelated`) |
+| CSS images | `linear-gradient()`, `radial-gradient()`, `conic-gradient()`, `repeating-linear-gradient()`, `repeating-radial-gradient()`, `repeating-conic-gradient()`, `image-set()`, `-webkit-image-set()`, static `image()`, `cross-fade()`, `element(#id)` |
+| Backgrounds | Multiple layers, independent sizes and positions, repeated tiles, clipping and fixed page attachment |
+| SVG parameters | `link-parameters: param(--name, value)`, `#param(--name,value)` fragments and quoted `url()` modifiers. SVG paint reads them with `env()`. Values are literal colors, numbers or simple lengths. |
 
-`image-set()` uses `:image_selection_density`, shared with responsive HTML images.
-Only the selected supported source is loaded. Static `image()` supports direction,
-a color fallback for an unavailable or undecodable image, and pixel or percentage
-`#xywh` crops on decoded PNG or SVG surfaces. `cross-fade()` samples these surfaces
-and generated color/gradient layers in premultiplied sRGB. JPEG remains available
-as an ordinary image. `element(#id)` selects the static `src` of a same-document
-`img` without responsive sources, in documents without shadow roots. Permission
-denials and resource-limit failures retain their diagnostics.
-
-External SVG image paint accepts `link-parameters: param(--name, value)`,
-`#param(--name,value)` fragments, and quoted `url()` modifiers. An SVG can
-read these values with `env(--name, fallback)` in paint attributes and styles.
-Values are limited to literal colors and numbers or simple lengths. The SVG's
-own resource permissions apply. Segment and repeating markers support straight
-lines and polylines. Offset marker knockouts and dash adjustments apply to
-single straight segments, and inside/outside strokes apply to unrounded solid
-rectangles with miter joins.
-
-Raster orientation uses Exif metadata by default. `image-orientation:none` retains
-the encoded orientation. `image-resolution:from-image` opts into Exif/JFIF or PNG
-resolution metadata; an explicit resolution and optional `snap` are also supported.
-Malformed optional metadata is ignored. SVG keeps its own viewport sizing.
-Rendering quality maps to the PDF image interpolation hint: `smooth` and
-`high-quality` enable interpolation, while `crisp-edges` and `pixelated` disable
-it. The PDF viewer controls the final sampling.
-
-Background layers cycle shorter longhand lists independently. `round` and `space`
-work on each axis. `scroll` and `local` share the unscrolled static geometry;
-`fixed` uses the final PDF page viewport and retains each fragment's clip.
-Explicit background sizes avoid differences between browser print viewports and
-implicit gradient canvases. Root/body canvas propagation is separate from
-fragmented element painting. Generated images and repeated tiles use the existing
-shared image, raster, work and entry budgets.
+`image-set()` loads the selected source. Static `image()` can use a color
+fallback or crop PNG and SVG surfaces with `#xywh`. Use PNG, SVG, colors or gradients in
+`cross-fade()`. `element(#id)` needs a same-document `img` with a static
+source and a document without shadow roots.
 
 ### Colors and box painting
 
-| Feature | Support |
+| Feature | Supported inputs |
 | --- | --- |
-| Color spaces | sRGB, linear sRGB, Display P3, A98 RGB, ProPhoto RGB, Rec. 2020, XYZ D50/D65, Lab/LCH, Oklab/Oklch, HSL and HWB |
-| Color functions | Relative colors, missing components, `color-mix()`, `light-dark()` and deterministic system colors |
-| Print color input | Named RGB ICC matrix profiles, `device-cmyk()`, `hdr-color()` and Rec. 2100 linear, PQ and HLG, ICtCp, Jzazbz and JzCzhz input |
-| Interpolation | Premultiplied alpha, selected color spaces, hue paths, gradient stop fixup, double positions and transition hints |
-| Corners | Physical and logical corner longhands, elliptical pairs, percentages and proportional overlap reduction |
-| Borders | Border images with independent slices, widths, outsets, edge repetition and optional center fill |
-| Additional paint | Outlines and offsets, ordered outer/inset box shadows, inherited `-webkit-text-fill-color` and text stroke |
+| Colors | Named and system colors, hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, relative colors, `color-mix()`, `light-dark()` |
+| Color spaces | `srgb`, `srgb-linear`, `display-p3`, `display-p3-linear`, `a98-rgb`, `prophoto-rgb`, `rec2020`, `xyz`, `xyz-d50`, `xyz-d65`, Lab/LCH, Oklab/Oklch, HSL and HWB |
+| Profiles, CMYK and HDR | `@color-profile` with authorized ICC RGB matrix profiles, `device-cmyk()`, `hdr-color()`, `rec2100-linear`, `rec2100-pq`, `rec2100-hlg`, `ictcp()`, `jzazbz()` and `jzczhz()` |
 
-Conversions and mixing retain extended channels until the paint boundary. Output
-uses component-clipped sRGB in PDF DeviceRGB. `@color-profile` reads authorized
-ICC v2/v4 RGB matrix profiles with relative colorimetric intent and simple or
-table tone curves. CMYK uses the CSS conversion to sRGB. HDR uses zero stops of
-print headroom and diffuse white as its luminance reference. Gradients use the
-legacy sRGB default unless an interpolation space is specified with `in`.
+Paint converts to sRGB. Gradients accept an explicit interpolation space.
+Print uses the light palette by default. `color-scheme: dark` selects the dark
+palette. Both `economy` and `exact` keep authored colors.
 
-The print environment prefers light when both color schemes are offered.
-`color-scheme:dark` selects the dark system/control palette. Authored colors take
-precedence over control defaults. Forced colors are inactive, and both `economy`
-and `exact` print adjustment retain authored paint in generated PDFs.
-
-Border images stretch their admitted source slices without changing layout
-dimensions. SVG sources remain converter-backed images; percentage slices avoid
-dependence on their raster sampling density. HTML text fill/stroke keeps PDF text
-operators and logical extraction. SVG text retains the converter's existing
-image/text ownership rules.
+Boxes support rounded corners, selected contours, border images, outlines,
+shadows, text fill and text stroke.
 
 ### Compositing, effects and static transforms
 
-| Feature | Support |
+Supports opacity and blend modes, filters, clips, image masks, affine and
+static 3D transforms, and offset paths. Ordinary affine artwork stays
+vector where possible. Rasterized effects retain logical text and links.
+
+| Feature | Examples of supported values |
 | --- | --- |
-| Compositing | Element/group opacity, the sixteen standard blend modes, background layer blending and isolation |
-| Filters | Static blur, drop shadow and color functions; owned same-document SVG filter graphs; backdrop filtering |
-| Clipping and masking | Basic shapes and SVG path clips, layered alpha/luminance image masks, mask composites and nine-part mask borders |
-| Affine transforms | Transform boxes and origins; individual translate, rotate and scale before the transform list |
-| Projective transforms | Static 4x4 matrices, perspective and origins, preserve-3d, flattening boundaries, hidden backfaces and intersecting paint planes |
-| Offset paths | Static path strings, basic shapes, geometry boxes and rays; distance, position, anchor, rotation and the offset shorthand |
+| Filters | `blur()`, `drop-shadow()`, `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()` and supported same-document SVG filter graphs |
+| Clip and shape functions | `circle()`, `ellipse()`, `inset()`, `polygon()` and supported `path()` clips |
+| Offset paths | `path()`, `ray()`, basic shapes and geometry boxes |
+| 3D | `matrix3d()`, `perspective()`, `preserve-3d`, `backface-visibility` and flattened 3D groups |
 
-Group opacity applies once to overlapping descendants. Ordinary affine artwork
-keeps native PDF instructions. Filters, masks and projective scenes use bounded
-raster artwork at the shared SVG sampling scale, with logical text and separate
-link geometry retained. Clipped link regions follow source contours, including
-perspective projection. Open offset paths clamp distance at their endpoints;
-closed paths wrap, and rays use their specified containment rules.
-
-Rasterized effects, projective scenes and CSS opacity/blend groups require
-`forms: :static` for controls. Editable PDF widgets repaint outside the page's
-CSS compositing groups, so those combinations return an actionable diagnostic.
-Text in these effects requires selected embedded glyph outlines. Complex source
-border styles and chained referenced filter graphs return diagnostics; use solid
-borders or separate nested effect elements. Filter references stay within their
-selected document/tree scope and reuse already authorized image resources.
-Mask URLs load authorized images; SVG `<mask>` references are not accepted.
-Offset path strings and basic shapes are supported; SVG URL offset-path
-references are not currently accepted. Extreme intermediate scenes that cross
-the eye plane without a finite flattening canvas return a projection diagnostic.
-No animation or scripting is sampled.
-
-Selected static `-webkit-` background, corner, shadow, box-sizing, flex, column,
-appearance, transform, print-adjustment and text spellings share their standard
-validators and cascade targets. Legacy box orient/align/pack/flex/order spellings
-map to the corresponding flex properties. Animation and interaction aliases are
-not included.
-
-SVG geometry, fills, strokes, dash patterns, markers, paint order and rendering
-hints pass through the existing SVG converter. SVG-only presentation properties
-do not become HTML box properties.
+Use `forms: :static` for controls in rasterized effects, 3D scenes and
+opacity or blend groups. Text in those effects needs embedded glyph
+outlines. Mask URLs must load images. SVG `<mask>` and URL offset paths
+are unsupported.
 
 ### Assets and local files
 
-| Setting | Behavior |
+| Source | How to use it |
 | --- | --- |
-| Resolution order | `:assets` → authorized local files → `:asset_resolver`; no fallback on resource limits |
-| Local files | Require a directory `:base_url`; `render_file/3` does not infer it |
-| Path checks | Traversal and symlinks checked; use trusted directories or approved bytes |
-| Explicit file paths | Caller-configured asset mappings, fonts and stylesheets are trusted |
-| Other sources | Supported data URIs; remote resources are never fetched |
-| Resolver request | `%{reference: reference, kind: kind}`; kind is `:image`, `:background_image`, `:font` or `:color_profile` |
-| Resolver return | `{:ok, bytes}`, `:not_found` or `{:error, reason}` |
-| Callback execution | Disposable operation worker; shares [operation limits](resource-limits.md#operation-allowance) |
+| `:assets` | Map a reference to `{:bytes, bytes}` or `{:file, path}`. |
+| Local files | Set a directory as `:base_url` to allow files beneath it. `render_file/3` does not infer the directory. |
+| `:asset_resolver` | Accept `%{reference: reference, kind: kind}`. Return `{:ok, bytes}`, `:not_found` or `{:error, reason}`. Kinds are `:image`, `:background_image`, `:font` and `:color_profile`. |
+| Data URIs | Supported for eligible resources. Remote URLs require caller-supplied assets. |
 
-A top-level stylesheet can request ICC profile bytes with `:color_profile` for an
-`@color-profile` URL. Embedded child documents resolve profile URLs through their
-local resource policy and do not call the resolver.
-
-[Asset examples](html-to-pdf-examples.md#load-local-images).
+The renderer checks mappings first, then authorized local files, then the
+resolver. Resource-limit failures stop resolution. A local `:base_url` can
+also put absolute `file:` links in the output. Use HTTPS links for published
+documents. [Asset examples](html-to-pdf-examples.md#load-local-images)
 
 ### Resolver process context
 
-When upgrading from v1.0.0, update callbacks that depend on the calling process.
-`self()` identifies the worker, caller process dictionary entries are not
-inherited, and private ETS tables remain accessible only to their owner.
-
-Read needed values in the caller before creating the callback, then capture
-those values in its closure. Capturing a private ETS table identifier does not
-grant the worker access. Capture the caller PID before rendering when a callback
-needs to send it messages.
-
-The [logo resolver example](html-to-pdf-examples.md#load-local-images) reads
-`logo_png` before rendering and captures the bytes. For caller-stored images,
-replace that read with `Process.get(:logo_png)` or a caller-side ETS lookup.
+Callbacks run in a worker. Read process dictionary or private ETS values
+before rendering and capture the values in the callback. Capture the caller
+PID if you need to send messages back. [Resource limits](resource-limits.md#operation-allowance)
 
 ## Fonts and text
 
-CSS `text-transform: uppercase` uses Unicode uppercase mapping for Greek.
-It retains tonos, so `Αθήνα` prints as `ΑΘΉΝΑ`. Supply the intended uppercase
-text directly when Greek print spelling calls for accent removal or an added diaeresis.
+DejaVu Sans is bundled. You can supply embeddable TrueType, CFF/CFF2
+OpenType, WOFF/WOFF2 or a collection face. `:collection_index` starts at
+zero. Missing glyphs use fallback fonts before replacement.
+[Register a font](html-to-pdf-examples.md#register-a-font)
 
-
-| Setting | Support |
+| What you need | Support |
 | --- | --- |
-| Default | DejaVu Sans; installed-font discovery enabled |
-| Consistent output | Supply fonts and set `system_font_discovery: false` |
-| Custom fonts | Embeddable TrueType, CFF/CFF2 OpenType, WOFF/WOFF2 and selected collection faces; [registration example](html-to-pdf-examples.md#register-a-font) |
-| Face selection | Ordered families; CSS directional weight and width matching, weight/width ranges, italic/oblique descriptors and Unicode ranges. Supply `collection_index` to select a collection face, starting at zero |
-| Missing characters | Fallback fonts, then replacement; use `unsupported_glyphs: :error` to fail |
+| Variable fonts | Static instances selected by weight, width, style, optical sizing or explicit axes. Named instances, `avar`, TrueType `gvar` and CFF2 blends are supported. [Example](html-to-pdf-examples.md#variable-fonts-and-controls) |
+| Shaping | OpenType GSUB and GPOS, ligatures, kerning, Arabic joining, Syriac contextual forms and supported Indic syllable shaping |
+| Font metrics | `size-adjust`, `ascent-override`, `descent-override`, `line-gap-override` and `font-size-adjust` |
+| Color glyphs | COLR v0/v1, CPAL palettes, `sbix` PNG/JPEG, supported CBDT/CBLC PNG and BGRA strikes, and static SVG glyphs. Color text stays selectable. |
+| Emoji | Variation selectors and supported ZWJ sequences need a font that covers the whole sequence. Missing sequences follow `:unsupported_glyphs`. |
+| Wrapping | Unicode 17 line breaking, `word-break`, `overflow-wrap`, `line-break` and static `text-wrap` values `auto`, `stable`, `balance` and `pretty` |
+| Spaces and tabs | `white-space`, `tab-size`, `word-spacing`, `text-indent`, justification and hanging punctuation |
+| Hyphenation | Supply language dictionaries for `hyphens: auto`. [Example](html-to-pdf-examples.md#automatic-hyphenation-and-tabs) |
+| Writing direction | `dir`, `<bdi>`, `<bdo>`, `direction`, `unicode-bidi` and horizontal, vertical and sideways `writing-mode`. Copied text keeps its logical order. |
+| Text styling | Text decorations, shadows, emphasis, ruby, initial letters, line-edge trimming and baseline alignment |
 
-Text boxes support first- and last-line edge trimming with `text-box-trim`,
-`text-box-edge` and `text-box`. `line-fit-edge` uses text, cap-height,
-x-height and alphabetic font metrics. `text-fit` grows or shrinks plain text
-lines. Superscript and subscript face descriptors override the size and baseline
-shift of synthesized horizontal glyphs.
-
-CFF 1 fonts preserve source charstrings, hints and local/global subroutine ownership
-when converted to CID-keyed PDF fonts. Each document character code keeps its own
-Unicode extraction map, including aliases sharing one glyph. Legacy `seac`
-composition is evaluated before embedding. Type 2 `random` uses a reproducible
-per-glyph sequence, seeded from `initialRandomSeed` and the glyph ID; its evaluated
-outline is frozen in the PDF. Large evaluated programs use bounded subroutines.
-
-Variable fonts become static instances before layout and embedding. Axis values
-are clamped to their declared ranges; named instances, `avar` mappings, TrueType
-`gvar` outlines, CFF2 blends and horizontal, vertical and global variation metrics
-use the selected coordinates. CSS weight, width, style, optical sizing and explicit
-variation settings participate in selection. Font configuration examples are in
-[variable fonts and controls](html-to-pdf-examples.md#variable-fonts-and-controls).
-
-| Control | Support |
-| --- | --- |
-| Features and language | Feature/variation settings, kerning, variant subproperties, language overrides and named `@font-feature-values` definitions share one selection plan |
-| Execution | GSUB substitutions, ligatures and contextual/chaining/reverse lookups; GPOS pair, cursive, mark and contextual positioning. Script/language systems, variation-selected features and kerning controls participate in shaping |
-| Synthesis | Permitted synthetic bold, oblique, caps and script-position glyphs; `font-synthesis` and its subproperties can disable synthesis |
-| Font metrics | `size-adjust`, ascent/descent/line-gap overrides and `font-size-adjust`, including a primary-face `from-font` reference for fallback |
-| Color bitmaps | `sbix` PNG/JPEG, duplicate glyphs and density selection; applicable CBDT/CBLC PNG and 32-bit BGRA records with strike metrics |
-| Color vectors | COLR v0 layers; bounded COLR v1 paint graphs, gradients, transforms and composition; CPAL light/dark and named `@font-palette-values` overrides |
-| SVG glyphs | Static plain/gzip SVG, selected glyph IDs, palette/current-color substitution and embedded PNG/JPEG. No animation or external file/network resources |
-
-Color artwork retains logical Unicode and an invisible selected text run for PDF
-selection geometry. Font embedding restrictions still apply. TIFF and
-other unimplemented bitmap encodings return a diagnostic. Emoji presentation,
-variation selectors and supported ZWJ sequences select a covering font for the
-complete cluster. Missing sequences follow the configured unsupported-glyph policy.
-
-Paragraph bidi resolution supports HTML `dir`, `bdi`, `bdo` and CSS `direction`
-and `unicode-bidi`. Lines retain logical extraction order while glyphs and links
-use visual positions. OpenType shaping includes Arabic joining, Syriac contextual
-forms and the supported Indic syllable stages. A selected font must contain the
-required glyphs and layout tables.
-
-Extended grapheme segmentation, bidi properties and line breaking use Unicode
-17.0.0 on every supported runtime. Line-breaking rules share the shaped cluster
-boundaries used by font fallback and painting. `word-break`, `overflow-wrap` and `line-break` select the
-admitted opportunities. Automatic hyphenation uses caller-supplied language
-patterns or exceptions; no dictionaries are downloaded or bundled. The
-`hyphenate-limit-*` controls bound word fragments, successive lines and page ends.
-
-Whitespace supports the legacy `white-space` values and independent collapse,
-wrap and trim controls. `tab-size` accepts nonnegative numbers, fractional stops
-and lengths. Stops use the containing block's space measure, including after
-wrapping. Preserved trailing spaces participate in fitting or hang according to
-the selected whitespace mode. Chinese and Japanese segment breaks between CJK
-text do not create word gaps; Korean text retains them.
-
-`word-spacing` adds signed lengths at word separators. `text-indent` accepts
-lengths, percentages, `hanging` and `each-line`. Logical `start`/`end` alignment,
-`text-align-last` and `text-justify` share the fitted line geometry. Justification
-expands complete shaping clusters or word separators and preserves cursive joins.
-Korean automatic justification uses word separators. `hanging-punctuation`
-excludes eligible edge punctuation from fitting and alignment.
-
-`text-wrap` and `text-wrap-style` support static `auto`, `stable`, `balance` and
-`pretty` behavior. Balanced wrapping keeps the ordinary line count and searches
-for a smaller fitting measure. Pretty wrapping uses that measure when the final
-line would contain a single word. Alignment and percentage indents continue to
-use the containing block's full width.
-
-`writing-mode` supports horizontal, vertical and sideways directions.
-Forced page breaks between paragraphs apply in a vertical document. In a
-horizontal document, paragraphs inside a vertical block stay on the same page.
-Put a break on the block itself to move it to another page.
-`text-orientation` selects mixed, upright or sideways glyphs. Use
-`text-combine-upright: all` or `digits 2`, `digits 3`, `digits 4` to fit selected
-text into one vertical em box. Font `vert` and `vrt2` features supply vertical
-alternates when available. Orthogonal inline flex and grid containers resolve
-percentage, intrinsic and calculated inline sizes through the shared sizing rules.
-
-Ruby supports `ruby-align`, `ruby-position`, `ruby-merge` and `ruby-overhang`.
-Initial letters support `initial-letter`, `initial-letter-align` and
-`initial-letter-wrap`, including `::first-letter` selections with surrounding
-punctuation. Their source text and links remain part of the paragraph.
-
-Text decorations support solid, dotted, dashed, double and wavy lines, selected
-thickness and color, `text-underline-offset`, `text-underline-position` and
-`text-decoration-skip-ink: auto | none | all`. `text-shadow` accepts ordered
-colors, signed offsets and nonnegative blur radii. Blurred shadows use selected
-glyph outlines and the existing SVG converter. `text-emphasis` supports filled
-and open marks, custom strings, color and over/under or physical side placement.
-Marks skip whitespace and eligible punctuation and reserve line space.
-
-Inline alignment supports the `vertical-align` shorthand and its
-`alignment-baseline`, `baseline-shift` and `baseline-source` longhands.
-Percentage shifts use the element's line height; `baseline-source` selects an
-inline block's first or last baseline. `dominant-baseline` is inherited.
-Font BASE tables supply script-specific horizontal and vertical alignment
-metrics when present. Mathematical alignment uses the selected font's MATH
-axis or minus-sign bounds, with synthesized metrics for missing baselines.
-
-Advanced styled-tree callers using built-in PDF faces must select an embedded
-font for blurred text shadows and emphasis, which require glyph outlines and
-font metrics. Missing information returns an actionable font diagnostic.
+In a horizontal document, place a page break on the whole vertical block to
+move it to the next page. Blurred text shadows need an embedded font with
+glyph outlines.
 
 ## MathML in HTML
 
-| Feature | Support |
-| --- | --- |
-| Equations | Tokens, operators, fractions, radicals, scripts, limits, accents and matrices |
-| Fonts | Bundled STIX Two Math; custom fonts need required MATH metrics |
-| CSS context | Math depth, style and shift use the computed cascade. Operator lengths can use the surrounding container geometry. |
-| Page breaks | Equations stay together; oversized equations return a diagnostic |
+STIX Two Math is bundled. Custom fonts need MATH metrics. Equations stay
+together and oversized equations return a diagnostic.
 
-[MathML examples](html-to-pdf-examples.md#mathml-equations).
+| Feature | Elements |
+| --- | --- |
+| Tokens and operators | `<math>`, `<mi>`, `<mn>`, `<mo>`, `<ms>`, `<mtext>` |
+| Fractions and roots | `<mfrac>`, `<msqrt>`, `<mroot>` |
+| Scripts, limits and accents | `<msub>`, `<msup>`, `<msubsup>`, `<munder>`, `<mover>`, `<munderover>`, `<mmultiscripts>`, `<mprescripts>` |
+| Groups and spacing | `<mrow>`, `<mstyle>`, `<mspace>`, `<mpadded>`, `<mphantom>`, `<merror>` |
+| Matrices | `<mtable>`, `<mtr>`, `<mtd>` |
+| Initial content and annotations | `<maction>`, `<semantics>`, `<annotation>`, `<annotation-xml>` |
+
+[MathML examples](html-to-pdf-examples.md#mathml-equations)
 
 ## Pagination
 
-| Feature | Support |
-| --- | --- |
-| Breaks | Automatic or supported CSS page breaks |
-| Headers/footers | First/odd/even variants; reserve space in page margins |
-| Page numbers | `{{page}}` and `{{pages}}` in templates |
-
-[Header and footer examples](html-to-pdf-examples.md#add-headers-footers-and-page-numbers).
+Pages break automatically or at supported CSS breaks. Reserve margin space
+for headers and footers. Templates support first, odd and even page variants
+and the `{{page}}` and `{{pages}}` tokens.
+[Header and footer example](html-to-pdf-examples.md#add-headers-footers-and-page-numbers)
 
 ## Draft features in the static print profile
 
-| Family | Release scope |
+| Feature | Syntax to use |
 | --- | --- |
-| Backgrounds Level 4 layers-only shorthand | Deferred while the draft uses the provisional `background-tbd` name. Use the ordinary `background` shorthand or its longhands. |
-| CSS Regions | Named flows and region breaks follow the 9 October 2014 Working Draft. Earlier `@region` and region-specific styling remain outside this scope. |
-| Anchor Positioning and Grid Lanes | Static geometry uses `position-area`, `position-try-fallbacks`, `grid-lanes` and `fit-tolerance`. Historical `position-try-options`, `item-*` and `flow-tolerance` spellings remain outside the supported grammar. |
-| CSS Functions and Mixins | Use typed `@function` with its optional `returns` clause, `@mixin`, `@apply`, `@contents` and `@private` as described above. `if()` uses colon-delimited branches separated by semicolons. Older comma and then/else forms are outside the supported grammar. |
-| Linked SVG parameters | Use the published comma form `param(--name, value)`. Parameter values and the paint contexts that consume them are listed under [Images and backgrounds](#images-and-backgrounds). |
-| GCPM | GCPM 3 named page groups support `@page :nth(An+B of name)`. GCPM 4 `copy-into` and the page-based element selectors `:nth-of-page()`, `:first-of-page`, `:last-of-page` and `:start-of-page` remain deferred while their algorithms are unsettled. |
-| Historical CSS Template Layout | Slot strings, `::slot()`, flow and `chains()` from the 26 March 2015 Note are unsupported. Use CSS Grid for explicit rows and columns. |
-| Color and typography extensions | `color-layers()`, `wcag2()`, `text-autospace` and `text-spacing-trim` are deferred. Use the listed print color functions and spacing controls. |
-| Gaps, corners and legacy aliases | Gap-rule endpoint caps and junction-specific inset extensions, unlisted corner shorthands, and legacy SVG draft aliases such as `stroke-align` and `stroke-dash-justify` are outside the release profile. |
-| Advanced images, text and SVG geometry | The individual sections above describe the supported image sources, text metrics and geometric shapes for painting. The corresponding draft modules also define forms outside those bounds. |
+| Backgrounds | Use `background` or its longhands. The draft `background-tbd` is deferred. |
+| Regions | Named flows and region breaks from the 9 October 2014 draft. Region-only styles are unsupported. |
+| Anchor positioning and grid lanes | `position-area`, `position-try-fallbacks`, `grid-lanes` and `fit-tolerance` |
+| Functions and mixins | Typed `@function` and static mixins. Use colon-delimited `if()` branches separated by semicolons. |
+| Paged selectors | `@page :nth(An+B of name)`. GCPM 4 `copy-into`, `:nth-of-page()`, `:first-of-page`, `:last-of-page` and `:start-of-page` are deferred. |
+| Draft extensions | `color-layers()`, `wcag2()`, `text-autospace` and `text-spacing-trim` are deferred. Use the supported color and text controls above. |
 
-The coverage tables describe renderer behavior in the contexts listed. A token
-shared by several CSS grammars may be supported in one context and absent in
-another. Check authoring with the same options and caller-provided resources
-that will be used to render the document.
+## CSS property index
+
+Search for the spelling used in your stylesheet. These names have a static
+print grammar. The feature sections above describe the supported values and
+contexts. Custom properties use the `--name` form.
+
+| Area | Properties |
+| --- | --- |
+| Border images and corners | `border-bottom-left-radius`, `border-bottom-right-radius`, `border-end-end-radius`, `border-end-start-radius`, `border-image`, `border-image-outset`, `border-image-repeat`, `border-image-slice` |
+|  | `border-image-source`, `border-image-width`, `border-radius`, `border-start-end-radius`, `border-start-start-radius`, `border-top-left-radius`, `border-top-right-radius`, `corner-bottom-left-shape` |
+|  | `corner-bottom-right-shape`, `corner-end-end-shape`, `corner-end-start-shape`, `corner-shape`, `corner-start-end-shape`, `corner-start-start-shape`, `corner-top-left-shape`, `corner-top-right-shape` |
+| Borders and outlines | `border`, `border-block`, `border-block-clip`, `border-block-color`, `border-block-end`, `border-block-end-clip`, `border-block-end-color`, `border-block-end-style`, `border-block-end-width` |
+|  | `border-block-start`, `border-block-start-clip`, `border-block-start-color`, `border-block-start-style`, `border-block-start-width`, `border-block-style`, `border-block-width`, `border-bottom` |
+|  | `border-bottom-clip`, `border-bottom-color`, `border-bottom-style`, `border-bottom-width`, `border-clip`, `border-collapse`, `border-color`, `border-inline`, `border-inline-clip`, `border-inline-color` |
+|  | `border-inline-end`, `border-inline-end-clip`, `border-inline-end-color`, `border-inline-end-style`, `border-inline-end-width`, `border-inline-start`, `border-inline-start-clip` |
+|  | `border-inline-start-color`, `border-inline-start-style`, `border-inline-start-width`, `border-inline-style`, `border-inline-width`, `border-left`, `border-left-clip`, `border-left-color` |
+|  | `border-left-style`, `border-left-width`, `border-limit`, `border-right`, `border-right-clip`, `border-right-color`, `border-right-style`, `border-right-width`, `border-shape`, `border-spacing` |
+|  | `border-style`, `border-top`, `border-top-clip`, `border-top-color`, `border-top-style`, `border-top-width`, `border-width`, `outline`, `outline-color`, `outline-offset`, `outline-style`, `outline-width` |
+| Box sizes and containment | `aspect-ratio`, `block-size`, `box-sizing`, `contain`, `contain-intrinsic-block-size`, `contain-intrinsic-height`, `contain-intrinsic-inline-size`, `contain-intrinsic-size`, `contain-intrinsic-width` |
+|  | `container`, `container-name`, `container-type`, `height`, `inline-size`, `max-block-size`, `max-height`, `max-inline-size`, `max-width`, `min-block-size`, `min-height`, `min-inline-size`, `min-width` |
+|  | `width` |
+| Margins, padding and placement | `anchor-name`, `anchor-scope`, `bottom`, `inset`, `inset-block`, `inset-block-end`, `inset-block-start`, `inset-inline`, `inset-inline-end`, `inset-inline-start`, `left`, `margin`, `margin-block` |
+|  | `margin-block-end`, `margin-block-start`, `margin-bottom`, `margin-inline`, `margin-inline-end`, `margin-inline-start`, `margin-left`, `margin-right`, `margin-top`, `padding`, `padding-block` |
+|  | `padding-block-end`, `padding-block-start`, `padding-bottom`, `padding-inline`, `padding-inline-end`, `padding-inline-start`, `padding-left`, `padding-right`, `padding-top`, `position`, `position-anchor` |
+|  | `position-area`, `position-try`, `position-try-fallbacks`, `position-try-order`, `position-visibility`, `right`, `top`, `z-index` |
+| Flex and grid | `align-content`, `align-items`, `align-self`, `fit-tolerance`, `flex`, `flex-basis`, `flex-direction`, `flex-flow`, `flex-grow`, `flex-shrink`, `flex-wrap`, `gap`, `grid`, `grid-area`, `grid-auto-columns` |
+|  | `grid-auto-flow`, `grid-auto-rows`, `grid-column`, `grid-column-end`, `grid-column-start`, `grid-row`, `grid-row-end`, `grid-row-start`, `grid-template`, `grid-template-areas`, `grid-template-columns` |
+|  | `grid-template-rows`, `justify-content`, `justify-items`, `justify-self`, `order`, `place-content`, `place-items`, `place-self`, `row-gap` |
+| Columns and gap rules | `column-count`, `column-fill`, `column-gap`, `column-rule`, `column-rule-break`, `column-rule-color`, `column-rule-inset`, `column-rule-inset-end`, `column-rule-inset-start`, `column-rule-style` |
+|  | `column-rule-visibility-items`, `column-rule-width`, `column-span`, `column-width`, `columns`, `row-rule`, `row-rule-break`, `row-rule-color`, `row-rule-inset`, `row-rule-inset-end` |
+|  | `row-rule-inset-start`, `row-rule-style`, `row-rule-visibility-items`, `row-rule-width`, `rule`, `rule-break`, `rule-color`, `rule-inset`, `rule-inset-end`, `rule-inset-start`, `rule-overlap` |
+|  | `rule-style`, `rule-visibility-items`, `rule-width` |
+| Floats, exclusions and regions | `clear`, `float`, `float-defer`, `float-offset`, `float-reference`, `flow-from`, `flow-into`, `region-fragment`, `shape-image-threshold`, `shape-inside`, `shape-margin`, `shape-outside`, `shape-padding` |
+|  | `wrap-flow`, `wrap-through` |
+| Page breaks and running content | `bookmark-label`, `bookmark-level`, `bookmark-state`, `box-decoration-break`, `break-after`, `break-before`, `break-inside`, `footnote-display`, `footnote-policy`, `margin-break`, `orphans`, `page` |
+|  | `running`, `string-set`, `widows` |
+| Display and visibility | `block-ellipsis`, `content-visibility`, `continue`, `display`, `line-clamp`, `max-lines`, `overflow`, `overflow-clip-margin`, `overflow-x`, `overflow-y`, `reading-flow`, `reading-order`, `resize` |
+|  | `visibility`, `zoom` |
+| Backgrounds and images | `background`, `background-attachment`, `background-blend-mode`, `background-clip`, `background-color`, `background-image`, `background-origin`, `background-position`, `background-repeat` |
+|  | `background-size`, `image-orientation`, `image-rendering`, `image-resolution`, `link-parameters`, `object-fit`, `object-position`, `object-view-box` |
+| Colors and box effects | `accent-color`, `box-shadow`, `box-shadow-blur`, `box-shadow-color`, `box-shadow-offset`, `box-shadow-position`, `box-shadow-spread`, `color`, `color-scheme`, `forced-color-adjust`, `isolation` |
+|  | `mix-blend-mode`, `opacity`, `print-color-adjust` |
+| Clipping, filters and masks | `backdrop-filter`, `clip-path`, `filter`, `mask`, `mask-border`, `mask-border-mode`, `mask-border-outset`, `mask-border-repeat`, `mask-border-slice`, `mask-border-source`, `mask-border-width`, `mask-clip` |
+|  | `mask-composite`, `mask-image`, `mask-mode`, `mask-origin`, `mask-position`, `mask-repeat`, `mask-size` |
+| Transforms and offset paths | `backface-visibility`, `offset`, `offset-anchor`, `offset-distance`, `offset-path`, `offset-position`, `offset-rotate`, `perspective`, `perspective-origin`, `rotate`, `scale`, `transform`, `transform-box` |
+|  | `transform-origin`, `transform-style`, `translate` |
+| Font selection and features | `font`, `font-family`, `font-feature-settings`, `font-kerning`, `font-language-override`, `font-optical-sizing`, `font-palette`, `font-size`, `font-size-adjust`, `font-style`, `font-synthesis` |
+|  | `font-synthesis-position`, `font-synthesis-small-caps`, `font-synthesis-style`, `font-synthesis-weight`, `font-variant`, `font-variant-alternates`, `font-variant-caps`, `font-variant-east-asian` |
+|  | `font-variant-emoji`, `font-variant-ligatures`, `font-variant-numeric`, `font-variant-position`, `font-variation-settings`, `font-weight`, `font-width` |
+| Lines, whitespace and hyphenation | `hanging-punctuation`, `hyphenate-character`, `hyphenate-limit-chars`, `hyphenate-limit-last`, `hyphenate-limit-lines`, `hyphenate-limit-zone`, `hyphens`, `letter-spacing`, `line-break`, `line-fit-edge` |
+|  | `line-grid`, `line-height`, `line-height-step`, `line-snap`, `overflow-wrap`, `tab-size`, `text-align`, `text-align-last`, `text-indent`, `text-justify`, `text-overflow`, `text-wrap`, `text-wrap-mode` |
+|  | `text-wrap-style`, `white-space`, `white-space-collapse`, `white-space-trim`, `word-break`, `word-spacing` |
+| Writing direction and ruby | `direction`, `ruby-align`, `ruby-merge`, `ruby-overhang`, `ruby-position`, `text-combine-upright`, `text-orientation`, `unicode-bidi`, `writing-mode` |
+| Text styling and metrics | `-webkit-text-fill-color`, `-webkit-text-stroke`, `-webkit-text-stroke-color`, `-webkit-text-stroke-width`, `alignment-baseline`, `baseline-shift`, `baseline-source`, `block-step-align` |
+|  | `block-step-insert`, `block-step-round`, `block-step-size`, `box-snap`, `dominant-baseline`, `initial-letter`, `initial-letter-align`, `initial-letter-wrap`, `math-depth`, `math-shift`, `math-style` |
+|  | `text-box`, `text-box-edge`, `text-box-trim`, `text-decoration`, `text-decoration-color`, `text-decoration-line`, `text-decoration-skip-ink`, `text-decoration-style`, `text-decoration-thickness` |
+|  | `text-emphasis`, `text-emphasis-color`, `text-emphasis-position`, `text-emphasis-style`, `text-fit`, `text-shadow`, `text-transform`, `text-underline-offset`, `text-underline-position`, `vertical-align` |
+| Generated content and lists | `content`, `counter-increment`, `counter-reset`, `counter-set`, `list-style`, `list-style-image`, `list-style-position`, `list-style-type`, `quotes` |
+| Tables and controls | `appearance`, `caption-side`, `empty-cells`, `field-sizing`, `scrollbar-color`, `scrollbar-gutter`, `scrollbar-width`, `table-layout` |
+| Cascade | `all` |
+
+### CSS aliases
+
+`-webkit-align-content`, `-webkit-align-items`, `-webkit-align-self`, `-webkit-appearance`,
+`-webkit-background-clip`, `-webkit-background-origin`, `-webkit-background-size`,
+`-webkit-border-bottom-left-radius`, `-webkit-border-bottom-right-radius`, `-webkit-border-radius`,
+`-webkit-border-top-left-radius`, `-webkit-border-top-right-radius`, `-webkit-box-align`,
+`-webkit-box-flex`, `-webkit-box-ordinal-group`, `-webkit-box-orient`, `-webkit-box-pack`,
+`-webkit-box-shadow`, `-webkit-box-sizing`, `-webkit-column-count`, `-webkit-column-gap`,
+`-webkit-column-rule`, `-webkit-column-rule-color`, `-webkit-column-rule-style`,
+`-webkit-column-rule-width`, `-webkit-column-width`, `-webkit-columns`, `-webkit-flex`,
+`-webkit-flex-basis`, `-webkit-flex-direction`, `-webkit-flex-flow`, `-webkit-flex-grow`,
+`-webkit-flex-shrink`, `-webkit-flex-wrap`, `-webkit-hyphens`, `-webkit-justify-content`,
+`-webkit-line-clamp`, `-webkit-order`, `-webkit-print-color-adjust`, `-webkit-text-emphasis`,
+`-webkit-text-emphasis-color`, `-webkit-text-emphasis-position`, `-webkit-text-emphasis-style`,
+`-webkit-text-orientation`, `-webkit-transform`, `-webkit-transform-origin`, `-webkit-writing-mode`,
+`font-stretch`, `page-break-after`, `page-break-before`, `page-break-inside`, `word-wrap`
+
+### SVG presentation properties
+
+These apply in SVG. Geometry properties apply to the corresponding shapes.
+
+`clip-path`, `clip-rule`, `color-interpolation`, `color-interpolation-filters`, `color-rendering`,
+`cx`, `cy`, `fill`, `fill-opacity`, `fill-rule`, `filter`, `flood-color`, `flood-opacity`, `height`,
+`image-rendering`, `lighting-color`, `marker-end`, `marker-knockout-left`, `marker-knockout-right`,
+`marker-mid`, `marker-pattern`, `marker-segment`, `marker-start`, `mask`, `mask-type`,
+`mix-blend-mode`, `opacity`, `paint-order`, `r`, `rx`, `ry`, `shape-rendering`, `stop-color`,
+`stop-opacity`, `stroke`, `stroke-alignment`, `stroke-dashadjust`, `stroke-dasharray`,
+`stroke-dashcorner`, `stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
+`stroke-opacity`, `stroke-width`, `text-anchor`, `text-rendering`, `transform`, `vector-effect`,
+`visibility`, `width`, `x`, `y`
 
 ## Known limits
 
-| Unsupported | Alternative |
-| --- | --- |
-| JavaScript, media playback, canvas drawing APIs | Static HTML and images |
-| Embedded PDFs, XFA, JavaScript form actions | Supported HTML and PDF forms |
+Use static content in place of JavaScript, canvas drawing or media playback.
+Linked stylesheets and `@import` are outside the supported subset. Embedded
+PDFs, XFA and JavaScript form actions are unsupported. Embedded documents,
+SVG, control styling and page layout can differ from browser output.
 
-Embedded content and framesets have restricted static support. SVG, control
-styling and some layouts can differ from browsers. Check your generated PDF.
-
-[Resource limits](resource-limits.md) · [Diagnostics](diagnostics.md).
+[Resource limits](resource-limits.md) · [Diagnostics](diagnostics.md)

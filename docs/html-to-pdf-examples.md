@@ -2139,13 +2139,3 @@ An ordinary CSS display changes a schema's layout. For example,
 `<msup style="display:inline-flex;gap:3pt"><mn>1</mn><mn>2</mn></msup>`
 places its children in a flex row. Omit that display override for a mathematical
 superscript. See the [MathML support and limits](html-to-pdf-compatibility.md#mathml-in-html).
-
-## Regenerate these outputs
-
-The previews come from the library's PDFs. To regenerate the HTML files, PDFs, and previews from the code above, run this from the repository root:
-
-```sh
-mix run scripts/examples/generate-html-to-pdf.exs
-```
-
-The script executes every Elixir example independently. Preview generation requires Poppler's `pdftoppm`; rendering the PDFs only needs the library. Generated files live in `docs/assets/html-to-pdf-examples` and are included in the published documentation.
