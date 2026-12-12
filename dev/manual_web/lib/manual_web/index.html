@@ -1,0 +1,513 @@
+<script type="module" src="/assets/build/app.js"></script>
+<header class="masthead">
+  <button class="icon menu" aria-label="Open tools" aria-controls="tools" aria-expanded="false"><i data-icon="Menu"></i></button>
+  <a class="brand" href="#html">
+    <svg width="34" height="36" viewBox="0 0 34 36" aria-hidden="true">
+      <path fill="#5522cf" d="M2 12 18 2l14 10v16l-15 8L2 27Z"/>
+      <path fill="#8453ff" d="M2 12 18 2l14 10-15 9Z"/>
+      <path fill="#ac8aff" d="m17 21 15-9v8l-15 9Z"/>
+      <path fill="white" d="m9 11 8-5 8 5-8 5Z"/>
+    </svg>
+    PDF Playground
+  </a>
+  <span class="version">v{{version}}</span>
+  <nav aria-label="Resources">
+    <a href="https://hexdocs.pm/native_elixir_pdf_utilities/" target="_blank" rel="noopener"><i data-icon="BookOpen"></i>Docs<i data-icon="ArrowUpRight"></i></a>
+    <a href="https://github.com/Cees-Kettenis/native_elixir_pdf_utilities" target="_blank" rel="noopener" aria-label="GitHub">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 .4a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.4c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.3 1.8 1.3 1.1 1.9 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.3.5-2.4 1.3-3.2-.2-.3-.6-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.4 11.4 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.7.3 2.9.1 3.2.8.8 1.3 1.9 1.3 3.2 0 4.7-2.9 5.7-5.5 6 .4.3.8 1 .8 2.1v3.4c0 .3.2.7.8.6A12 12 0 0 0 12 .4Z"/></svg>
+      <span>GitHub</span>
+    </a>
+    <button class="icon theme" aria-label="Toggle dark mode" title="Toggle dark mode"><i data-icon="Moon"></i></button>
+  </nav>
+</header>
+<div class="shade"></div>
+<nav id="tools" aria-label="Tools">
+  <button class="icon close-menu" aria-label="Close tools"><i data-icon="X"></i></button>
+  <h2>Create</h2>
+  <a href="#html"><i data-icon="CodeXml"></i>HTML to PDF</a>
+  <a href="#svg-to-png"><i data-icon="Image"></i>SVG to PNG</a>
+  <h2>Organize</h2>
+  <a href="#merge"><i data-icon="Combine"></i>Merge PDFs</a>
+  <a href="#split"><i data-icon="Scissors"></i>Split PDFs</a>
+  <a href="#transform"><i data-icon="RotateCw"></i>Transform pages</a>
+  <h2>Edit</h2>
+  <a href="#stamping"><i data-icon="Stamp"></i>Stamp &amp; watermark</a>
+  <a href="#forms"><i data-icon="TextCursorInput"></i>PDF forms</a>
+  <a href="#attachments"><i data-icon="Paperclip"></i>Attachments</a>
+  <a href="#outlines"><i data-icon="Bookmark"></i>Bookmarks</a>
+  <a href="#metadata"><i data-icon="FilePenLine"></i>Edit metadata</a>
+  <h2>Inspect</h2>
+  <a href="#text"><i data-icon="TextSearch"></i>Extract text</a>
+  <a href="#info"><i data-icon="Info"></i>PDF information</a>
+  <a href="#tokenize"><i data-icon="Braces"></i>Tokenizer</a>
+  <a class="api" href="/openapi.json" target="_blank"><i data-icon="FileJson"></i>OpenAPI<i data-icon="ArrowUpRight"></i></a>
+</nav>
+<main>
+  <div class="toolbar enhanced">
+    <h1></h1>
+    <label class="template picker">
+      <i data-icon="LayoutTemplate"></i>
+      <select aria-label="Example template">
+        <option value="orbit">Space poster</option>
+        <option value="quote">Print quote</option>
+        <option value="schedule">Workshop schedule</option>
+        <option value="brief">Project brief</option>
+        <option value="blank">Blank document</option>
+      </select>
+      <i data-icon="ChevronDown"></i>
+    </label>
+    <div class="actions">
+      <button class="setup" aria-label="Settings"><i data-icon="SlidersHorizontal"></i><span>Settings</span></button>
+      <a class="primary download" download aria-disabled="true"><i data-icon="Download"></i><span>Download PDF</span></a>
+    </div>
+  </div>
+  <div class="tabs">
+    <button data-pane="input">Editor</button>
+    <button data-pane="output">Preview</button>
+  </div>
+  <div class="panels">
+    <div class="panel input">
+      <div class="bar enhanced">
+        <strong class="editor-title"></strong>
+        <button class="upload icon" title="Import file" aria-label="Import file"><i data-icon="Upload"></i></button>
+        <button class="copy icon" title="Copy source" aria-label="Copy source"><i data-icon="Copy"></i></button>
+        <button class="reset icon" title="Reset tool" aria-label="Reset tool"><i data-icon="RotateCcw"></i></button>
+      </div>
+      <div id="editor"></div>
+      <div class="options">
+        <section id="html">
+          <h2>HTML to PDF</h2>
+          <p>Keep CSS in your HTML. Use data URIs for images and fonts.</p>
+          <form action="/html-to-pdf" method="post" enctype="multipart/form-data" target="_blank">
+            <label>HTML file <input type="file" name="html_file" accept="text/html,.html,.htm"></label>
+            <label>Or paste HTML <textarea name="html" rows="10" spellcheck="false"><!doctype html>
+      <html>
+      <head><title>My document</title></head>
+      <body><h1>Hello from Elixir</h1><p>Check this PDF visually.</p></body>
+      </html></textarea></label>
+            <div class="fields">
+              <label>PDF version
+                <select name="pdf_version"><option value="1">PDF 1.7</option><option value="2">PDF 2.0</option></select>
+              </label>
+              <label>Page size
+                <select name="page_size">
+                  <option value="a4">A4</option>
+                  <option value="a5">A5</option>
+                  <option value="a3">A3</option>
+                  <option value="b5">B5</option>
+                  <option value="b4">B4</option>
+                  <option value="jis_b5">JIS B5</option>
+                  <option value="jis_b4">JIS B4</option>
+                  <option value="letter">Letter</option>
+                  <option value="legal">Legal</option>
+                  <option value="ledger">Ledger</option>
+                </select>
+              </label>
+              <label>Orientation
+                <select name="orientation">
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </label>
+              <label>Margin <input type="text" name="margin" value="0" placeholder="20mm or 36"></label>
+              <label>Missing glyphs
+                <select name="unsupported_glyphs">
+                  <option value="replace">Replace</option>
+                  <option value="error">Error</option>
+                </select>
+              </label>
+              <label>PDF outlines
+                <select name="outlines_mode">
+                  <option value="none">None</option>
+                  <option value="headings">Headings</option>
+                  <option value="exact">Custom JSON</option>
+                </select>
+              </label>
+              <label class="disposition">Response
+                <select name="disposition">
+                  <option value="inline">Open in browser</option>
+                  <option value="attachment">Download</option>
+                </select>
+              </label>
+            </div>
+            <label class="outline-json">Exact outline JSON
+              <textarea name="outlines" rows="8" spellcheck="false">[
+        {"title":"Introduction","page":1,"view":"fit","open":true,"children":[]}
+      ]</textarea>
+            </label>
+            <label>Forms <select name="forms"><option value="interactive">Interactive</option><option value="static">Static</option></select></label>
+            <button type="submit">Render PDF</button>
+          </form>
+        </section>
+      <section id="svg-to-png">
+        <h2>SVG to PNG</h2>
+        <p>Choose the dimensions of your PNG.</p>
+        <form action="/svg-to-png" method="post" enctype="multipart/form-data" target="_blank">
+          <label>SVG file <input type="file" name="svg_file" accept="image/svg+xml,.svg"></label>
+          <label>Or paste SVG <textarea name="svg" rows="8" spellcheck="false" placeholder="&lt;svg xmlns=&quot;http://www.w3.org/2000/svg&quot; viewBox=&quot;0 0 100 100&quot;&gt;...&lt;/svg&gt;"></textarea></label>
+          <p>If both are supplied, the uploaded file is used.</p>
+          <div class="fields">
+            <label>Width in pixels <input type="number" name="width" min="1" step="1" placeholder="Automatic"></label>
+            <label>Height in pixels <input type="number" name="height" min="1" step="1" placeholder="Automatic"></label>
+            <label class="disposition">Response
+              <select name="disposition">
+                <option value="inline">Open in browser</option>
+                <option value="attachment">Download PNG</option>
+              </select>
+            </label>
+          </div>
+          <p>Leave both dimensions blank to use the SVG's size. Set one to scale proportionally, or both to fit within that size.</p>
+          <button type="submit">Convert SVG to PNG</button>
+        </form>
+        <p>Unsupported SVG features may be missing in the PNG.</p>
+      </section>
+      <section id="merge">
+        <h2>Merge PDFs</h2>
+        <p>Choose at least two PDFs. The order below sets the page order.</p>
+        <form action="/merge" method="post" enctype="multipart/form-data" target="_blank">
+          <label>PDF files <input type="file" name="pdfs[]" accept="application/pdf,.pdf" multiple required></label>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download</option>
+            </select>
+          </label>
+          <button type="submit">Merge PDFs</button>
+        </form>
+      </section>
+      <section id="split">
+        <h2>Split PDFs</h2>
+        <p>Save the resulting PDFs together as a ZIP file.</p>
+
+        <form action="/split/by-page" method="post" enctype="multipart/form-data">
+          <h3>One PDF per page</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <button type="submit">Split every page</button>
+        </form>
+
+        <form action="/split/by-ranges" method="post" enctype="multipart/form-data">
+          <h3>One PDF per range</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Ranges <input type="text" name="ranges" value="1-2,3-4" required></label>
+          <button type="submit">Split by ranges</button>
+        </form>
+
+        <form action="/split/after-page" method="post" enctype="multipart/form-data">
+          <h3>Split into two PDFs</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Split after page <input type="text" name="page" value="1" required></label>
+          <button type="submit">Split after page</button>
+        </form>
+      </section>
+      <section id="transform">
+        <h2>Transform pages</h2>
+        <p>Pick, reorder, delete, or rotate pages. Page selections use <code>1,3-5</code> syntax.</p>
+
+        <form action="/transform/pick" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Pick or reorder</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Pages <input type="text" name="pages" value="3,1-2" required></label>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download</option>
+            </select>
+          </label>
+          <button type="submit">Pick pages</button>
+        </form>
+
+        <form action="/transform/delete" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Delete</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Pages <input type="text" name="pages" value="2" placeholder="Leave empty to rebuild unchanged"></label>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download</option>
+            </select>
+          </label>
+          <button type="submit">Delete pages</button>
+        </form>
+
+        <form action="/transform/rotate" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Rotate clockwise</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <div class="fields">
+            <label>Degrees <input type="text" name="degrees" value="90" required></label>
+            <label>Pages <input type="text" name="pages" placeholder="Empty means all pages"></label>
+          </div>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download</option>
+            </select>
+          </label>
+          <button type="submit">Rotate pages</button>
+        </form>
+      </section>
+      <section id="stamping">
+        <h2>Stamp and watermark PDFs</h2>
+        <p>Leave pages blank for all pages, or enter a selection like <code>1,3-5</code>.</p>
+
+        <form action="/stamp/text" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Text stamp</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Text <input type="text" name="text" value="APPROVED" required></label>
+          <div class="fields">
+            <label>Pages <input type="text" name="pages" placeholder="Empty means all"></label>
+            <label>Position
+              <select name="position">
+                <option value="top_left">Top left</option>
+                <option value="top_center">Top center</option>
+                <option value="top_right" selected>Top right</option>
+                <option value="center_left">Center left</option>
+                <option value="center">Center</option>
+                <option value="center_right">Center right</option>
+                <option value="bottom_left">Bottom left</option>
+                <option value="bottom_center">Bottom center</option>
+                <option value="bottom_right">Bottom right</option>
+              </select>
+            </label>
+            <label>Size <input type="text" name="size" value="14"></label>
+            <label>Margin <input type="text" name="margin" value="24"></label>
+            <label>Color <input type="color" name="color" value="#16834a"></label>
+            <label>Opacity <input type="text" name="opacity" value="1"></label>
+            <label>Rotation <input type="text" name="rotation" value="0"></label>
+            <label class="disposition">Response
+              <select name="disposition"><option value="inline">Open in browser</option><option value="attachment">Download</option></select>
+            </label>
+          </div>
+          <button type="submit">Add text stamp</button>
+        </form>
+
+        <form action="/stamp/watermark" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Watermark</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Text <input type="text" name="text" value="DRAFT" required></label>
+          <div class="fields">
+            <label>Pages <input type="text" name="pages" placeholder="Empty means all"></label>
+            <label>Position <select name="position"><option value="center" selected>Center</option><option value="top_center">Top center</option><option value="bottom_center">Bottom center</option></select></label>
+            <label>Size <input type="text" name="size" value="72"></label>
+            <label>Margin <input type="text" name="margin" value="24"></label>
+            <label>Color <input type="color" name="color" value="#5f6b7a"></label>
+            <label>Opacity <input type="text" name="opacity" value="0.15"></label>
+            <label>Clockwise rotation <input type="text" name="rotation" value="45"></label>
+            <label class="disposition">Response <select name="disposition"><option value="inline">Open in browser</option><option value="attachment">Download</option></select></label>
+          </div>
+          <button type="submit">Add watermark</button>
+        </form>
+
+        <form action="/stamp/page-numbers" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Page numbers</h3>
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Format <input type="text" name="format" value="Page {{page}} of {{pages}}" required></label>
+          <div class="fields">
+            <label>Pages <input type="text" name="pages" placeholder="Empty means all"></label>
+            <label>Numbering <select name="numbering"><option value="document">Whole document</option><option value="selection">Selected pages only</option></select></label>
+            <label>Position <select name="position"><option value="bottom_center" selected>Bottom center</option><option value="bottom_left">Bottom left</option><option value="bottom_right">Bottom right</option><option value="top_center">Top center</option></select></label>
+            <label>Size <input type="text" name="size" value="9"></label>
+            <label>Margin <input type="text" name="margin" value="24"></label>
+            <label>Color <input type="color" name="color" value="#404040"></label>
+            <input type="hidden" name="opacity" value="1">
+            <input type="hidden" name="rotation" value="0">
+            <label class="disposition">Response <select name="disposition"><option value="inline">Open in browser</option><option value="attachment">Download</option></select></label>
+          </div>
+          <button type="submit">Add page numbers</button>
+        </form>
+
+        <form action="/stamp/overlay" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>PDF overlay</h3>
+          <label>Target PDF <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Overlay PDF <input type="file" name="overlay_pdf" accept="application/pdf,.pdf" required></label>
+          <div class="fields">
+            <label>Target pages <input type="text" name="pages" placeholder="Empty means all"></label>
+            <label>Overlay mapping <select name="overlay_mode"><option value="repeat">Repeat one overlay page</option><option value="match">Match pages in order</option></select></label>
+            <label>Repeated overlay page <input type="text" name="overlay_page" value="1"></label>
+            <label>Fit <select name="fit"><option value="exact">Exact size</option><option value="contain">Contain</option><option value="cover">Cover</option><option value="stretch">Stretch</option></select></label>
+            <label>Opacity <input type="text" name="opacity" value="1"></label>
+            <label class="disposition">Response <select name="disposition"><option value="inline">Open in browser</option><option value="attachment">Download</option></select></label>
+          </div>
+          <button type="submit">Apply PDF overlay</button>
+        </form>
+      </section>
+      <section id="forms">
+        <h2>PDF forms</h2>
+        <form action="/forms" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Inspect fields</h3>
+          <label>PDF <input type="file" name="pdf" accept=".pdf" required></label>
+          <button>Inspect fields</button>
+        </form>
+        <form action="/forms/fill" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Fill fields</h3>
+          <label>PDF <input type="file" name="pdf" accept=".pdf" required></label>
+          <label>Values as JSON <textarea name="values">{"full_name":"Cees Kettenis"}</textarea></label>
+          <label class="check"><input type="checkbox" name="flatten" value="true"> Flatten filled fields</label>
+          <button>Fill fields</button>
+        </form>
+        <form action="/forms/flatten" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Flatten fields</h3>
+          <label>PDF <input type="file" name="pdf" accept=".pdf" required></label>
+          <label>Field names as a JSON array, empty for all <input type="text" name="fields" placeholder='["full_name"]'></label>
+          <button>Flatten fields</button>
+        </form>
+      </section>
+      <section id="attachments">
+        <h2>PDF attachments</h2>
+        <form action="/attachments" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>List attachments</h3>
+          <label>PDF <input type="file" name="pdf" accept=".pdf" required></label>
+          <button>List attachments</button>
+        </form>
+        <form action="/attachments/embed" method="post" enctype="multipart/form-data" target="_blank">
+          <h3>Embed attachment</h3>
+          <label>PDF <input type="file" name="pdf" accept=".pdf" required></label>
+          <label>Approved attachment <input type="file" name="attachment" required></label>
+          <label>Description <input type="text" name="description"></label>
+          <p>Files are embedded as supplied. MIME detection does not scan for malware.</p>
+          <button>Embed attachment</button>
+        </form>
+      </section>
+        <section id="outlines">
+          <h2>PDF outlines and bookmarks</h2>
+          <p>Inspect bookmarks or detect them from the headings in a PDF.</p>
+
+          <form action="/outlines" method="post" enctype="multipart/form-data">
+            <h3>Inspect existing outlines</h3>
+            <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+            <button type="submit">Inspect outlines</button>
+          </form>
+
+          <form action="/outlines/detect" method="post" enctype="multipart/form-data">
+            <h3>Preview detection</h3>
+            <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+            <button type="submit">Detect outlines</button>
+          </form>
+
+          <form action="/outlines/automatic" method="post" enctype="multipart/form-data" target="_blank">
+            <h3>Detect and write</h3>
+            <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+            <label class="disposition">Response
+              <select name="disposition">
+                <option value="inline">Open in browser</option>
+                <option value="attachment">Download</option>
+              </select>
+            </label>
+            <button type="submit">Create automatic outlines</button>
+          </form>
+
+          <form action="/outlines/update" method="post" enctype="multipart/form-data" target="_blank">
+            <h3>Replace exact outlines</h3>
+            <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+            <label>Outline JSON
+              <textarea name="outlines" rows="12" spellcheck="false">[
+        {
+          "title":"Report",
+          "page":1,
+          "view":["fit_h",720],
+          "open":true,
+          "children":[{"title":"Details","page":2,"view":"fit"}]
+        }
+      ]</textarea>
+            </label>
+            <label class="disposition">Response
+              <select name="disposition">
+                <option value="inline">Open in browser</option>
+                <option value="attachment">Download</option>
+              </select>
+            </label>
+            <button type="submit">Replace outlines</button>
+          </form>
+        </section>
+      <section id="metadata">
+        <h2>Update PDF information</h2>
+        <p>Empty fields keep their current value. Remove deletes a field. Dates accept ISO 8601 or PDF date syntax.</p>
+        <form action="/info/update" method="post" enctype="multipart/form-data" target="_blank">
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <div class="metadata">
+            <label>Title <input type="text" name="title"><span><input type="checkbox" name="remove_title"> Remove</span></label>
+            <label>Author <input type="text" name="author"><span><input type="checkbox" name="remove_author"> Remove</span></label>
+            <label>Subject <input type="text" name="subject"><span><input type="checkbox" name="remove_subject"> Remove</span></label>
+            <label>Keywords <input type="text" name="keywords"><span><input type="checkbox" name="remove_keywords"> Remove</span></label>
+            <label>Producer <input type="text" name="producer"><span><input type="checkbox" name="remove_producer"> Remove</span></label>
+            <label>Creation date <input type="text" name="creation_date" placeholder="2026-08-25T14:30:00"><span><input type="checkbox" name="remove_creation_date"> Remove</span></label>
+            <label>Modification date <input type="text" name="modification_date" placeholder="D:20260825143000+08'00'"><span><input type="checkbox" name="remove_modification_date"> Remove</span></label>
+          </div>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download</option>
+            </select>
+          </label>
+          <button type="submit">Apply metadata</button>
+        </form>
+      </section>
+      <section id="text">
+        <h2>Extract text</h2>
+        <p>Text modes return copyable content. Span modes include page coordinates and reading order as JSON.</p>
+        <form action="/text" method="post" enctype="multipart/form-data">
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <label>Mode
+            <select name="mode">
+              <option value="text_layout">Text with visual line grouping</option>
+              <option value="text_source">Text in content-stream order</option>
+              <option value="spans_source">Positioned spans in source order</option>
+              <option value="spans_visual">Positioned spans in visual order</option>
+            </select>
+          </label>
+          <button type="submit">Extract</button>
+        </form>
+      </section>
+      <section id="info">
+        <h2>Inspect PDF information</h2>
+        <p>Check metadata, encryption, page count, dimensions and rotation.</p>
+        <form action="/info" method="post" enctype="multipart/form-data">
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <button type="submit">Inspect</button>
+        </form>
+      </section>
+      <section id="tokenize">
+        <h2>Inspect tokenizer output</h2>
+        <p>Choose a PDF or paste a small fragment. Each row shows the token and its source byte offsets.</p>
+        <form action="/tokenize" method="post" enctype="multipart/form-data">
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf"></label>
+          <label>Or paste PDF syntax <textarea name="source" rows="8" spellcheck="false">&lt;&lt; /Type /Example /Count 2 /Enabled true &gt;&gt;</textarea></label>
+          <button type="submit">Show tokens</button>
+        </form>
+      </section>
+      </div>
+      <div class="bar foot enhanced">
+        <span class="source-info"></span>
+        <button class="run primary"><i data-icon="Play"></i><span>Run</span></button>
+      </div>
+    </div>
+    <div class="panel output enhanced">
+      <div class="bar">
+        <strong><i data-icon="Eye"></i><span class="output-title">Preview</span></strong>
+        <span class="status" role="status"></span>
+        <div class="zoom">
+          <button class="minus icon" title="Zoom out" aria-label="Zoom out"><i data-icon="Minus"></i></button>
+          <button class="fit" title="Fit page" aria-label="Fit page">Fit</button>
+          <button class="plus icon" title="Zoom in" aria-label="Zoom in"><i data-icon="Plus"></i></button>
+        </div>
+        <button class="expand icon" aria-label="Expand preview" title="Expand preview"><i data-icon="Maximize"></i></button>
+      </div>
+      <div class="stage"></div>
+      <div class="bar foot">
+        <div class="pagination">
+          <button class="prev icon" aria-label="Previous page"><i data-icon="ChevronLeft"></i></button>
+          <span class="page"></span>
+          <button class="next icon" aria-label="Next page"><i data-icon="ChevronRight"></i></button>
+        </div>
+        <span class="details"></span>
+        <a class="open icon" target="_blank" rel="noopener" title="Open in a new tab" aria-label="Open in a new tab"><i data-icon="ExternalLink"></i></a>
+        <button class="copy-result icon" title="Copy result" aria-label="Copy result"><i data-icon="Copy"></i></button>
+      </div>
+    </div>
+  </div>
+</main>
+<dialog aria-labelledby="settings-title">
+  <div class="bar"><strong id="settings-title">Settings</strong><button class="icon close" aria-label="Close settings"><i data-icon="X"></i></button></div>
+  <div class="settings"></div>
+  <button class="primary done">Done</button>
+</dialog>
+<div class="toast" role="status"></div>

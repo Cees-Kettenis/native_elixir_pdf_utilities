@@ -18,6 +18,18 @@ defmodule ManualWeb.OpenApi do
         "/" => %{
           "get" => response_operation("Open the manual testing interface", "text/html")
         },
+        "/assets/{path}" => %{
+          "get" =>
+            response_operation("Load playground styles, scripts and preview resources", "*/*")
+            |> Map.put("parameters", [
+              %{
+                "name" => "path",
+                "in" => "path",
+                "required" => true,
+                "schema" => %{"type" => "string"}
+              }
+            ])
+        },
         "/brand-banner.svg" => %{
           "get" => response_operation("Read the README brand banner", "image/svg+xml")
         },
@@ -253,6 +265,7 @@ defmodule ManualWeb.OpenApi do
               %{
                 "html_file" => %{"type" => "string", "format" => "binary"},
                 "html" => %{"type" => "string"},
+                "pdf_version" => %{"type" => "string", "enum" => ["1", "2"], "default" => "1"},
                 "page_size" => %{"type" => "string"},
                 "orientation" => %{"type" => "string", "enum" => ["portrait", "landscape"]},
                 "margin" => %{"type" => "string"},

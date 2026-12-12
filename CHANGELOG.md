@@ -32,6 +32,7 @@
 
 ### Reliability and documentation
 
+- The redesigned PDF Playground offers editable templates, live previews and sample PDFs on mobile and desktop.
 - Skip collapsed-border calculations for tables with separate borders. Completed font loads survive cache restarts. Sampled memory cancellation stops workers that trap exits. [Resource limits](docs/resource-limits.md#operation-allowance)
 - Preserve integer destinations in `MergeValidator.prepare_remapping/2` while rebuilds track source generations. Published types cover PDF version declarations and existing default-arity calls and results.
 - The Hex package includes the CJK maps. Independent readers verify generated, edited and rebuilt AES output, and the SASLprep tables have a reproducible generator. The guides include searchable HTML, CSS and PDF feature indexes, version limits, annotation examples and password diagnostics. [User guide](docs/README.md)
