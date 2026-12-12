@@ -3,7 +3,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.OrdinaryPdfFormCompositionTest do
   alias NativeElixirPdfUtilities.HtmlToPdf.{Font, FormAppearanceComposition, PdfWriter}
   alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
   alias NativeElixirPdfUtilities.Validators.{PdfFormValidator, WriterValidator}
-  alias NativeElixirPdfUtilities.{Limits, Text}
+  alias NativeElixirPdfUtilities.{Info, Limits, Text}
 
   setup do
     data = File.read!("priv/fonts/dejavu/DejaVuSans.ttf")
@@ -23,6 +23,184 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.OrdinaryPdfFormCompositionTest do
     }
 
     {:ok, frame: %{size: {100, 60}, boxes: [box]}, box: box, face: face}
+  end
+
+  test "imported Form graphics states must fit the selected output version", %{frame: frame} do
+    assert {:ok, pdf} = PdfWriter.render([frame], pdf_version: 2)
+    assert {:ok, source} = Reader.read_validated(pdf)
+    [page] = source.pages
+    {page_id, generation} = page.ref
+    {:ref, {stream_id, stream_generation}} = page.dictionary["Contents"]
+    assert {:ok, content} = Reader.decoded_stream(source.document, page.dictionary["Contents"])
+    state_id = source.document.trailer["Size"]
+
+    for {value, extra} <- [
+          {{:name, "ON"}, []},
+          {{:ref, {state_id + 1, 0}}, [{state_id + 1, 0, {:value, {:name, "ON"}}}]}
+        ] do
+      state = %{"UseBlackPtComp" => value}
+      resources = Map.put(page.resources, "ExtGState", %{"GS0" => {:ref, {state_id, 0}}})
+      page_dictionary = Map.put(page.dictionary, "Resources", resources)
+
+      assert {:ok, artwork} =
+               IncrementalWriter.write(source, [
+                 {page_id, generation, {:value, page_dictionary}},
+                 {stream_id, stream_generation,
+                  {:stream, %{}, "q /GS0 gs\n" <> content <> "\nQ"}},
+                 {state_id, 0, {:value, state}} | extra
+               ])
+
+      imported_page = imported_form_page(artwork)
+
+      for options <- [[], [pdf_version: 1]] do
+        assert {:error, {:unsupported_pdf_feature, diagnostic}} =
+                 PdfWriter.render([imported_page], options)
+
+        assert diagnostic.stage == :version and diagnostic.module == PdfWriter
+        assert diagnostic.source == "imported PDF Form XObject"
+        assert diagnostic.message =~ "/UseBlackPtComp requires PDF 2.0"
+        assert diagnostic.message =~ "output target is PDF 1.7"
+      end
+
+      assert {:ok, output} = PdfWriter.render([imported_page], pdf_version: 2)
+      assert {:ok, "2.0"} = Info.version(output)
+      assert {:ok, context} = Reader.read_validated(output)
+      assert [emitted_page] = context.pages
+
+      assert {:ok, form} =
+               Reader.dictionary(context.document, emitted_page.resources["XObject"]["Im1"])
+
+      assert {:ok, state} =
+               Reader.dictionary(context.document, form["Resources"]["ExtGState"]["GS0"])
+
+      assert {:ok, {:name, "ON"}} = Reader.resolve(context.document, state["UseBlackPtComp"])
+
+      if value == {:name, "ON"} do
+        assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+                 PdfWriter.appearance_objects([imported_page], 1)
+
+        assert {:ok, _, [_], _} =
+                 PdfWriter.appearance_objects([imported_page], 1, pdf_version: 2)
+      end
+    end
+
+    # A resource may use the same name as the setting and still fit PDF 1.7.
+    resources = Map.put(page.resources, "ExtGState", %{"UseBlackPtComp" => {:ref, {state_id, 0}}})
+    page_dictionary = Map.put(page.dictionary, "Resources", resources)
+
+    assert {:ok, ordinary_artwork} =
+             IncrementalWriter.write(source, [
+               {page_id, generation, {:value, page_dictionary}},
+               {state_id, 0, {:value, %{"ca" => 1}}}
+             ])
+
+    assert {:ok, output} =
+             PdfWriter.render([imported_form_page(ordinary_artwork)], pdf_version: 1)
+
+    assert {:ok, "1.7"} = Info.version(output)
+  end
+
+  test "Form import applies the shading-pattern version rule through indirect PatternType" do
+    assert {:ok, pdf} = PdfWriter.render([%{size: {100, 60}, boxes: []}], pdf_version: 2)
+    assert {:ok, source} = Reader.read_validated(pdf)
+    [page] = source.pages
+    {page_id, generation} = page.ref
+    {:ref, {stream_id, stream_generation}} = page.dictionary["Contents"]
+    type_id = source.document.trailer["Size"]
+
+    shading = %{
+      "ShadingType" => 2,
+      "ColorSpace" => {:name, "DeviceRGB"},
+      "Coords" => [0, 0, 100, 0],
+      "Function" => %{
+        "FunctionType" => 2,
+        "Domain" => [0, 1],
+        "C0" => [1, 0, 0],
+        "C1" => [0, 0, 1],
+        "N" => 1
+      }
+    }
+
+    for {type, extra} <- [{2, []}, {{:ref, {type_id, 0}}, [{type_id, 0, {:value, 2}}]}] do
+      pattern = %{
+        "Type" => {:name, "Pattern"},
+        "PatternType" => type,
+        "Shading" => shading,
+        "ExtGState" => %{"UseBlackPtComp" => {:name, "ON"}}
+      }
+
+      resources = Map.put(page.resources, "Pattern", %{"Gradient" => pattern})
+      page_dictionary = Map.put(page.dictionary, "Resources", resources)
+      paint = "/Pattern cs /Gradient scn 0 0 100 60 re f"
+
+      assert {:ok, artwork} =
+               IncrementalWriter.write(source, [
+                 {page_id, generation, {:value, page_dictionary}},
+                 {stream_id, stream_generation, {:stream, %{}, paint}} | extra
+               ])
+
+      imported = imported_form_page(artwork)
+
+      assert {:error, {:unsupported_pdf_feature, %{stage: :version, message: message}}} =
+               PdfWriter.render([imported], pdf_version: 1)
+
+      assert message =~ "/UseBlackPtComp requires PDF 2.0"
+      assert {:ok, output} = PdfWriter.render([imported], pdf_version: 2)
+      assert {:ok, "2.0"} = Info.version(output)
+      assert {:ok, context} = Reader.read_validated(output)
+      [output_page] = context.pages
+
+      assert {:ok, form} =
+               Reader.dictionary(context.document, output_page.resources["XObject"]["Im1"])
+
+      preserved = form["Resources"]["Pattern"]["Gradient"]
+      assert {:ok, 2} = Reader.resolve(context.document, preserved["PatternType"])
+      assert preserved["ExtGState"]["UseBlackPtComp"] == {:name, "ON"}
+    end
+  end
+
+  test "PDF 1.7 Form import preserves an image colour-space alias named UseBlackPtComp" do
+    rgb = %{
+      format: :png,
+      data: <<255, 0, 0>>,
+      width_px: 1,
+      height_px: 1,
+      color_space: :device_rgb,
+      bits_per_component: 8
+    }
+
+    box = %{type: :image, x: 0, y: 0, width: 100, height: 60, image: rgb}
+    assert {:ok, pdf} = PdfWriter.render([%{size: {100, 60}, boxes: [box]}])
+    assert {:ok, source} = Reader.read_validated(pdf)
+    [page] = source.pages
+    {page_id, page_generation} = page.ref
+    {:ref, {image_id, image_generation} = image_ref} = page.resources["XObject"]["Im1"]
+    image = source.document.objects[image_ref]
+
+    for name <- ["CS1", "UseBlackPtComp"] do
+      resources = Map.put(page.resources, "ColorSpace", %{name => {:name, "DeviceRGB"}})
+      image_dictionary = Map.put(image.value, "ColorSpace", {:name, name})
+
+      assert {:ok, artwork} =
+               IncrementalWriter.write(source, [
+                 {page_id, page_generation,
+                  {:value, %{page.dictionary | "Resources" => resources}}},
+                 {image_id, image_generation, {:stream, image_dictionary, image.stream}}
+               ])
+
+      assert {:ok, output} = PdfWriter.render([imported_form_page(artwork)], pdf_version: 1)
+      assert {:ok, "1.7"} = Info.version(output)
+      assert {:ok, context} = Reader.read_validated(output)
+      assert [page] = context.pages
+      assert {:ok, form} = Reader.dictionary(context.document, page.resources["XObject"]["Im1"])
+      assert form["Resources"]["ColorSpace"][name] == {:name, "DeviceRGB"}
+      imported_image = form["Resources"]["XObject"]["Im1"]
+
+      assert {:ok, %{"ColorSpace" => {:name, ^name}}} =
+               Reader.dictionary(context.document, imported_image)
+
+      assert {:ok, <<255, 0, 0>>} = Reader.decoded_stream(context.document, imported_image)
+    end
   end
 
   test "ordinary appearance Form preserves its page source canvas, selected font and affine clip",
@@ -215,5 +393,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.OrdinaryPdfFormCompositionTest do
       assert diagnostic.reason == reason
       assert is_binary(diagnostic.message) and diagnostic.message != ""
     end
+  end
+
+  defp imported_form_page(pdf) do
+    image = %{format: :pdf_form, data: pdf, width_px: 100, height_px: 60}
+    box = %{type: :image, x: 0, y: 0, width: 100, height: 60, image: image}
+    %{size: {100, 60}, boxes: [box]}
   end
 end

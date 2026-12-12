@@ -31,6 +31,14 @@ defmodule ManualWeb.Router do
   @request_length Limits.defaults().max_input_bytes
 
   plug(Plug.Logger)
+
+  plug(Plug.Static,
+    at: "/assets",
+    from: :manual_web,
+    only: ~w(app.css build),
+    content_types: %{"pdf.worker.mjs" => "text/javascript"}
+  )
+
   plug(:match)
 
   plug(Plug.Parsers,
@@ -497,7 +505,7 @@ defmodule ManualWeb.Router do
     conn
     |> put_resp_header(
       "content-security-policy",
-      "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+      "default-src 'none'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     )
     |> put_resp_header("referrer-policy", "no-referrer")
     |> put_resp_header("x-content-type-options", "nosniff")

@@ -60,6 +60,59 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CacheLifecycleTest do
       assert fetch.(fn -> flunk("replacement must be retained") end) == {:ok, :replacement}
     end
 
+    test "#{cache} returns the completed load when its cache restarts", %{path: path} do
+      cache = @cache
+      supervisor = NativeElixirPdfUtilities.Supervisor
+      limits = Limits.effective()
+
+      for max_bytes <- [limits.max_cache_bytes, 1] do
+        Limits.install(%{limits | max_cache_bytes: max_bytes})
+        key = if max_bytes == 1, do: path <> ".other", else: path
+
+        assert {:ok, :loaded} =
+                 fetch(cache, key, fn ->
+                   :ok = Supervisor.terminate_child(supervisor, cache)
+                   {:ok, _replacement} = Supervisor.restart_child(supervisor, cache)
+                   {:ok, :loaded}
+                 end)
+
+        Limits.install(limits)
+        assert fetch(cache, key, fn -> {:ok, :fresh} end) == {:ok, :fresh}
+
+        assert fetch(cache, key, fn -> flunk("expected replacement cache hit") end) ==
+                 {:ok, :fresh}
+      end
+    end
+
+    test "#{cache} returns a completed value when the store is already queued", %{path: path} do
+      cache = @cache
+      server = Process.whereis(cache)
+      supervisor = NativeElixirPdfUtilities.Supervisor
+      owner = self()
+      :ok = :sys.suspend(server)
+
+      try do
+        task =
+          Task.async(fn ->
+            fetch(cache, path, fn ->
+              :erlang.trace(self(), true, [:send, {:tracer, owner}])
+              {:ok, :loaded}
+            end)
+          end)
+
+        worker = task.pid
+        assert_receive {:trace, ^worker, :send, {:"$gen_call", _, _}, ^server}, 5_000
+        :ok = Supervisor.terminate_child(supervisor, cache)
+        assert Task.await(task) == {:ok, :loaded}
+      after
+        if Process.alive?(server) do
+          :sys.resume(server)
+        else
+          {:ok, _replacement} = Supervisor.restart_child(supervisor, cache)
+        end
+      end
+    end
+
     test "#{cache} releases failed loads without crashing the shared cache", %{path: path} do
       cache = @cache
       server = Process.whereis(cache)

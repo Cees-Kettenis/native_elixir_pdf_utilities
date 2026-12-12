@@ -35,12 +35,14 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
   @typedoc false
   @type preparation_context :: %{
+          required(:source_version) => PdfValidator.version() | nil,
           required(:stream_refs) => %{optional(PdfValidator.value()) => PdfValidator.ref()},
           required(:decoded_streams) => %{optional(PdfValidator.ref()) => binary()},
           required(:instructions) => %{
             optional(instruction_cache_key()) => [instruction()]
           },
           required(:prepared_fonts) => map(),
+          required(:predefined_cmaps) => map(),
           required(:font_encodings) => map(),
           required(:cid_metrics) => map(),
           required(:font_work) => non_neg_integer(),
@@ -93,7 +95,9 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
       {pdf, opts, :extract} when is_binary(pdf) and is_list(opts) ->
         case Keyword.keyword?(opts) do
           true ->
-            unknown = opts |> Keyword.keys() |> Enum.reject(&(&1 == :layout)) |> Enum.uniq()
+            unknown =
+              opts |> Keyword.keys() |> Enum.reject(&(&1 in [:layout, :password])) |> Enum.uniq()
+
             layout = Keyword.get(opts, :layout, true)
 
             cond do
@@ -111,7 +115,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
                 )
 
               true ->
-                {:ok, %{pdf: pdf, options: %{layout: layout}}}
+                {:ok, put_password(%{pdf: pdf, options: %{layout: layout}}, opts)}
             end
 
           false ->
@@ -126,7 +130,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
             unknown =
               opts
               |> Keyword.keys()
-              |> Enum.reject(&(&1 in [:order, :actual_text]))
+              |> Enum.reject(&(&1 in [:order, :actual_text, :password]))
               |> Enum.uniq()
 
             order = Keyword.get(opts, :order, :source)
@@ -152,7 +156,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
                 )
 
               true ->
-                {:ok, %{pdf: pdf, options: %{order: order, actual_text: actual_text}}}
+                {:ok,
+                 put_password(
+                   %{pdf: pdf, options: %{order: order, actual_text: actual_text}},
+                   opts
+                 )}
             end
 
           false ->
@@ -260,7 +268,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
         pages
         |> Enum.with_index(1)
         |> Enum.reduce_while(
-          {:ok, [], new_preparation_context()},
+          {:ok, [], new_preparation_context(get_in(pdf_context, [:declaration, :version]))},
           fn {page, page_number}, {:ok, prepared_pages, preparation_context} ->
             case prepare_page(document, page, page_number, preparation_context) do
               {:ok, prepared, preparation_context} ->
@@ -291,12 +299,15 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
   @doc false
   @spec new_preparation_context() :: preparation_context()
-  def new_preparation_context do
+  @spec new_preparation_context(PdfValidator.version() | nil) :: preparation_context()
+  def new_preparation_context(source_version \\ nil) do
     %{
+      source_version: source_version,
       stream_refs: %{},
       decoded_streams: %{},
       instructions: %{},
       prepared_fonts: %{},
+      predefined_cmaps: %{},
       font_encodings: %{},
       cid_metrics: %{},
       font_work: 0,
@@ -318,19 +329,21 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
           PdfValidator.document(),
           PdfValidator.value(),
           pos_integer(),
-          preparation_context()
+          preparation_context(),
+          PdfValidator.value()
         ) ::
           {:ok, [instruction()], preparation_context()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_content_stream(document, value, page_number, preparation_context) do
+  def prepare_content_stream(document, value, page_number, preparation_context, resources \\ nil) do
     with {:ok, stream_ref, content, preparation_context} <-
            cached_stream(document, value, page_number, preparation_context),
          {:ok, operations, preparation_context} <-
            cached_instructions(
-             stream_ref,
+             {stream_ref, resources},
              content,
              preparation_context,
-             page_number
+             page_number,
+             {document, resources}
            ) do
       {:ok, operations, preparation_context}
     end
@@ -400,18 +413,28 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
           {:ok, [instruction()], preparation_context()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def instructions(content, page_number, preparation) do
+    parse_instructions(content, page_number, preparation, nil)
+  end
+
+  defp put_password(request, opts) do
+    if Keyword.has_key?(opts, :password),
+      do: Map.put(request, :password, opts[:password]),
+      else: request
+  end
+
+  defp parse_instructions(content, page_number, preparation, resource_scope) do
     valid_content? = is_binary(content) or (is_list(content) and Enum.all?(content, &is_binary/1))
 
     if valid_content? and is_integer(page_number) and page_number > 0 do
       contents = if is_binary(content), do: [content], else: content
-      limits = Limits.effective()
+      context = {page_number, Limits.get(:max_entries), resource_scope}
 
       initial =
         {:ok, [], [], 0, 0, preparation.parsed_tokens, preparation.parsed_values,
          preparation.parsed_instructions}
 
       Enum.reduce_while(contents, initial, fn content, state ->
-        case content_instructions(Tokenizer.new(content), state, limits, page_number) do
+        case content_instructions(Tokenizer.new(content), state, context) do
           {:ok, _, _, _, _, _, _, _} = next -> {:cont, next}
           error -> {:halt, error}
         end
@@ -437,20 +460,33 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     end
   end
 
-  defp content_instructions(tokenizer, state, limits, page) do
+  defp content_instructions(tokenizer, state, {page, max_entries, resource_scope} = context) do
     {:ok, operations, operands, nesting, dictionaries, tokens, values, count} = state
 
     case Tokenizer.next(tokenizer) do
       {{:eof, nil}, _} ->
         state
 
-      {{:op, "BI"}, _} ->
-        error(
-          :content,
-          :unsupported_pdf_feature,
-          "inline images are not supported by text extraction; use an image XObject instead",
-          page: page
-        )
+      {{:op, "BI"}, next} ->
+        if operands == [] and nesting == 0 and dictionaries == 0 do
+          with {:ok, next, image, tokens} <-
+                 NativeElixirPdfUtilities.Validators.InlineImageValidator.skip(
+                   next,
+                   tokens + 1,
+                   page,
+                   resource_scope
+                 ) do
+            instruction = %{operator: "BI", operands: [], form: image}
+
+            content_instructions(
+              next,
+              {:ok, [instruction | operations], [], 0, 0, tokens, values, count + 1},
+              context
+            )
+          end
+        else
+          content_error("BI cannot have operands or occur in an inline dictionary", page)
+        end
 
       {:error, {reason, diagnostic}} ->
         reason = if reason == :resource_limit_exceeded, do: reason, else: :invalid_pdf_input
@@ -468,14 +504,17 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
       {token, tokenizer} ->
         tokens = tokens + 1
-        count = count + if(match?({:op, _}, token), do: 1, else: 0)
 
-        values =
-          values + if(match?({:op, _}, token) or token in [:dict_end, :rbracket], do: 0, else: 1)
+        {values, count} =
+          case token do
+            {:op, _} -> {values, count + 1}
+            token when token in [:dict_end, :rbracket] -> {values, count}
+            _ -> {values + 1, count}
+          end
 
         admission =
           cond do
-            tokens > limits.max_entries ->
+            tokens > max_entries ->
               resource_limit_error("parsed content token count exceeds max_entries", page)
 
             true ->
@@ -488,8 +527,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
           content_instructions(
             tokenizer,
             {:ok, operations, operands, nesting, dictionaries, tokens, values, count},
-            limits,
-            page
+            context
           )
         end
     end
@@ -649,8 +687,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
   def adjust_text_matrix(state, value, page) do
     geometry_result(
       fn ->
-        adjustment = -value / 1000.0 * state.font_size * state.horizontal_scale / 100.0
-        translate(state.text_matrix, adjustment, 0.0)
+        adjustment = -value / 1000.0 * state.font_size
+
+        if get_in(state, [:font, :vertical]),
+          do: translate(state.text_matrix, 0.0, adjustment),
+          else: translate(state.text_matrix, adjustment * state.horizontal_scale / 100.0, 0.0)
       end,
       page,
       "TJ"
@@ -675,12 +716,15 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     geometry_result(
       fn ->
         next_state = advance_text(state, decoded)
+        {offset_x, offset_y} = glyph_origin_offset(state, decoded)
 
         [_, _, _, _, x, y] =
-          state.text_matrix |> translate(0.0, state.rise) |> multiply(state.ctm)
+          state.text_matrix |> translate(offset_x, state.rise + offset_y) |> multiply(state.ctm)
 
         [_, _, _, _, end_x, end_y] =
-          next_state.text_matrix |> translate(0.0, state.rise) |> multiply(state.ctm)
+          next_state.text_matrix
+          |> translate(offset_x, state.rise + offset_y)
+          |> multiply(state.ctm)
 
         {x, y} = display_position(x, y, state.page)
         {end_x, end_y} = display_position(end_x, end_y, state.page)
@@ -736,21 +780,53 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
   defp advance_text(state, decoded) do
     width_codes = Map.get(decoded, :width_codes, decoded.codes)
-    glyph_width = Enum.reduce(width_codes, 0, &(font_width(state.font, &1) + &2))
-    glyph_count = length(decoded.codes)
 
-    spaces =
-      case Map.fetch(decoded, :source_codes) do
-        {:ok, source_codes} -> Enum.count(source_codes, &(&1 == <<32>>))
-        :error -> Enum.count(decoded.codes, &(&1 == 32))
+    spacing =
+      if state.char_spacing == 0 and state.word_spacing == 0 do
+        0.0
+      else
+        spaces =
+          case Map.fetch(decoded, :source_codes) do
+            {:ok, source_codes} -> Enum.count(source_codes, &(&1 == <<32>>))
+            :error -> Enum.count(decoded.codes, &(&1 == 32))
+          end
+
+        state.char_spacing * length(decoded.codes) + state.word_spacing * spaces
       end
 
-    width =
-      (glyph_width / 1000.0 * state.font_size + state.char_spacing * glyph_count +
-         state.word_spacing * spaces) *
-        state.horizontal_scale / 100.0
+    text_matrix =
+      if state.font.vertical do
+        advance =
+          Enum.reduce(width_codes, 0, fn cid, advance ->
+            {displacement, _, _} = vertical_metric(state.font, cid)
+            advance + displacement
+          end)
 
-    %{state | text_matrix: translate(state.text_matrix, width, 0.0)}
+        translate(state.text_matrix, 0.0, advance / 1000.0 * state.font_size + spacing)
+      else
+        width = Enum.reduce(width_codes, 0, &(font_width(state.font, &1) + &2))
+        advance = (width / 1000.0 * state.font_size + spacing) * state.horizontal_scale / 100.0
+        translate(state.text_matrix, advance, 0.0)
+      end
+
+    %{state | text_matrix: text_matrix}
+  end
+
+  defp glyph_origin_offset(state, decoded) do
+    if state.font.vertical do
+      [first | _] = decoded.width_codes
+      {_, x, y} = vertical_metric(state.font, first)
+
+      {-x / 1000.0 * state.font_size * state.horizontal_scale / 100.0,
+       -y / 1000.0 * state.font_size}
+    else
+      {0.0, 0.0}
+    end
+  end
+
+  defp vertical_metric(font, cid) do
+    {advance, origin_y} = font.vertical.default
+    Map.get(font.vertical.metrics, cid, {advance, font_width(font, cid) / 2, origin_y})
   end
 
   defp font_width(font, code) do
@@ -872,7 +948,13 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
              module: __MODULE__
            ),
          {:ok, contents, preparation_context} <-
-           prepare_contents(document, content_refs, page_number, preparation_context),
+           prepare_contents(
+             document,
+             page.resources,
+             content_refs,
+             page_number,
+             preparation_context
+           ),
          {:ok, contents, preparation_context} <-
            TextResourceValidator.prepare_contents(
              document,
@@ -919,7 +1001,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     end
   end
 
-  defp prepare_contents(document, content_refs, page_number, preparation_context) do
+  defp prepare_contents(document, resources, content_refs, page_number, preparation_context) do
     case content_refs do
       [] ->
         {:ok, [], preparation_context}
@@ -953,10 +1035,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
             with {:ok, operations, preparation_context} <-
                    cached_instructions(
-                     cache_key,
+                     {cache_key, resources},
                      content_parts,
                      preparation_context,
-                     page_number
+                     page_number,
+                     {document, resources}
                    ),
                  :ok <- validate_scopes([operations], page_number) do
               {:ok, [operations], preparation_context}
@@ -1030,7 +1113,9 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     end
   end
 
-  defp cached_instructions(cache_key, content, preparation_context, page_number) do
+  # An unfiltered inline image can have a different byte count when the same
+  # stream is used with another resource dictionary.
+  defp cached_instructions(cache_key, content, preparation_context, page_number, resource_scope) do
     case Map.fetch(preparation_context.instructions, cache_key) do
       {:ok, operations} ->
         with {:ok, preparation_context} <-
@@ -1040,7 +1125,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
 
       :error ->
         with {:ok, operations, preparation_context} <-
-               instructions(content, page_number, preparation_context),
+               parse_instructions(content, page_number, preparation_context, resource_scope),
              {:ok, preparation_context} <-
                charge_instruction_uses(preparation_context, length(operations), page_number) do
           preparation_context = %{

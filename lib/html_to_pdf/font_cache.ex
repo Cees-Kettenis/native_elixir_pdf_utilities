@@ -3,6 +3,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
 
   use GenServer
 
+  alias NativeElixirPdfUtilities.HtmlToPdf.FontCacheStore
   alias NativeElixirPdfUtilities.Validators.FontValidator
 
   @table __MODULE__
@@ -74,20 +75,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
       absolute_path = Path.expand(path)
 
       FontValidator.memo({:bundled_file, absolute_path}, fn ->
-        case :ets.whereis(@table) do
-          :undefined ->
+        case FontCacheStore.lookup(@table, absolute_path) do
+          [{^absolute_path, fingerprint, data, result, _sequence}] ->
+            FontValidator.reserve(:max_entries, 1)
+            FontValidator.reserve_source(data, fingerprint)
+            result
+
+          _ ->
             fetch(absolute_path, loader)
-
-          _table ->
-            case :ets.lookup(@table, absolute_path) do
-              [{^absolute_path, fingerprint, data, result, _sequence}] ->
-                FontValidator.reserve(:max_entries, 1)
-                FontValidator.reserve_source(data, fingerprint)
-                result
-
-              _ ->
-                fetch(absolute_path, loader)
-            end
         end
       end)
     end)
@@ -195,7 +190,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
 
   @impl GenServer
   def handle_call(request, _from, state) do
-    {reply, state} =
+    state =
       case request do
         {:store, path, fingerprint, data, result, bytes} ->
           sequence = state.sequence + 1
@@ -203,10 +198,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
           # integer encoding growth without copying/traversing its font data.
           bytes = bytes + FontValidator.cache_bytes(sequence) - FontValidator.cache_bytes(0)
           :ets.insert(state.table, {path, fingerprint, data, result, sequence})
-          {result, %{state | sequence: sequence, sizes: Map.put(state.sizes, path, bytes)}}
+          %{state | sequence: sequence, sizes: Map.put(state.sizes, path, bytes)}
 
         :prune ->
-          {:ok, state}
+          state
       end
 
     # Read only keys and insertion order. tab2list would copy every decoded
@@ -224,7 +219,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
 
     Enum.each(evicted, &:ets.delete(state.table, &1))
     sizes = Map.new(entries, fn {key, bytes, _} -> {key, bytes} end) |> Map.drop(evicted)
-    {:reply, reply, %{state | sizes: sizes}}
+    {:reply, :ok, %{state | sizes: sizes}}
   end
 
   defp load(path, fingerprint, data, loader) do
@@ -248,25 +243,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
                     FontValidator.with_cache_budget(budget, fn -> loader.(data) end)
                   end)
 
-                case result do
-                  {:ok, _value} ->
+                if match?({:ok, _}, result) do
+                  request =
                     case FontValidator.cache_entry_size({path, fingerprint, data, result, 0}) do
-                      nil ->
-                        # Oversized values never enter the shared cache mailbox.
-                        :ok = GenServer.call(cache, :prune, :infinity)
-                        result
-
-                      bytes ->
-                        GenServer.call(
-                          cache,
-                          {:store, path, fingerprint, data, result, bytes},
-                          :infinity
-                        )
+                      # Oversized values never enter the shared cache mailbox.
+                      nil -> :prune
+                      bytes -> {:store, path, fingerprint, data, result, bytes}
                     end
 
-                  failure ->
-                    failure
+                  FontCacheStore.publish(cache, request)
                 end
+
+                result
             end
           end,
           [node()]
@@ -275,15 +263,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FontCache do
   end
 
   defp cached(path, fingerprint) do
-    case :ets.whereis(@table) do
-      :undefined ->
-        :miss
-
-      _table ->
-        case :ets.lookup(@table, path) do
-          [{^path, ^fingerprint, _data, result, _sequence}] -> {:hit, result}
-          _entry -> :miss
-        end
+    case FontCacheStore.lookup(@table, path) do
+      [{^path, ^fingerprint, _data, result, _sequence}] -> {:hit, result}
+      _entry -> :miss
     end
   end
 end

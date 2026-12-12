@@ -1450,6 +1450,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                        :attribute_namespaces,
                        :attribute_order,
                        :node_id,
+                       :_selector_id,
                        :document_id,
                        :tree_scope_id,
                        :parent_id,
@@ -1467,6 +1468,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                  ),
                else: styled
           end)
+
+        rendered =
+          case node do
+            %{_initial_label_control: target} when is_reference(target) ->
+              if Keyword.get(opts, :tagged, false) do
+                NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure.bind_label(
+                  rendered,
+                  target,
+                  Map.get(node, :_logical_label_order, node._document_order)
+                )
+              else
+                rendered
+              end
+
+            _ ->
+              rendered
+          end
+
+        # A display:contents element and the html root can disappear from the
+        # styled tree. Keep accessibility exclusion on their rendered children.
+        rendered =
+          case node do
+            %{attributes: %{"aria-hidden" => hidden}} when is_binary(hidden) ->
+              if String.downcase(hidden, :ascii) == "true",
+                do: Enum.map(rendered, &Map.put(&1, :_pdf_aria_hidden, true)),
+                else: rendered
+
+            _ ->
+              rendered
+          end
 
         rendered =
           if sibling_counters != nil and sibling_counters.values != %{} and
@@ -1850,8 +1881,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
                       )
                     end
 
-                  {:ok, [%{type: :element, tag: tag, style: style, children: []}], counters,
-                   counters}
+                  {:ok,
+                   [
+                     %{
+                       type: :element,
+                       tag: tag,
+                       attributes: attributes,
+                       style: style,
+                       children: []
+                     }
+                   ], counters, counters}
                 end
               end
             end
@@ -2356,7 +2395,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
                     result =
                       if element_style.display == :contents do
-                        {:ok, StyledText.contents_children(element)}
+                        {:ok, StyledText.contents_children(element, if(opts[:tagged], do: node))}
                       else
                         if :maps.get(:namespace, node, nil) == :mathml and
                              MathLayoutValidator.independent_math_context?(ancestors) do

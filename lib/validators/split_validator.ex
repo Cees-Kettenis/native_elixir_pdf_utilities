@@ -4,41 +4,43 @@ defmodule NativeElixirPdfUtilities.Validators.SplitValidator do
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Limits
   alias NativeElixirPdfUtilities.Validators.AssemblyValidator
-  alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Validators.TransformValidator
 
   @doc false
-  @spec prepare_each_page(PdfValidator.context()) ::
-          {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_each_page(context) do
-    with {:ok, page_count} <- page_count(context),
+  @spec prepare_each_page(PdfValidator.context(), term()) ::
+          {:ok, [TransformValidator.output()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_each_page(context, options \\ []) do
+    with {:ok, target} <- AssemblyValidator.target(options),
+         {:ok, page_count} <- page_count(context),
          :ok <- validate_output_count(page_count),
          groups = Enum.map(page_numbers(page_count), &[&1]) do
-      prepare_groups(context, groups)
+      prepare_groups(context, groups, target)
     end
   end
 
   @doc false
-  @spec prepare_ranges(PdfValidator.context(), term()) ::
-          {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_ranges(context, ranges) do
-    with {:ok, page_count} <- page_count(context),
+  @spec prepare_ranges(PdfValidator.context(), term(), term()) ::
+          {:ok, [TransformValidator.output()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_ranges(context, ranges, options \\ []) do
+    with {:ok, target} <- AssemblyValidator.target(options),
+         {:ok, page_count} <- page_count(context),
          :ok <- validate_range_list(ranges) do
-      prepare_range_groups(context, ranges, page_count)
+      prepare_range_groups(context, ranges, page_count, target)
     end
   end
 
   @doc false
-  @spec prepare_after_page(PdfValidator.context(), term()) ::
-          {:ok, [map()]} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_after_page(context, page_number) do
-    with {:ok, page_count} <- page_count(context),
+  @spec prepare_after_page(PdfValidator.context(), term(), term()) ::
+          {:ok, [TransformValidator.output()]} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_after_page(context, page_number, options \\ []) do
+    with {:ok, target} <- AssemblyValidator.target(options),
+         {:ok, page_count} <- page_count(context),
          :ok <- validate_split_point(page_number, page_count),
          :ok <- validate_output_count(2),
          groups = [Enum.to_list(1..page_number), Enum.to_list((page_number + 1)..page_count)] do
-      prepare_groups(context, groups)
+      prepare_groups(context, groups, target)
     end
   end
 
@@ -108,16 +110,20 @@ defmodule NativeElixirPdfUtilities.Validators.SplitValidator do
     end
   end
 
-  defp prepare_groups(context, groups) do
+  defp prepare_groups(context, groups, target) do
     case groups do
       [] ->
         {:ok, []}
 
       _ ->
-        with {:ok, source} <- AssemblyValidator.prepare_source(context, Stream.concat(groups)) do
+        with {:ok, source} <-
+               AssemblyValidator.prepare_source(context, Stream.concat(groups), target) do
           groups
-          |> Enum.reduce_while({:ok, [], 0}, fn group, {:ok, prepared, object_writes} ->
-            case prepare_group(source, group, object_writes) do
+          |> Enum.with_index(1)
+          |> Enum.reduce_while({:ok, [], 0}, fn {group, index}, {:ok, prepared, object_writes} ->
+            case prepare_group(source, group, object_writes, target,
+                   source: "split result #{index}"
+                 ) do
               {:ok, input, object_writes} -> {:cont, {:ok, [input | prepared], object_writes}}
               {:error, _} = error -> {:halt, error}
             end
@@ -130,7 +136,7 @@ defmodule NativeElixirPdfUtilities.Validators.SplitValidator do
     end
   end
 
-  defp prepare_range_groups(context, ranges, page_count) do
+  defp prepare_range_groups(context, ranges, page_count, target) do
     ranges
     |> Enum.reduce_while({:ok, []}, fn range, {:ok, groups} ->
       case validate_range(range, page_count) do
@@ -139,20 +145,21 @@ defmodule NativeElixirPdfUtilities.Validators.SplitValidator do
       end
     end)
     |> case do
-      {:ok, groups} -> prepare_groups(context, Enum.reverse(groups))
+      {:ok, groups} -> prepare_groups(context, Enum.reverse(groups), target)
       {:error, _} = error -> error
     end
   end
 
-  defp prepare_group(source, group, object_writes) do
-    with {:ok, input} <- AssemblyValidator.prepare_selection(source, group),
-         {:ok, [input]} <- MergeValidator.prepare_remapping([input], 3) do
+  defp prepare_group(source, group, object_writes, target, opts) do
+    with {:ok, input} <- AssemblyValidator.prepare_selection(source, group, %{}, target, opts),
+         {:ok, {[input], _metadata} = output} <-
+           AssemblyValidator.prepare_output([input], target, opts) do
       outline_items = OutlineValidator.count_items(input.outlines)
       outline_objects = if outline_items == 0, do: 0, else: outline_items + 1
       object_writes = object_writes + length(input.objects) + outline_objects + 2
 
       case object_writes <= Limits.get(:max_entries) do
-        true -> {:ok, input, object_writes}
+        true -> {:ok, output, object_writes}
         false -> limit_error("split object writes exceed the limit")
       end
     end

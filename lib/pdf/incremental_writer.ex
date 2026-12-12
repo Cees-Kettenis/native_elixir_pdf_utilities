@@ -7,26 +7,37 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Pdf.InfoCodec
-  alias NativeElixirPdfUtilities.Validators.IncrementalValidator
-  alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Pdf.{EncryptedObjects, InfoCodec}
+  alias NativeElixirPdfUtilities.Validators.{IncrementalValidator, ModificationValidator}
+  alias NativeElixirPdfUtilities.Validators.{PdfValidator, ProtectionValidator}
 
   @type object_body :: {:value, PdfValidator.value()} | {:stream, map(), binary()}
   @type object_entry :: {non_neg_integer(), non_neg_integer(), object_body()}
 
+  @typedoc """
+  An explicit output version, `nil` for an omitted version option, or
+  `:preserve` to append a revision with the existing version declaration.
+  """
+  @type target :: PdfValidator.output_version() | nil | :preserve
+
   @doc false
-  @spec write(PdfValidator.context(), [object_entry()]) ::
+  @spec write(PdfValidator.context(), [object_entry()], target()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def write(context, objects) do
-    with {:ok, output} <- prepare(context, objects) do
+  def write(context, objects, target \\ :preserve) do
+    with {:ok, output} <- prepare(context, objects, target) do
       {:ok, IO.iodata_to_binary(output)}
     end
   end
 
   @doc false
-  @spec prepare(PdfValidator.context(), [object_entry()]) ::
-          {:ok, iodata()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare(context, objects) do
+  @spec write_document(binary(), map(), [object_entry()]) ::
+          {:ok, binary()} | {:error, Diagnostics.detailed_error()}
+  def write_document(header, trailer, objects) do
+    with {:ok, output} <- write_increment(header, trailer, nil, objects, nil),
+         do: {:ok, IO.iodata_to_binary(output)}
+  end
+
+  defp prepare(context, objects, target) do
     case context do
       %{
         document: %{
@@ -37,9 +48,28 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
       }
       when is_binary(pdf) and is_map(trailer) and is_integer(previous_xref_offset) and
              is_list(objects) ->
-        with :ok <- IncrementalValidator.validate_revision_capacity(context),
-             :ok <- IncrementalValidator.validate_root(trailer) do
-          write_increment(pdf, trailer, previous_xref_offset, objects)
+        case prepare_revision(context, objects, target) do
+          {:ok, :unchanged} ->
+            {:ok, pdf}
+
+          {:ok, {trailer, objects, version}} ->
+            with :ok <- ModificationValidator.revision(context, objects, version),
+                 :ok <- IncrementalValidator.validate_revision_capacity(context),
+                 :ok <- IncrementalValidator.validate_root(trailer),
+                 {protection, objects} = revision_protection(context, objects),
+                 :ok <-
+                   ProtectionValidator.preserve(
+                     protection,
+                     version,
+                     Map.get(context, :declaration)
+                   ),
+                 {:ok, protection} <-
+                   ProtectionValidator.prepare_stream_types(context.document, protection, objects) do
+              write_increment(pdf, trailer, previous_xref_offset, objects, protection)
+            end
+
+          error ->
+            error
         end
 
       _ ->
@@ -47,7 +77,50 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
     end
   end
 
-  defp write_increment(pdf, trailer, previous_xref_offset, objects) do
+  defp revision_protection(context, objects) do
+    case Map.get(context, :protection) do
+      %{metadata: false} = security ->
+        {id, gen} = context.catalog_ref
+
+        case List.keyfind(objects, id, 0) do
+          {^id, ^gen, {:value, catalog}} ->
+            updated = EncryptedObjects.with_metadata_ref(security, catalog["Metadata"])
+            {updated, preserve_previous_metadata(context.document, security, updated, objects)}
+
+          _ ->
+            {security, objects}
+        end
+
+      security ->
+        {security, objects}
+    end
+  end
+
+  # Encrypt the previous clear stream if it is no longer the catalog metadata.
+  # It may still be referenced by another object in the active document.
+  defp preserve_previous_metadata(document, security, updated, objects) do
+    case Map.get(security, :metadata_ref) do
+      {id, gen} = previous ->
+        if previous != Map.get(updated, :metadata_ref) and not List.keymember?(objects, id, 0) do
+          %{value: dictionary, stream: bytes} = document.objects[previous]
+          [{id, gen, {:stream, dictionary, bytes}} | objects]
+        else
+          objects
+        end
+
+      nil ->
+        objects
+    end
+  end
+
+  defp prepare_revision(context, objects, target) do
+    case target do
+      :preserve -> {:ok, {context.document.trailer, objects, :preserve}}
+      target -> IncrementalValidator.prepare_revision(context, objects, target)
+    end
+  end
+
+  defp write_increment(pdf, trailer, previous_xref_offset, objects, protection) do
     separator = trailing_separator(pdf)
     starting_position = byte_size(pdf) + byte_size(separator)
 
@@ -55,7 +128,7 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
       Enum.reduce_while(objects, {:ok, [], [], starting_position}, fn
         {object, generation, body}, {:ok, pieces, entries, position}
         when is_integer(object) and object > 0 and is_integer(generation) and generation >= 0 ->
-          case serialize_body(body) do
+          case encode_entry({object, generation, body}, protection) do
             {:ok, serialized} ->
               piece = [
                 Integer.to_string(object),
@@ -94,23 +167,10 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
         pieces = Enum.reverse(pieces)
 
         with :ok <- unique_entries(entries),
-             {:ok, trailer_id} <-
-               IncrementalValidator.prepare_identifier(Map.get(trailer, "ID"), [pdf, pieces]),
+             {:ok, trailer_id} <- trailer_identifier(trailer, previous_xref_offset, [pdf, pieces]),
              {:ok, trailer_io} <-
                incremental_trailer(trailer, previous_xref_offset, entries, trailer_id) do
-          xref_entries =
-            entries
-            |> Enum.sort_by(fn {object, _generation, _offset} -> object end)
-            |> Enum.map(fn {object, generation, offset} ->
-              [
-                Integer.to_string(object),
-                " 1\n",
-                padded(offset, 10),
-                " ",
-                padded(generation, 5),
-                " n \n"
-              ]
-            end)
+          xref_entries = xref_records(entries, previous_xref_offset)
 
           output = [
             pdf,
@@ -135,6 +195,59 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
       {:error, _error} = write_error ->
         write_error
     end
+  end
+
+  defp trailer_identifier(trailer, previous, content) do
+    identifier = Map.get(trailer, "ID")
+
+    if is_nil(previous),
+      do: {:ok, identifier},
+      else: IncrementalValidator.prepare_identifier(identifier, content)
+  end
+
+  defp xref_records(entries, previous) do
+    if is_nil(previous) do
+      live =
+        Map.new(entries, fn {object, generation, offset} -> {object, {offset, generation}} end)
+
+      maximum = Enum.max(Map.keys(live), fn -> 0 end)
+      gaps = Enum.reject(1..maximum//1, &Map.has_key?(live, &1))
+      next_free = Map.new(Enum.zip([0 | gaps], gaps ++ [0]))
+
+      [
+        "0 ",
+        Integer.to_string(maximum + 1),
+        "\n"
+        | Enum.map(0..maximum, fn id ->
+            case Map.fetch(live, id) do
+              {:ok, {offset, generation}} ->
+                [padded(offset, 10), " ", padded(generation, 5), " n \n"]
+
+              :error ->
+                generation = if id == 0, do: "65535", else: "00000"
+                [padded(Map.fetch!(next_free, id), 10), " ", generation, " f \n"]
+            end
+          end)
+      ]
+    else
+      entries
+      |> Enum.sort_by(fn {object, _generation, _offset} -> object end)
+      |> Enum.map(fn {object, generation, offset} ->
+        [
+          Integer.to_string(object),
+          " 1\n",
+          padded(offset, 10),
+          " ",
+          padded(generation, 5),
+          " n \n"
+        ]
+      end)
+    end
+  end
+
+  defp encode_entry(entry, protection) do
+    with {:ok, {_, _, body}} <- EncryptedObjects.encrypt_entry(entry, protection),
+         do: serialize_body(body)
   end
 
   defp serialize_body(body) do
@@ -174,10 +287,13 @@ defmodule NativeElixirPdfUtilities.Pdf.IncrementalWriter do
     updated =
       %{
         "Size" => size,
-        "Root" => Map.get(trailer, "Root"),
-        "Prev" => previous_xref_offset
+        "Root" => Map.get(trailer, "Root")
       }
       |> copy_trailer_entry(trailer, "Info")
+      |> copy_trailer_entry(trailer, "Encrypt")
+      |> then(fn updated ->
+        if previous_xref_offset, do: Map.put(updated, "Prev", previous_xref_offset), else: updated
+      end)
       |> maybe_put_identifier(trailer_id)
 
     case InfoCodec.serialize_value(updated) do

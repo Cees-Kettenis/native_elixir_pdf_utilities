@@ -93,6 +93,33 @@ defmodule NativeElixirPdfUtilities.Validators.ResourceBudgetValidatorTest do
     end
   end
 
+  test "optional inspections share one subtotal across calls and worker boundaries" do
+    Limits.install(%{Limits.effective() | max_entries: 3})
+
+    ResourceBudgetValidator.with_budget(fn ->
+      assert :ok = ResourceBudgetValidator.reserve(:max_entries, 2, :writer)
+
+      assert :ok =
+               ResourceBudgetValidator.with_subtotal(:tag_inspection, fn ->
+                 ResourceBudgetValidator.reserve(:max_entries, 2, :structure)
+               end)
+
+      ResourceBudgetValidator.with_subtotal(:tag_inspection, fn ->
+        assert ResourceBudgetValidator.remaining(:max_entries) == 1
+
+        assert :ok =
+                 Operation.run_with_shared_budget(__MODULE__, :inspect, fn ->
+                   ResourceBudgetValidator.reserve(:max_entries, 1, :structure)
+                 end)
+
+        assert ResourceBudgetValidator.remaining(:max_entries) == 0
+      end)
+
+      assert ResourceBudgetValidator.remaining(:max_entries) == 1
+      assert :ok = ResourceBudgetValidator.reserve(:max_entries, 1, :writer)
+    end)
+  end
+
   test "font, render and reader stages consume one allowance without resetting nested loops" do
     original = Limits.effective()
 

@@ -1,4 +1,5 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
+  alias NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure
   alias NativeElixirPdfUtilities.HtmlToPdf.StyledText
   alias NativeElixirPdfUtilities.HtmlToPdf.UnicodeGrapheme
   alias NativeElixirPdfUtilities.Validators.NativeGlyphSourceValidator
@@ -9222,85 +9223,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
       borders = Map.get(style, :border_widths, edges(0.0))
       padding = Map.get(style, :padding, edges(0.0))
 
-      count = max(table_column_count(rows), length(columns))
-      row_count = length(rows)
-
-      boundary = %{
-        top: for(column <- 0..max(count - 1, 0), do: {:horizontal, 0, column}),
-        bottom: for(column <- 0..max(count - 1, 0), do: {:horizontal, row_count, column}),
-        left: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, 0}),
-        right: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, count})
-      }
-
-      outer =
-        if collapsed? do
-          Map.new(boundary, fn {side, keys} ->
-            width =
-              Enum.map(keys, &Map.get(shared_edges, &1, %{width: 0.0}).width)
-              |> Enum.max()
-
-            {side, width}
-          end)
-        else
-          borders
-        end
-
-      outline_sides =
-        Map.new(boundary, fn {side, keys} ->
-          candidates = Enum.map(keys, &Map.get(shared_edges, &1)) |> Enum.reject(&is_nil/1)
-
-          {side,
-           collapsed? and Map.get(borders, side, 0.0) > 0 and
-             candidates != [] and Enum.all?(candidates, &(&1.style != :hidden))}
-        end)
-
-      shared_edges =
-        Enum.reduce(boundary, shared_edges, fn {side, keys}, edges ->
-          if Map.fetch!(outline_sides, side) do
-            keys
-            |> Enum.filter(&Map.has_key?(edges, &1))
-            |> Enum.reduce(edges, fn key, acc ->
-              Map.update!(acc, key, fn candidate ->
-                if elem(candidate.rank, 3) == 0,
-                  do: Map.put(candidate, :outline, true),
-                  else: candidate
-              end)
-            end)
-          else
-            edges
-          end
-        end)
-
-      style =
-        if collapsed? do
-          outline_widths =
-            Map.new(outline_sides, fn {side, paint?} ->
-              {side, if(paint?, do: Map.fetch!(borders, side), else: 0.0)}
-            end)
-
-          outline_styles =
-            Map.new(Map.get(style, :border_styles, edges(:none)), fn {side, border_style} ->
-              paint_style =
-                case border_style do
-                  :inset -> :ridge
-                  :outset -> :groove
-                  value -> value
-                end
-
-              {side, paint_style}
-            end)
-
-          style
-          |> Map.put(:border_widths, outline_widths)
-          |> Map.put(:border_styles, outline_styles)
-        else
-          style
-        end
-
-      insets =
+      {style, insets, shared_edges} =
         if collapsed?,
-          do: Map.new(outer, fn {edge, value} -> {edge, value / 2} end),
-          else: borders
+          do: collapsed_table_geometry(rows, columns, style, borders, shared_edges),
+          else: {style, borders, shared_edges}
 
       content_x = box_x + insets.left + padding.left
 
@@ -9483,6 +9409,77 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         end
       end
     end
+  end
+
+  defp collapsed_table_geometry(rows, columns, style, borders, shared_edges) do
+    count = max(table_column_count(rows), length(columns))
+    row_count = length(rows)
+
+    boundary = %{
+      top: for(column <- 0..max(count - 1, 0), do: {:horizontal, 0, column}),
+      bottom: for(column <- 0..max(count - 1, 0), do: {:horizontal, row_count, column}),
+      left: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, 0}),
+      right: for(row <- 0..max(row_count - 1, 0), do: {:vertical, row, count})
+    }
+
+    insets =
+      Map.new(boundary, fn {side, keys} ->
+        width =
+          Enum.map(keys, &Map.get(shared_edges, &1, %{width: 0.0}).width)
+          |> Enum.max()
+
+        {side, width / 2}
+      end)
+
+    outline_sides =
+      Map.new(boundary, fn {side, keys} ->
+        candidates = Enum.map(keys, &Map.get(shared_edges, &1)) |> Enum.reject(&is_nil/1)
+
+        {side,
+         Map.get(borders, side, 0.0) > 0 and
+           candidates != [] and Enum.all?(candidates, &(&1.style != :hidden))}
+      end)
+
+    shared_edges =
+      Enum.reduce(boundary, shared_edges, fn {side, keys}, edges ->
+        if Map.fetch!(outline_sides, side) do
+          keys
+          |> Enum.filter(&Map.has_key?(edges, &1))
+          |> Enum.reduce(edges, fn key, acc ->
+            Map.update!(acc, key, fn candidate ->
+              if elem(candidate.rank, 3) == 0,
+                do: Map.put(candidate, :outline, true),
+                else: candidate
+            end)
+          end)
+        else
+          edges
+        end
+      end)
+
+    outline_widths =
+      Map.new(outline_sides, fn {side, paint?} ->
+        {side, if(paint?, do: Map.fetch!(borders, side), else: 0.0)}
+      end)
+
+    outline_styles =
+      Map.new(Map.get(style, :border_styles, edges(:none)), fn {side, border_style} ->
+        paint_style =
+          case border_style do
+            :inset -> :ridge
+            :outset -> :groove
+            value -> value
+          end
+
+        {side, paint_style}
+      end)
+
+    style =
+      style
+      |> Map.put(:border_widths, outline_widths)
+      |> Map.put(:border_styles, outline_styles)
+
+    {style, insets, shared_edges}
   end
 
   # A table exports its row baselines, excluding caption and cell line markers.
@@ -10102,6 +10099,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
               border_collapse,
               Map.get(baseline_offsets, {index, column}, 0.0)
             )
+
+          cell_boxes = SemanticStructure.placed_cell(cell_boxes, cell.style, rowspan)
 
           cell_boxes =
             if visibility_plan != nil and
@@ -12072,6 +12071,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         index
       )
 
+    markers = SemanticStructure.marker_nodes(markers, style)
     inside? = :maps.get(:list_style_position, style, :outside) == :inside
 
     marker_advance =
@@ -17653,7 +17653,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         _ -> box
       end
 
-    NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
+    box
+    |> SemanticStructure.paint(style)
+    |> NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(style)
   end
 
   @doc "Paints a validator-prepared CSS background in an already allocated content rectangle."
@@ -17902,6 +17904,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
         form_owner: :maps.get(:_form_owner, style, nil),
         initial_option_id: :maps.get(:_initial_option_id, style, nil)
       }
+
+      rect = if rect.form_control, do: SemanticStructure.paint(rect, style), else: rect
 
       rect =
         case NativeElixirPdfUtilities.Validators.CssBorderRadiusValidator.used_radii(
@@ -18272,6 +18276,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
              do: box,
              else: NativeElixirPdfUtilities.HtmlToPdf.Visibility.mark(box, style)
 
+        box = SemanticStructure.paint(box, style)
+
         # Replaced content follows the content-edge curve after subtracting
         # each actual border and padding edge from the host radius.
         if Map.get(style, :border_radius, 0.0) > 0 or Map.has_key?(style, :border_radii) do
@@ -18639,6 +18645,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
 
   defp text_style(style) do
     Map.take(style, [
+      :_pdf_semantic,
       :_reading_source,
       :_bidi_contexts,
       :_text_language,

@@ -8,9 +8,9 @@ defmodule NativeElixirPdfUtilities.Pdf.OutlineWriter do
   alias NativeElixirPdfUtilities.Validators.PdfValidator
 
   @doc false
-  @spec write(PdfValidator.context(), [OutlineValidator.item()]) ::
+  @spec write(PdfValidator.context(), [OutlineValidator.item()], IncrementalWriter.target()) ::
           {:ok, binary()} | {:error, {atom(), Diagnostics.diagnostic()}}
-  def write(context, items) do
+  def write(context, items, target \\ :preserve) do
     case context do
       %{
         catalog: catalog,
@@ -44,7 +44,8 @@ defmodule NativeElixirPdfUtilities.Pdf.OutlineWriter do
           context,
           Enum.map(objects, fn {object, generation, value} ->
             {object, generation, {:value, value}}
-          end)
+          end),
+          target
         )
 
       _ ->

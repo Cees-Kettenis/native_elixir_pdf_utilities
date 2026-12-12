@@ -44,10 +44,13 @@ defmodule NativeElixirPdfUtilities.Text do
     :render_mode
   ]
 
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
+
   @typedoc "Options for reconstructed string extraction."
-  @type extract_option :: {:layout, boolean()}
+  @type extract_option :: {:layout, boolean()} | {:password, binary()}
   @typedoc "Options for positioned span extraction."
-  @type span_option :: {:order, :source | :visual} | {:actual_text, boolean()}
+  @type span_option ::
+          {:order, :source | :visual} | {:actual_text, boolean()} | {:password, binary()}
   @typedoc "A PDF text rendering mode from 0 through 7."
   @type render_mode :: 0..7
   @typedoc "A six-value PDF affine matrix in `[a, b, c, d, e, f]` order."
@@ -76,14 +79,17 @@ defmodule NativeElixirPdfUtilities.Text do
   matrix includes the final MediaBox/page-rotation normalization represented by
   the baseline coordinates.
 
-  `font_resource` is the active PDF resource name, not a guaranteed font family
-  or PostScript name. `font_size` is the `Tf` text-space size, not a calculated
-  display-space height.
+  `font_resource` contains the bytes of the active PDF resource name, not a
+  guaranteed font family or PostScript name. `font_size` is the `Tf` text-space
+  size, not a calculated display-space height.
+
+  Vertical text spans carry `writing_mode: 1`.
 
   For text operands, `paints_text?` and `adds_to_clip_path?` are derived from `render_mode`.
   Image replacements use the image Do transform, with `font_resource: nil` and
-  `font_size` equal to the image-region height. `image_resource` identifies that
-  image, and the image region cannot claim the original glyph coordinates.
+  `font_size` equal to the image-region height. `image_resource` contains the
+  bytes of the PDF image resource name, or `"inline"` for an inline image.
+  The image region cannot supply the original glyph coordinates.
   They describe the requested PDF text rendering operation; they do not claim
   that the text is visually visible or clipped. `joins_previous?` identifies a
   text-showing operand that immediately continues the preceding operand without
@@ -95,13 +101,15 @@ defmodule NativeElixirPdfUtilities.Text do
   group's replacement text.
   """
   @type text_span :: %{
+          optional(:writing_mode) => 1,
+          optional(:image_resource) => binary(),
           text: String.t(),
           source_index: non_neg_integer(),
           x: float(),
           y: float(),
           end_x: float(),
           end_y: float(),
-          font_resource: String.t() | nil,
+          font_resource: binary() | nil,
           font_size: float(),
           text_matrix: matrix(),
           ctm: matrix(),
@@ -156,7 +164,8 @@ defmodule NativeElixirPdfUtilities.Text do
   def extract(pdf_binary, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract, fn ->
       with {:ok, request} <- TextValidator.validate_request(pdf_binary, opts, :extract),
-           {:ok, pdf_context} <- Reader.read_validated(request.pdf),
+           {:ok, pdf_context} <- Reader.read_context(request.pdf, Map.get(request, :password)),
+           :ok <- ProtectionValidator.require_permission(pdf_context, :extract),
            {:ok, text_context} <- TextValidator.prepare(pdf_context),
            {:ok, pages} <- extract_pages(text_context, true) do
         visible_pages =
@@ -205,7 +214,8 @@ defmodule NativeElixirPdfUtilities.Text do
   def extract_spans(pdf_binary, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :extract_spans, fn ->
       with {:ok, request} <- TextValidator.validate_request(pdf_binary, opts, :extract_spans),
-           {:ok, pdf_context} <- Reader.read_validated(request.pdf),
+           {:ok, pdf_context} <- Reader.read_context(request.pdf, Map.get(request, :password)),
+           :ok <- ProtectionValidator.require_permission(pdf_context, :extract),
            {:ok, spans} <- extract_context_spans(pdf_context, request.options) do
         {:ok, spans}
       else
@@ -517,6 +527,9 @@ defmodule NativeElixirPdfUtilities.Text do
           show(state, spans, operation.decoded, page)
         end
 
+      {"BI", []} ->
+        execute_form(operation.form, break_text_join(state), spans, page)
+
       {"Do", [{:name, _name}]} ->
         state = break_text_join(state)
 
@@ -599,6 +612,8 @@ defmodule NativeElixirPdfUtilities.Text do
           adds_to_clip_path?: state.render_mode in 4..7,
           joins_previous?: join_previous?
         }
+
+        span = if state.font.vertical, do: Map.put(span, :writing_mode, 1), else: span
 
         case state.replacement do
           nil ->
@@ -844,7 +859,8 @@ defmodule NativeElixirPdfUtilities.Text do
   # The first column of the text-to-page transform gives the baseline even
   # for zero-width operands. Display coordinates already include page rotation.
   defp baseline_turn(span, rotation) do
-    [a, b | _] = span.text_matrix
+    [a, b, c, d | _] = span.text_matrix
+    {a, b} = if span[:writing_mode] == 1, do: {-c, -d}, else: {a, b}
     [xx, xy, yx, yy | _] = span.ctm
     dx = a * xx + b * yx
     dy = -(a * xy + b * yy)

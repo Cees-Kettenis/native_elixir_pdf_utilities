@@ -3,16 +3,19 @@ defmodule NativeElixirPdfUtilities.Info do
   Reads PDF document information and page geometry and updates common metadata.
 
   Information updates append an incremental revision. The existing PDF bytes
-  and unspecified information dictionary entries remain unchanged. XMP
-  metadata is outside this API and is neither read nor updated.
+  and unspecified metadata remain available. Metadata reads select the preferred store for each
+  field using the effective PDF version.
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.InfoWriter
+  alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.InfoValidator
+  alias NativeElixirPdfUtilities.Validators.IncrementalValidator
+  alias NativeElixirPdfUtilities.Validators.{PdfVersionValidator, ProtectionValidator}
 
-  @typedoc "Common fields from the active PDF information dictionary."
+  @typedoc "Common document metadata fields."
   @type info :: InfoValidator.info()
 
   @typedoc """
@@ -25,10 +28,15 @@ defmodule NativeElixirPdfUtilities.Info do
 
   @type error_reason ::
           :operation_worker_failed
+          | :invalid_options
+          | :unsupported_form
           | Reader.error_reason()
 
   @doc """
-  Returns common fields from the active PDF information dictionary.
+  Returns common metadata fields. PDF 1.x prefers the active Info dictionary
+  and PDF 2.0 prefers document-level XMP. Each uses the other store for missing
+  fields. Pass `source: :info` to read only the dictionary, or
+  `source: :prefer_xmp` to prefer XMP for any version.
 
   Missing fields are returned as `nil`. PDF dates are validated and converted
   to `NaiveDateTime`; timezone suffixes are validated while the written
@@ -36,11 +44,28 @@ defmodule NativeElixirPdfUtilities.Info do
   """
   @spec get(binary()) ::
           {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def get(pdf) do
+  @spec get(binary(), keyword()) ::
+          {:ok, info()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def get(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :get_info, fn ->
-      with {:ok, context} <- read_context(pdf, :get_info),
-           {:ok, info} <- InfoValidator.prepare_info(context) |> own_error(:get_info) do
+      with {:ok, opts} <- InfoValidator.read_options(opts) |> own_error(:get_info),
+           {:ok, context} <- read_context(pdf, :get_info, opts[:password]),
+           {:ok, info} <-
+             InfoValidator.prepare_info(context, Keyword.get(opts, :source, :auto))
+             |> own_error(:get_info) do
         {:ok, info}
+      end
+    end)
+  end
+
+  @doc "Returns the effective version declared by the PDF header and active catalog."
+  @spec version(binary(), keyword()) ::
+          {:ok, String.t()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def version(pdf, opts \\ []) do
+    NativeElixirPdfUtilities.Operation.run(__MODULE__, :version, fn ->
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:version),
+           {:ok, context} <- read_context(pdf, :version, opts[:password]) do
+        {:ok, PdfVersionValidator.format(context.declaration.version)}
       end
     end)
   end
@@ -52,20 +77,40 @@ defmodule NativeElixirPdfUtilities.Info do
   be valid UTF-8. Dates accept `Date`, `NaiveDateTime`, `DateTime`, ISO 8601
   strings, and valid PDF date strings. Dates must be representable with a
   four-digit year from 0000 to 9999; negative years return a diagnostic.
+
+  PDF 1.7 updates the existing metadata stores. PDF 2.0 writes common
+  fields to XMP, removes patched descriptive fields from the Info dictionary,
+  and synchronizes dates in the legacy dictionary when applicable.
+
+  Edits keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7. Pass
+  `pdf_version: 2` to upgrade a 1.x document. An empty patch with an explicit
+  target can update the version or supply missing PDF 2.0 file identifiers.
   """
   @spec put(binary(), map() | keyword()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def put(pdf, fields) do
+  @spec put(binary(), map() | keyword(), keyword()) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def put(pdf, fields, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_info, fn ->
-      with {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
-           {:ok, context} <- read_context(pdf, :put_info),
-           {:ok, prepared} <- InfoValidator.prepare_write(context, patch) |> own_error(:put_info) do
-        case map_size(patch) do
-          0 -> {:ok, pdf}
-          _ -> InfoWriter.write(context, prepared.dictionary) |> own_error(:put_info)
-        end
+      with {:ok, target} <- IncrementalValidator.target(opts) |> own_error(:put_info),
+           {:ok, patch} <- InfoValidator.prepare_patch(fields) |> own_error(:put_info),
+           {:ok, context} <- read_context(pdf, :put_info, opts[:password]) do
+        write_metadata(Map.put(context, :approval_edit, :metadata), patch, target)
+        |> own_error(:put_info)
       end
     end)
+  end
+
+  defp write_metadata(context, patch, target) do
+    if map_size(patch) == 0 do
+      with {:ok, _prepared} <- InfoValidator.prepare_write(context, patch),
+           do: IncrementalWriter.write(context, [], target)
+    else
+      target = IncrementalValidator.effective_target(context, target)
+
+      with {:ok, prepared} <- InfoValidator.prepare_metadata_revision(context, patch, target),
+           do: InfoWriter.write_metadata(context, prepared, target)
+    end
   end
 
   @doc """
@@ -73,9 +118,12 @@ defmodule NativeElixirPdfUtilities.Info do
   """
   @spec page_count(binary()) ::
           {:ok, non_neg_integer()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def page_count(pdf) do
+  @spec page_count(binary(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def page_count(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :page_count, fn ->
-      with {:ok, context} <- read_context(pdf, :page_count) do
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:page_count),
+           {:ok, context} <- read_context(pdf, :page_count, opts[:password]) do
         {:ok, length(context.pages)}
       end
     end)
@@ -90,9 +138,12 @@ defmodule NativeElixirPdfUtilities.Info do
   """
   @spec page_sizes(binary()) ::
           {:ok, [page_size()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def page_sizes(pdf) do
+  @spec page_sizes(binary(), keyword()) ::
+          {:ok, [page_size()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def page_sizes(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :page_sizes, fn ->
-      with {:ok, context} <- read_context(pdf, :page_sizes),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts) |> own_error(:page_sizes),
+           {:ok, context} <- read_context(pdf, :page_sizes, opts[:password]),
            {:ok, sizes} <- InfoValidator.prepare_page_sizes(context) |> own_error(:page_sizes) do
         {:ok, sizes}
       end
@@ -116,8 +167,8 @@ defmodule NativeElixirPdfUtilities.Info do
     end)
   end
 
-  defp read_context(pdf, operation) do
-    case Reader.read_validated(pdf) |> own_error(operation) do
+  defp read_context(pdf, operation, password) do
+    case Reader.read_context(pdf, password) |> own_error(operation) do
       {:ok, context} -> {:ok, context}
       {:error, _} = reader_error -> reader_error
     end

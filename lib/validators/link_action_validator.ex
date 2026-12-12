@@ -107,27 +107,72 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
     {:link_error, error} -> error
   end
 
+  @doc "Projects the catalog's local opening destination through the selected pages."
+  @spec select_open_action(PdfValidator.document(), map(), map()) ::
+          {:ok, PdfValidator.value(), map()} | {:error, Diagnostics.detailed_error()}
+  def select_open_action(document, catalog, state) do
+    with {:ok, opening} <-
+           PdfValidator.resolve(document, catalog["OpenAction"], missing_reference: :null) do
+      opening_state =
+        Map.merge(state, %{catalog: catalog, names: nil, local_opening: true, actions: %{}})
+
+      {value, opening_state} =
+        case opening do
+          nil ->
+            {nil, opening_state}
+
+          destination when is_list(destination) ->
+            {result, state} =
+              rewrite_target(document, %{"D" => destination}, "D", destination, opening_state)
+
+            {if(result == :omit, do: :omit, else: result["D"]), state}
+
+          action when is_map(action) ->
+            case PdfValidator.resolved_name?(document, action["S"], "GoTo") do
+              true -> rewrite_action(document, action, opening_state, 0)
+              false -> {nil, opening_state}
+              {:error, _} = error -> throw({:link_error, error})
+            end
+
+          _ ->
+            annotation_error(
+              "catalog /OpenAction must be a destination array or action dictionary"
+            )
+        end
+
+      actions =
+        if value == :omit,
+          do: state.actions,
+          else: Map.merge(state.actions, opening_state.actions)
+
+      {:ok, if(value == :omit, do: nil, else: value), %{state | actions: actions}}
+    end
+  catch
+    {:link_error, error} -> error
+  end
+
   defp select_annotation(document, annotation, state) do
     case PdfValidator.resolve(document, annotation) do
       {:ok, dictionary} when is_map(dictionary) ->
-        if link?(document, dictionary) do
-          {link, state} = rewrite_link(document, dictionary, state)
-
-          case {annotation, link} do
-            {_, :omit} ->
-              {:omit, state}
-
-            {{:ref, ref}, link} when link != dictionary ->
-              {annotation, put_in(state.annotations[ref], link)}
-
-            {{:ref, _}, _} ->
-              {annotation, state}
-
-            _ ->
-              {link, state}
+        {updated, state} =
+          case link_value!(PdfValidator.resolve(document, dictionary["Subtype"])) do
+            {:name, "Link"} -> rewrite_link(document, dictionary, state)
+            {:name, "Widget"} -> rewrite_widget(document, dictionary, state)
+            _ -> {dictionary, state}
           end
-        else
-          {annotation, state}
+
+        case {annotation, updated} do
+          {_, :omit} ->
+            {:omit, state}
+
+          {{:ref, ref}, value} when value != dictionary ->
+            {annotation, put_in(state.annotations[ref], value)}
+
+          {{:ref, _}, _} ->
+            {annotation, state}
+
+          _ ->
+            {updated, state}
         end
 
       {:error, {:resource_limit_exceeded, _}} = error ->
@@ -165,8 +210,76 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
     end
   end
 
-  # Only /A and /Next are action edges. Record each indirect object before
-  # visiting its children so shared actions and cycles keep their identity.
+  # A widget remains a live field when its navigation target is removed.
+  defp rewrite_widget(document, widget, state) do
+    {updated, state} = rewrite_trigger(document, widget, "A", state)
+    removed_primary = Map.has_key?(widget, "A") and not Map.has_key?(updated, "A")
+
+    case widget["AA"] do
+      nil ->
+        {updated, state}
+
+      entry ->
+        {events, state} = widget_events(document, entry, removed_primary, state)
+        {Map.put(updated, "AA", events), state}
+    end
+  end
+
+  defp widget_events(document, entry, removed_primary, state) do
+    case entry do
+      {:ref, ref} when is_map_key(state.annotations, ref) ->
+        events = state.annotations[ref]
+
+        {if(removed_primary and is_map_key(events, "U"),
+           do: Map.delete(events, "U"),
+           else: entry
+         ), state}
+
+      _ ->
+        case link_value!(PdfValidator.resolve(document, entry, missing_reference: :null)) do
+          nil ->
+            {entry, state}
+
+          events when is_map(events) ->
+            # /A takes precedence over /AA/U. If /A is removed, suppress /U
+            # on this widget only; another widget may rely on the same dictionary.
+            local_copy = removed_primary and Map.has_key?(events, "U")
+            events = if local_copy, do: Map.delete(events, "U"), else: events
+
+            {events, state} =
+              Enum.reduce(~w(E X D U Fo Bl PO PC PV PI K F V C), {events, state}, fn key,
+                                                                                     {acc, state} ->
+                rewrite_trigger(document, acc, key, state)
+              end)
+
+            case entry do
+              {:ref, ref} when not local_copy -> {entry, put_in(state.annotations[ref], events)}
+              _ -> {events, state}
+            end
+
+          _ ->
+            annotation_error("widget /AA must resolve to an additional-actions dictionary")
+        end
+    end
+  end
+
+  defp rewrite_trigger(document, dictionary, key, state) do
+    case Map.fetch(dictionary, key) do
+      {:ok, entry} ->
+        {action, state} = rewrite_action(document, entry, state, 0)
+
+        {if(action == :omit,
+           do: Map.delete(dictionary, key),
+           else: Map.put(dictionary, key, action)
+         ), state}
+
+      :error ->
+        {dictionary, state}
+    end
+  end
+
+  # Record each indirect object before visiting its children so shared actions
+  # and /Next cycles retain their identity.
   defp rewrite_action(document, value, state, depth) do
     if depth > Limits.get(:max_depth) do
       throw(
@@ -205,7 +318,7 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
         {if(kept == [] and actions != [], do: :omit, else: kept), state}
 
       action when is_map(action) ->
-        base = Map.get(state, :base)
+        local_opening = Map.get(state, :local_opening, false)
 
         {action, state} =
           case link_value!(PdfValidator.resolve(document, action["S"])) do
@@ -213,8 +326,23 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
               target = link_value!(PdfValidator.resolve(document, action["D"]))
               rewrite_target(document, action, "D", target, state)
 
-            {:name, "URI"} when not is_nil(base) ->
-              {rebase_uri(document, base, action), state}
+            _ when local_opening ->
+              throw(
+                {:link_error,
+                 Diagnostics.error(
+                   :document_structure,
+                   :unsupported_pdf_feature,
+                   "catalog /OpenAction contains a non-local action in its /Next chain"
+                 )}
+              )
+
+            {:name, "URI"} ->
+              state =
+                Map.put_new_lazy(state, :base, fn ->
+                  link_value!(catalog_uri_base(document, state.catalog))
+                end)
+
+              {if(state.base, do: rebase_uri(document, state.base, action), else: action), state}
 
             _ ->
               {action, state}
@@ -239,6 +367,29 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
   end
 
   defp rewrite_target(document, dictionary, key, target, state) do
+    {dictionary, target, state} =
+      case {state, target} do
+        {%{catalog: catalog, names: names}, {kind, _}} when kind in [:name, :string, :hex] ->
+          names =
+            names ||
+              link_value!(
+                named_destination_result(OutlineValidator.named_destinations(document, catalog))
+              )
+
+          resolved =
+            link_value!(
+              named_destination_result(
+                OutlineValidator.resolve_named_destination(document, target, names)
+              )
+            )
+
+          {if(resolved, do: Map.put(dictionary, key, resolved), else: dictionary),
+           resolved || target, %{state | names: names}}
+
+        _ ->
+          {dictionary, target, state}
+      end
+
     case state do
       %{selected: selected, pages: pages} ->
         case target do
@@ -256,28 +407,8 @@ defmodule NativeElixirPdfUtilities.Validators.LinkActionValidator do
             annotation_error("link destination is malformed")
         end
 
-      %{catalog: catalog, names: names} ->
-        case target do
-          {kind, _} when kind in [:name, :string, :hex] ->
-            names =
-              names ||
-                link_value!(
-                  named_destination_result(OutlineValidator.named_destinations(document, catalog))
-                )
-
-            resolved =
-              link_value!(
-                named_destination_result(
-                  OutlineValidator.resolve_named_destination(document, target, names)
-                )
-              )
-
-            {if(resolved, do: Map.put(dictionary, key, resolved), else: dictionary),
-             %{state | names: names}}
-
-          _ ->
-            {dictionary, state}
-        end
+      _ ->
+        {dictionary, state}
     end
   end
 

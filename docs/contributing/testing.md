@@ -1,54 +1,33 @@
 # Testing
 
-Run from the repository root. See [Contributing](../../CONTRIBUTING.md) for setup
-and [architecture](architecture.md) for source ownership. Omit `mise exec --`
-when Elixir/Erlang are already on your PATH.
+Run commands from the repository root. Omit `mise exec --` if Elixir and Erlang
+are already on your PATH. [Setup](../../CONTRIBUTING.md)
 
 ## Focused checks
 
-| Check | Command |
+| Task | Command |
 | --- | --- |
-| One suite | `./scripts/quality-matrix --check test test/html_to_pdf/tables/atomic_table_overflow_test.exs` |
-| Compile, formatting and unused dependencies | `./scripts/quality-matrix --check format` |
-| Development app routes (from `dev/manual_web/`) | `mix deps.get && mix test --warnings-as-errors` |
-| Standalone 100% coverage | `./scripts/quality-matrix --check coverage` |
-| One Chromium parity suite | `./scripts/quality-matrix --check parity test/html_to_pdf/browser_parity/curved_border_browser_parity_test.exs` |
-| Full Chromium parity only | `./scripts/quality-matrix --check parity` |
+| One test suite | `./scripts/quality-matrix --check test test/html_to_pdf/tables/atomic_table_overflow_test.exs` |
+| Compile, format and unused dependencies | `./scripts/quality-matrix --check format` |
+| 100% coverage | `./scripts/quality-matrix --check coverage` |
+| One browser parity suite | `./scripts/quality-matrix --check parity test/html_to_pdf/browser_parity/curved_border_browser_parity_test.exs` |
+| All browser parity suites | `./scripts/quality-matrix --check parity` |
 | Dialyzer | `MIX_ENV=test mise exec -- mix dialyzer` |
 | Performance | `mise exec -- ./scripts/check-performance` |
+| Development app routes | Run `mix deps.get && mix test --warnings-as-errors` from `dev/manual_web/`. |
 
-Each `--check` uses the CI images and freezes the current source at startup.
-Test, format and coverage use the canonical runtime. Parity uses every supported
-runtime. Supply paths or Mix test arguments to `test` and `parity` to check a
-specific change and its affected existing behavior. Coverage runs the full
-ordinary suite and enforces the same threshold as CI.
+The runner freezes the current source and uses CI images. Test, format and
+coverage use the canonical runtime. Parity uses all supported runtimes.
+Pass paths or Mix test arguments to `test` and `parity` to narrow the run.
+Check logs under `.quality/checks/<check>/logs/<run>/`.
 
-Run parity and coverage in separate terminals or background jobs while reviewing
-the change. Each check and runtime has its own build and browser reference cache.
-Set `QUALITY_MATRIX_JOBS=2` on the parity command to run two runtimes together
-when the host has CPU and memory to spare. Wait for running checks before starting
-performance measurements or the full matrix. Results, warnings and source
-snapshots are under `.quality/checks/<check>/logs/<run>/`. Restart affected
-checks after changing their inputs.
+Independent checks can run together. Each has its own build and cache.
+`QUALITY_MATRIX_JOBS=2` lets parity run two runtimes together when resources
+allow. Finish other checks before running performance or the full matrix.
 
-All nine SVG converter discrepancy cases compare against Chromium on every run.
-The fractional-pattern case also captures twice and checks identical PNG bytes.
-Before publishing, run the repeat check for every case on both supported runtimes:
-
-```bash
-SVG_DISCREPANCY_REPEATS=all ./scripts/quality-matrix --check parity test/html_to_pdf/browser_parity/svg_converter_discrepancy_browser_parity_test.exs
-```
-
-The tag workflow runs this check before creating the GitHub release. Push and
-pull-request CI repeat every case unless the browser-reference archive for the
-base commit matches the current runtime image and SVG, dependency, fixture and
-capture-harness inputs. A missing archive selects all repeats.
-
-For changes beyond documentation, run focused checks while working and the full
-matrix before submitting a PR. Documentation-only changes, including edits limited
-to `@doc` and `@spec`, are exempt from all tests and the quality matrix when no
-executable code, configuration, tests or fixtures change. Review the content and
-state that exemption in the handoff.
+Run the full matrix before submitting changes to code, configuration, tests or
+fixtures. Documentation-only edits, including `@doc` and `@spec`, are exempt.
+Review the changed text and state the exemption in the handoff.
 
 ## Full quality matrix
 
@@ -56,392 +35,246 @@ state that exemption in the handoff.
 ./scripts/quality-matrix
 ```
 
-| Prerequisite | Requirement |
-| --- | --- |
-| Tools | Running Docker, Git, `tar`, `jq`, Bash 4+ |
-| Linux | Docker |
-| macOS | Docker Desktop and Bash 4+ |
-| Windows | WSL2 with Docker Desktop integration; native PowerShell/Command Prompt unsupported |
-| Storage | Writable checkout and `.quality/` |
+Requires Docker, Git, `tar`, `jq`, Bash 4+ and a writable checkout and `.quality/`.
+On macOS use Docker Desktop. On Windows use WSL2 with Docker Desktop integration.
 
-The [runtime matrix](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/ci/runtime-matrix.json) is shared with CI:
-
-| Elixir | Image |
-| --- | --- |
-| 1.19 | `sigdevelopers/native-elixir-pdf-ci:elixir-1.19` |
-| 1.20, canonical | `sigdevelopers/sigportal-ci:v2.8` |
-
-| Check | Every runtime | Canonical only |
+| Elixir | CI image | Checks |
 | --- | --- | --- |
-| Compile with warnings as errors | Yes | |
-| Ordinary tests and Chromium parity | Yes | |
-| 100% coverage, including ordinary tests | | Yes |
-| Formatting, unused dependencies, Dialyzer | | Yes |
-| Performance guards/report | | Yes |
+| 1.19 | `sigdevelopers/native-elixir-pdf-ci:elixir-1.19` | Compile with warnings as errors, ordinary tests and Chromium parity |
+| 1.20 (canonical) | `sigdevelopers/sigportal-ci:v2.8` | The same checks plus 100% coverage, formatting, unused dependencies, Dialyzer and performance. Coverage runs the ordinary suite. |
 
-| Runner behavior | Details |
-| --- | --- |
-| Images | Include Chromium, Poppler and fonts; missing images pulled, immutable IDs recorded. Refresh deliberately with `docker pull <image>` |
-| Source | Tracked and non-ignored untracked bytes, including edits, frozen in `.quality/logs/<run>/source.tar` |
-| Isolation | Separate source copies, outputs and runtime caches; application build cleaned before compile |
-| Concurrency | One correctness lane by default; raise `QUALITY_MATRIX_JOBS` only when the host can support simultaneous runtime workloads |
-| Performance | Starts after all local correctness containers exit; CI runs it after ordinary checks on a runner separate from browser parity |
-| Failures | Later stages skip for that runtime; other runtimes continue |
-| Lock recovery | Inspect `.quality/matrix.lock` PID and `pdf-quality-<run>-*` containers; remove only after confirming the run stopped |
-| CI agreement | Local and CI runs share the library gates and `--matrix-json` validation. CI also runs the development app route tests listed above. Host orchestration tests cover concurrency, isolation, failure reporting, performance ordering and future-runtime policy |
-| Canonical runtime | Newest supported minor; coverage already includes its ordinary suite |
-| Runtime updates | Once a 1.21 image is available, add it to the matrix, keep three minors and measure its performance baseline |
+The runner and CI share [ci/runtime-matrix.json](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/ci/runtime-matrix.json).
+Use `./scripts/quality-matrix --matrix-json` to inspect it. The latest supported
+minor is canonical. When the 1.21 image is available, add it, retain three
+supported minors and measure its performance baseline.
 
-Keep browser cases and performance thresholds unchanged.
+- The runner freezes tracked and unignored untracked files in
+  `.quality/logs/<run>/source.tar`. Each runtime gets an isolated workspace,
+  build and cache. The runner records immutable image IDs and pulls missing
+  images. Use `docker pull <image>` to refresh one.
+- Correctness lanes run serially by default. Performance starts after the
+  correctness containers exit and runs in isolation. A failed stage skips the
+  later stages for that runtime.
+- For a stale lock, check the PID in `.quality/matrix.lock` and the
+  `pdf-quality-<run>-*` containers. Remove the lock only after verifying the
+  run has stopped.
+- CI also runs development app route tests. Use `scripts/test-quality-matrix`
+  to check runner behavior with simulated containers.
 
 ### Results and warnings
 
-| Evidence under `.quality/logs/<run>/` | Contains |
-| --- | --- |
-| `results.tsv` | Runtime, stage, result, warning count, log path and seconds |
-| Per-runtime logs/workspaces | Stage logs, `container-checks.log` and generated outputs |
-| Canonical performance files | `container-performance.log` and `performance.json` |
-| Source/configuration/image IDs | Identity of the validated inputs and runtimes |
+`results.tsv` lists each runtime, stage, result, warning count, log path and
+duration. The run directory also has container logs, frozen inputs and image IDs.
+The canonical performance lane writes `container-performance.log` and
+`performance.json`.
 
 | Result | Action |
 | --- | --- |
-| `PASS` | Passed; still inspect warning counts |
-| `FAIL` / `WARN` | Read the referenced log; resolve project issues and identify third-party warnings/upstream fixes |
-| `SKIP` | Fix the earlier failure |
-| `N/A` | Expected for canonical-only checks, or tests already included in coverage |
+| `PASS` | Check the warning count. |
+| `FAIL` or `WARN` | Read the stage log, fix project issues and identify any third-party warnings. |
+| `SKIP` | Fix the failed prerequisite. |
+| `N/A` | Expected for canonical-only checks or tests run under coverage. |
 
-A successful exit can include warnings. Report commands, runtimes, results and
-unresolved issues in the PR. For changes beyond documentation, fix failures,
-rerun affected checks and require the complete matrix to pass before review
-readiness.
+A successful exit can still include warnings. Use the source path and build
+context to identify their origin. Report commands, runtimes, results and
+unresolved issues. Rerun affected checks after changes. For work covered by
+the matrix, require a green full run on the final source.
 
-Counts include plain `warning:` messages and `file:line[:column]: Warning:`
-diagnostics, with terminal colours ignored. Project and third-party warnings both
-count. Use source paths and the dependency or PLT-build context in the stage log
-to identify their origin; a bare filename alone does not establish ownership.
-
-The local coordinator retains the current matrix run and the four newest previous
-run directories in `.quality/logs/`, including failed or interrupted attempts.
-Older runs are removed when a new run starts, after acquiring the matrix lock.
-Copy evidence elsewhere before starting another run if it needs longer retention.
-Runtime dependency/build/PLT caches, the bounded browser-reference cache and other
-local records outside those run directories are preserved. Cleanup ignores
-symlinks and directories whose names do not match the coordinator's run format.
+The runner retains the current run and four previous runs in `.quality/logs/`.
+Copy evidence you need before starting another run. Caches and records outside
+those run directories have their own lifetimes.
 
 ## Publishing documentation
 
-Use the latest supported runtime when preparing a package:
+Use the latest supported runtime.
 
 ```bash
 MIX_ENV=dev mise exec -- mix deps.compile
 MIX_ENV=dev mise exec -- mix docs --warnings-as-errors
 ```
 
-Resolve errors before publishing. Documentation builds are excluded from routine matrix/CI checks.
+Resolve documentation errors before publishing. Routine matrix and CI checks
+exclude documentation builds.
 
 ## Browser parity
 
 Visible rendering changes require focused unit coverage and a Chromium fixture.
-Every supported runtime runs the full parity suite.
-
-Pin the specification section behind a CSS expectation to a dated publication
-or an editor's draft commit, and identify provisional or historical syntax.
-Check that the reference browser renders the behavior; accepting its syntax is
-insufficient. Where Chromium lacks support, use an independently authored
-reference, such as a WPT reference document, or specification-derived geometry,
-font metrics or numerical vectors. Record how the expected result was obtained.
-Comparing two outputs from this library alone does not establish conformance.
-
-Reuse an existing page group or shared browser reference when adding a scenario.
-Keep each scenario's original native input, thresholds and assertions. Explain
-independent captures in their owning tests, and verify grouping with the
-equivalence commands below on every supported runtime. Use telemetry to report
-and justify added browser launches, raster work or unexpected reference fallbacks.
-
-CI runs one complete browser parity job per runtime alongside one job containing
-all ordinary checks. There are no browser test partitions. The existing
-`Elixir <version>` checks require every job to pass, including failure,
-cancellation and skipped-job reporting. The local matrix invokes the same full
-suite once per runtime and clears any inherited `MIX_TEST_PARTITION` value.
-
-Mix caches are owned separately by checks and parity jobs. Only the checks job
-creates the canonical dependency PLT under `_build/test/`; parity must not save
-an earlier archive under that same immutable key. Runtime and dependency-lock
-identities still control restoration and invalidation.
+Pin the CSS requirement to a dated specification or draft commit and identify
+draft or historical syntax. Verify Chromium renders the expected result. For
+features it lacks, record an independent reference such as a WPT reference,
+specification-derived geometry, font metrics or numerical vectors.
 
 | Task | Command |
 | --- | --- |
-| Complete host parity suite | `CHROMIUM_BIN=/usr/bin/chromium mise exec -- mix test.browser_parity` |
-| One dedicated suite | `mise exec -- mix test.browser_parity test/html_to_pdf/browser_parity/curved_border_browser_parity_test.exs` |
-| One form fixture and its native modes | `mise exec -- mix test --only reference_fixture:html_initial_number_controls.html --warnings-as-errors` |
-| One scenario's owning sheet | `mise exec -- mix test --only css_text_atomic_intrinsics --warnings-as-errors` |
+| Full host suite | `CHROMIUM_BIN=/usr/bin/chromium mise exec -- mix test.browser_parity` |
+| One host suite | `mise exec -- mix test.browser_parity test/html_to_pdf/browser_parity/curved_border_browser_parity_test.exs` |
+| One form fixture | `mise exec -- mix test --only reference_fixture:html_initial_number_controls.html --warnings-as-errors` |
+| One tagged scenario | `mise exec -- mix test --only css_text_atomic_intrinsics --warnings-as-errors` |
 | Diagnose CLI printing | `BROWSER_PARITY_BROWSER=cli mise exec -- mix test.browser_parity` |
 
-The parity alias runs one module at a time. Ordinary tests retain their normal
-ExUnit concurrency. Multiple `--only` selections are alternatives, so adding a
-feature selection to the parity alias also selects its existing broad
-`browser_parity` tag. Use `mix test --only <feature>` for feature selection.
+The matrix runs one complete parity suite per runtime and clears
+`MIX_TEST_PARTITION`. Use ordinary `mix test --only <feature>` for feature
+selection because the parity alias already selects the `browser_parity` tag.
+CI runs parity and ordinary checks in separate jobs and caches. Only the
+ordinary checks job populates the canonical dependency PLT cache.
 
-| Concern | Requirement or behavior |
+- Use Chromium and Poppler with matching fonts. The matrix includes
+  DejaVu and Liberation. Preserve source, fonts, viewport, geometry, scale
+  and existing thresholds for page bounds, text, ink and pixels.
+- Capture in a fresh browser process and context with print media and author
+  JavaScript disabled. Compare both rasters using the same Poppler settings.
+  Reference input encoding, readiness checks, broken-resource fallback,
+  wall-clock deadlines and capture diagnostics are part of the harness.
+  Let comparison failures surface on the first run.
+- Reuse approved shared references when input, transformed HTML, fonts,
+  geometry, density, resource base and toolchain match. Each native variant
+  still renders and verifies its original input. Keep root and pagination
+  cases separate from text or table sheets.
+
+### Shared page and sheet fixtures
+
+Keep original fixtures, page and region bounds, assertions and provenance.
+Use `pages.json` and `sheets.json` for the grouping metadata. Grouped pages
+fall back to independent captures when the toolchain or options differ.
+Fixtures with conflicting IDs or document-dependent behavior keep independent
+captures. Use page groups without frames.
+`BROWSER_PARITY_PAGES=off` selects independent captures for comparison.
+
+| Change | Check on every supported runtime |
 | --- | --- |
-| Host tools | Chromium, Poppler and matching fonts; matrix includes DejaVu/Liberation. Inspect PDF fonts before changing layout expectations |
-| Reference | Chromium renders authored source; Poppler rasterizes both PDFs identically. Native-to-native checks cannot replace this |
-| Comparisons | Preserve source bytes, geometry, fonts, viewport, scale, thresholds and page/text/ink/pixel checks across adapters and fixture moves |
-| Execution | One parity module at a time; process-wide environment changes and load-sensitive cases stay serial |
-| Browser state | Fresh process and context per capture, print media, author JavaScript disabled; processes/profiles cleaned afterward |
-| Input encoding | Generated reference inputs declare UTF-8 with a BOM; authored fixture bytes remain unchanged |
-| Readiness | Chromium virtual time pauses for pending fetches; wait for frames, fonts and image decoding, then verify a stable frame tree. Capture deadlines use wall time; diagnostics stay beside PDFs |
-| Failures | Use suite timeout, preserve broken-resource fallback; never retry to hide a failed comparison |
-| Shared sheets | Independent cases retain their original canvas, per-region thresholds, visible-ink and semantic checks. Scenario tags select the owning sheet. Root-document and pagination cases stay separate |
-| Shared references | Compatible native variants may share immutable browser artifacts within their suite. Preparation is lazy so focused selections capture only their fixtures. Every variant retains its native render and semantic assertions; source, transformed input, fonts, geometry, density, resource base and browser environment must match |
-| Shared document pages | Reviewed originals share one Chromium print, each starting on its own named page or page range. Every test still renders its original native input with its original options and checks its own reference pages, thresholds and semantic assertions |
+| Grouped pages or page compiler | `MIX_ENV=test mise exec -- mix run scripts/fixtures/check-browser-page-equivalence.exs` |
+| Shared sheets or samples | `MIX_ENV=test mise exec -- mix run scripts/fixtures/check-browser-sheet-equivalence.exs` |
 
-`pages.json` records the original source hashes, page counts, physical page bounds,
-browser options and compiled document hash. Nonpainting boundary annotations check
-every scenario's start page before extracting its reference PDF. Sources with
-conflicting identifiers, document-dependent behavior or changed rendering retain
-independent captures. No frames are added to compose scenarios.
-
-The page references are lazy and scoped to one test run. They apply only to the
-reviewed Chromium, Poppler, supplied font bytes, Fontconfig configuration and
-locale. An unverified environment or different browser options uses the original
-capture path. Set `BROWSER_PARITY_PAGES=off` to compare the same suite with
-independent original captures. Failed shared captures fail the test without a retry.
-
-Run `MIX_ENV=test mise exec -- mix run scripts/fixtures/check-browser-page-equivalence.exs`
-in each supported runtime after changing grouped sources or the page compiler.
-It compares every original Chromium page byte for byte after rasterization, then
-checks physical page bounds, text semantics and positioned text separately.
-Keep the originals and their existing native render paths. Record fresh hashes
-and the verified tool/font/environment profile only after equivalence passes.
-
-The text comparison sheets and new regions in the table sheet use an explicitly
-limited composition route independent of the production CSS parser. Their
-`sheets.json` scenario metadata records source
-hashes, feature owners, original canvases/margins, thresholds and region text
-assertions. Fractional print margins also record their effective position after
-CSS pixel rounding. Changed sources need a new equivalence check. Unsupported selectors
-fail composition rather than receiving an approximate rewrite. Percentage widths
-are limited to reviewed table columns with an explicit fixed table width. The
-retained original files remain provenance inputs.
-
-Run `MIX_ENV=test mise exec -- mix run scripts/fixtures/check-browser-sheet-equivalence.exs`
-after changing those samples. It verifies original versus sheet-region pixels
-and positioned text separately for native and Chromium output. Sheet extensions
-also reconstruct the previous sheet, verify its recorded HTML hash, and check
-that additions cover only previously white space. Existing pixels, positioned
-text and public form fields must remain unchanged. Set `BROWSER_SHEET_BASELINE`
-to a directory of previously captured sheet artifacts to use those instead of
-reconstructing them. Keep evidence in `.quality/` and run the check in each
-supported runtime environment.
-
-Parity records invocation and phase data under `.quality/browser-parity/<run>/`
-for host/CI commands and under each matrix runtime's `parity-events/` directory.
-Use `BROWSER_PARITY_TELEMETRY=<directory>` to choose a separate evidence directory,
-or `off` for an uninstrumented investigation. Records include failed and
-interrupted probes. Expected failure tests can produce error records even when
-ExUnit passes; telemetry never replaces the test result.
-
-Summarize an evidence directory with
-`MIX_ENV=test mise exec -- mix run --no-start scripts/browser-parity-report.exs <directory>`.
-The report counts launches, native pipelines, raster pages/pixels and comparison
-owners. Phase timings overlap, so do not sum them or substitute them for the full
-command's elapsed time. CI uploads telemetry on success and failure; failed
-comparisons retain PDFs, raster pages, readiness logs and font information.
-
-See [fixture scripts](scripts.md) for regeneration; inspect affected regions afterward.
-
-Use `async: true` for independent ordinary suites. Cases in a module still run
-one at a time; other async modules can run alongside it. Keep mixed features'
-global-state cases in a separate serial module, and keep shared fixture helpers
-with their dependent cases rather than duplicating them to enable concurrency.
-
-Tests that install application limits, change process-wide environment or compare
-shared process/cache/temporary-directory inventories must run with `async: false`.
-Synchronize worker lifecycle assertions with messages
-before triggering cancellation; a longer timeout cannot fix a monitor race.
-For deadline behavior, advance an injected clock after the tested operation
-starts so browser startup speed does not determine the assertion.
+Page checks compare raster bytes, page bounds, text and positioned text.
+Sheet checks compare native and Chromium output independently. Extensions may
+paint only previously white space and must preserve existing pixels, text
+positions and public form fields. Set `BROWSER_SHEET_BASELINE` to reuse saved
+baseline artifacts. Inspect the affected regions before recording updated
+fixture hashes and provenance. [Fixture commands](scripts.md)
 
 ### Compositor references for static effects
 
-The compositing sheet uses `compositor_reference: :png` for its marked HTML
-viewports. Chromium's PDF painter drops backface hiding, depth intersections and
-mask exclusion, and paints colored form text with the wrong group opacity.
-The shared capture adapter saves the original printed PDF, captures those source
-viewports under print media, checks that capture leaves their geometry and styles
-unchanged, then prints their PNG replacements. The authored native HTML is unchanged.
-Existing vector regions retain their 1% thresholds; raster regions use the SVG
-comparison tolerance and independent geometry or channel assertions.
-
-The forty scenes share one browser reference. Nine compositor viewports add nine
-screenshots and one second print in that capture, using the same browser process.
-They participate in the normal bounded reference cache with a separate capture
-mode identity. A cache hit still renders and compares every native region.
+Use `compositor_reference: :png` for the marked viewports whose Chromium
+screen and print results differ. The harness verifies geometry and styles,
+captures the print-media viewports, then prints their PNG replacements.
+The native input stays intact. Vector regions keep their 1% thresholds.
+Raster regions use SVG tolerances and independent geometry or channel checks.
 
 ### Persistent Chromium references
 
-The local matrix reuses compressed browser references in
-`.quality/browser-reference-cache/elixir-<minor>/`. Each runtime has a fixed
-64 MiB retention budget. Startup removes interrupted writes; stores evict the
-least recently used entries before writing. Oversized entries are not retained.
-Use a separate directory for simultaneous independent suite processes.
-Removing this directory is safe. Set `BROWSER_PARITY_CACHE=off` for fresh captures,
-or set it to an ignored absolute directory for a separate experiment.
+The matrix stores references in `.quality/browser-reference-cache/elixir-<minor>/`
+with a 64 MiB cap per runtime. It evicts least recently used entries. Use
+`BROWSER_PARITY_CACHE=off` for fresh captures, or an ignored absolute directory
+for a separate cache.
 
-Reuse requires `BROWSER_PARITY_TOOLCHAIN` to identify the immutable container
-image. The matrix supplies its recorded image ID. Host commands without that
-identity use fresh captures. CI reads the job container's immutable image ID
-from Docker and restores the same bounded cache in each parity job. Archives
-are keyed by runtime, image ID and commit, with earlier commits in the same
-toolchain available as a fallback. A same-commit rerun restores the exact archive;
-the entry checks below still decide whether each reference can be reused.
+Reuse requires an immutable `BROWSER_PARITY_TOOLCHAIN` ID and matching captured
+inputs, resources, fonts, geometry and tool versions. Only registered static
+HTML fixtures with eligible local dependencies can reuse references. Network
+resources, incompatible toolchains or damaged entries trigger fresh captures.
+`reference_cache: false` disables persistence for a comparison. Every native
+render and assertion still runs. Use separate caches for independent runs.
 
-For release verification, record the full parity command's elapsed time and its
-reference-cache telemetry for each runtime. The target is 300 seconds per
-runtime with one active Chromium capture. Record cache-populating and
-cache-reusing runs when the cache format changes.
+The matrix and CI put Chromium profiles in a 128 MiB `/browser-profiles` tmpfs.
+Host probes use the system temporary directory or `CHROMIUM_PROFILE_ROOT`.
+Captures wait for Chromium to exit before removing its profile.
 
-Keys include browser HTML, source bytes, the resource directory, physical fonts,
-geometry, DPI, browser and rasterizer versions, locale, and a fingerprint of
-bundled, fixture and system fonts and the browser helpers. Each entry also
-records the content hashes of the local resources requested by Chromium.
-Changing an unrelated fixture keeps that entry eligible. Changing or removing
-a recorded dependency causes a fresh capture. Each suite fingerprints its
-inputs at startup and keeps that snapshot for the run.
+### Parity evidence and release checks
 
-Only static HTML fixtures under `test/fixtures/html_to_pdf/` with local
-dependencies covered by the snapshot are eligible.
-The authored source remains part of the identity, while resource eligibility is
-checked against the final transformed browser HTML. Known local placeholder
-substitutions can therefore reuse references. Image-map navigation links are
-treated like anchor links. Base64 SVG images are checked recursively for resource
-dependencies; malformed encodings, scripts, animation and external XML declarations
-remain ineligible.
-Before storing a fresh capture, the helper also checks every observed Chromium
-request against the dependency snapshot and its generated capture inputs.
-Network resources, ambiguous resource syntax, external inputs and alternate
-browser executables use fresh captures. Fontconfig reuse is limited to the
-helper's exact generated declaration of fingerprinted local font directories;
-other configurations use fresh captures. Explicit
-`reference_cache: false` also disables persistence for a comparison. Browser
-lifecycle and readiness tests continue exercising fresh processes directly.
-Missing, damaged or incompatible entries regenerate the reference. Every native
-render, rasterization, comparison and scenario assertion still runs; pass/fail
-results are never cached. Prepared references retain their existing identity
-and artifact integrity checks.
+Telemetry lives in `.quality/browser-parity/<run>/` or the matrix runtime's
+`parity-events/` directory. Set `BROWSER_PARITY_TELEMETRY` to an evidence
+directory or `off`. Summarize the evidence with
+`MIX_ENV=test mise exec -- mix run --no-start scripts/browser-parity-report.exs <directory>`.
+Report elapsed time separately from overlapping phase times. Justify added
+browser launches, raster work and unexpected reference fallbacks.
 
+All nine SVG discrepancy cases compare against Chromium. The fractional-pattern
+case also checks repeated PNG bytes. Before publishing, run every repeat on
+both supported runtimes.
 
-Docker matrix and CI containers put browser profiles in a dedicated 128 MiB tmpfs
-at `/browser-profiles`. This is a fixed test-infrastructure storage budget, shared
-by the fresh captures in that container. Captures still wait for real Chromium
-exit before deleting their profiles; container removal releases the tmpfs. Logs,
-PDFs and rasters remain in their normal artifact directories. Host probes use the
-OS temporary directory unless `CHROMIUM_PROFILE_ROOT` names another writable
-profile directory.
+```bash
+SVG_DISCREPANCY_REPEATS=all ./scripts/quality-matrix --check parity test/html_to_pdf/browser_parity/svg_converter_discrepancy_browser_parity_test.exs
+```
 
+Release CI runs every repeat. Push and PR CI use representative repeats only
+when the base archive matches the toolchain and source inputs. Record parity
+elapsed time and cache telemetry for each runtime. The target is 300 seconds
+per runtime with one active Chromium capture. Capture both cold and warm
+runs when changing the cache format.
 
 ## Performance measurements
 
-| Guard | Requirement |
-| --- | --- |
-| Reductions | At or below recorded v1.0.0 baselines, zero regression allowance |
-| Time and size | One-second workload ceiling plus output-size guard |
-| Baseline changes | Only intentional workload changes or measured, explained tradeoffs; adding features never resets existing baselines |
-| VM settings | Use `scripts/check-performance`: 4 normal, 4 dirty CPU, 10 dirty IO schedulers locally and in CI |
-
-Save a complete report:
+Use `scripts/check-performance` with 4 normal, 4 dirty CPU and 10 dirty IO
+schedulers. Keep workloads at or below the recorded v1.0.0 reduction baselines,
+the one-second workload ceiling and the output-size guard.
 
 ```bash
 PERFORMANCE_REPORT=.quality/performance/candidate.json mise exec -- ./scripts/check-performance
 ```
 
-Compare cumulative timing against the original capture from the start of the work:
+To compare against the original capture, also set
+`PERFORMANCE_BASELINE_REPORT=.quality/performance/baselines/reports.json`.
+A bundle selects `elixir-<minor>` by default. Use `PERFORMANCE_BASELINE_KEY`
+to choose another entry.
 
-```bash
-PERFORMANCE_BASELINE_REPORT=.quality/performance/baselines/reports.json \
-PERFORMANCE_REPORT=.quality/performance/candidate.json mise exec -- ./scripts/check-performance
-```
-
-| Comparison/report detail | Rule |
-| --- | --- |
-| Fixed capture | Same idle host, runtime, scheduler settings, workloads, fixture/font hashes and dependency lock |
-| Baseline file | Single report or bundle; bundle defaults to `elixir-<major.minor>.json`, overridden by `PERFORMANCE_BASELINE_KEY` |
-| Timing | Every existing workload must meet its original elapsed baseline across the whole change; preserve that baseline when recapturing |
-| Evidence | Keep samples, medians, reductions, PDF sizes, runtime details and hashes, including failures; CI uploads failed reports too |
-| Memory | Separate BEAM sampling avoids timing effects but misses peaks/native allocations; use an OS profiler for native memory |
-| Retries | Other builds distort timing. Retain all attempts, compare whole workload sets and keep inputs/limits fixed; never combine selected passing workloads |
-| Slowdowns | Investigate reproducible baseline regressions or obtain an explicit exception |
-| Storage | Reports/logs in ignored `.quality/`; investigations in ignored `tmp/` |
+- Measure on the same idle host with matching runtime, scheduler settings,
+  workloads, fixture and font hashes and dependency lock. Retain complete
+  reports, including failures. Compare whole workload sets on retries.
+- Keep workload IDs, logical input keys, hashes and guard membership.
+  `input_sources` records paths. Moving an input keeps its existing baseline.
+  Change baselines only for intentional workload changes or measured,
+  explained tradeoffs.
+- Compare elapsed time against the original baseline across the whole change.
+  Investigate reproducible slowdowns or obtain an explicit exception. Measure
+  memory separately and use OS profiling for native allocations.
 
 ## Test organization
 
-Paths are relative to `test/`; grouped `html_to_pdf/` entries name sibling directories.
-
-| Directory | Coverage |
+| Directory under `test/` | Coverage |
 | --- | --- |
-| `api/` | Public operations and rendered results |
-| `core/` | Diagnostics and limits |
-| `pdf/` | Reader, object mapping, encodings and appearances |
-| `validators/` | Input boundaries and diagnostics |
-| `project/` | Style and project structure |
-| `html_to_pdf/{parsing,css}/` | DOM and computed styles |
-| `html_to_pdf/{layout,tables,ruby}/` | Geometry and pagination |
-| `html_to_pdf/{forms,images,fonts}/` | Controls, images and fonts |
-| `html_to_pdf/{composition,embedded}/` | Templates, shadows, source ownership and child documents |
-| `html_to_pdf/{mathml,svg}/` | Math and SVG conversion |
-| `html_to_pdf/{resources,writing}/` | Resource scope, caches and PDF paint |
-| `html_to_pdf/integration/` | Cross-feature behavior |
-| `html_to_pdf/browser_parity/` | Dedicated Chromium comparisons |
+| `api/`, `core/`, `pdf/`, `validators/`, `project/` | Public operations, diagnostics and limits, PDF internals, validation and project structure |
+| `html_to_pdf/{parsing,css,layout,tables,ruby}/` | DOM, style, layout and pagination |
+| `html_to_pdf/{forms,images,fonts,composition,embedded,mathml,svg}/` | Feature behavior |
+| `html_to_pdf/{resources,writing,integration,browser_parity}/` | Resources, PDF painting, cross-feature behavior and Chromium parity |
 | `support/` | Shared builders, paths, geometry and browser helpers |
 
-`*_browser_parity_test.exs` suites and individual `:browser_parity` cases compare with Chromium.
+Assert the `{:error, {reason, diagnostic}}` shape and actionable fields for
+new or changed public failures. [Diagnostic contract](architecture.md#public-failures)
 
-New or changed public failure modes need focused tests asserting the shared
-`{:error, {reason, diagnostic}}` shape and the actionable diagnostic fields.
-Follow the [public failure contract](architecture.md#public-failures), including
-available source and operation context.
+Use `async: true` for independent suites and `async: false` for tests that change
+application limits or process-wide state, or inspect shared inventories.
+Synchronize worker lifecycle assertions with messages. Use an injected clock
+for deadline assertions to avoid dependence on browser startup time.
 
 ## Naming
 
-| Item | Convention |
-| --- | --- |
-| Suite/module | `<feature>_<scenario>_test.exs` / `FeatureScenarioTest` |
-| Example | `tables/atomic_table_overflow_test.exs` under `test/html_to_pdf/` |
-| Test description | Observable behavior and trigger, with a clear feature owner or integration purpose |
-| Fixtures, tags, artifacts | Same feature/scenario vocabulary, such as `atomic_table_hidden_overflow.html` |
-| Temporary labels | Batch numbers and unfinished-work labels belong in local records |
+Name suites `<feature>_<scenario>_test.exs` and modules
+`FeatureScenarioTest`. Use the same feature and scenario names for fixtures,
+tags and artifacts. Write test descriptions around observable behavior.
+Keep batch labels in local work records.
 
 ## Shared paths and fixtures
 
-Use `TestSupport.Paths` so file nesting does not affect input lookup:
+Use `TestSupport.Paths` for stable fixture lookup.
 
 ```elixir
 alias NativeElixirPdfUtilities.TestSupport.Paths
 
-html = File.read!(Paths.fixture("html_to_pdf/browser_parity/atomic_table_hidden_overflow.html"))
+html = File.read!(Paths.fixture("html_to_pdf/browser_parity/atomic_table_overflow.html"))
 font = Paths.project("priv/fonts/dejavu/DejaVuSans.ttf")
 ```
 
-| Location/concern | Rule |
+| Location under `test/fixtures/` | Contents |
 | --- | --- |
-| `fixtures/html_to_pdf/browser_parity/` | Registered HTML comparisons, feature sheets and reference-only inputs; preserve the shared `assets/` resource base |
-| `fixtures/html_to_pdf/documents/` | Invoice, order, label and report samples |
-| `fixtures/images/jpeg/` | JPEG encoding cases |
-| Other fixtures | Existing PDF, font, template and converter feature directories |
-| Temporary outputs | Unique feature/scenario directories in `tmp/`; create and clean up owned inputs |
-| Browser sibling files | Helper preserves the authored relative-resource base and removes temporary input after printing |
+| `html_to_pdf/browser_parity/` | Registered HTML comparisons, feature sheets and reference inputs. Preserve the shared `assets/` base. |
+| `html_to_pdf/documents/` | Invoices, orders, labels and reports |
+| `images/jpeg/` | JPEG encoding fixtures |
+| `pdf_page_content/` | Independent CJK, scan, colour and widget fixtures |
 
-Font tests share two small variable-font sources and six independently encoded
-WOFF2 samples. `test/support/font_corpus.ex` constructs color tables, metric/control
-variants, collection wrappers and long programs under ignored `tmp/font-corpus/`
-at suite startup. It needs no external encoder or installed test fonts. Separate
-fixture manifests retain the independently measured outlines, metrics and paint
-matrices. The browser page-equivalence command prepares the same corpus.
+Use unique feature/scenario directories in `tmp/` for temporary outputs and
+`.quality/` for evidence. Keep original fixture bytes, generators and license
+notices. Browser sibling files use the authored resource base and are removed
+after capture.
 
-Unicode typography data and conformance vectors are pinned to Unicode 17.0.0.
-The grapheme suite checks the complete 766-case extended grapheme corpus,
-including Indic conjuncts, emoji joins and regional-indicator pairs. Data source
-hashes are in `scripts/data/unicode-text-source.json`; corpus files retain their
-source URL and hash. The builders under `scripts/data/` consume local UCD files
-and do not download data during tests or rendering.
+`test/support/font_corpus.ex` derives variants from registered font inputs in
+`tmp/font-corpus/`. Unicode data and the 766 grapheme conformance cases use
+Unicode 17.0.0. `scripts/data/unicode-text-source.json` pins the local inputs.

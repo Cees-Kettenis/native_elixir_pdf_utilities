@@ -9,7 +9,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
 
     [
       app: :native_elixir_pdf_utilities,
-      version: "1.2.0",
+      version: "1.3.0",
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
       description:
@@ -57,7 +57,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
     [
       name: "native_elixir_pdf_utilities",
       files:
-        ~w(lib assets priv/fonts priv/licenses priv/html_to_pdf/temporal docs mix.exs README.md CONTRIBUTING.md CHANGELOG.md LICENSE),
+        ~w(lib assets priv/fonts priv/licenses priv/cmaps priv/html_to_pdf/temporal docs mix.exs README.md CONTRIBUTING.md CHANGELOG.md LICENSE),
       licenses: [
         "MIT",
         "Bitstream-Vera",
@@ -96,6 +96,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "docs/pdf-outlines.md",
         "docs/pdf-stamping.md",
         "docs/pdf-forms.md",
+        "docs/pdf-annotations.md",
         "docs/pdf-attachments.md",
         "docs/html-to-pdf-compatibility.md",
         "docs/html-to-pdf-examples.md"
@@ -123,6 +124,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           "docs/pdf-outlines.md",
           "docs/pdf-stamping.md",
           "docs/pdf-forms.md",
+          "docs/pdf-annotations.md",
           "docs/pdf-attachments.md"
         ],
         "HTML to PDF": [
@@ -132,6 +134,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
       ],
       groups_for_modules: [
         "Public APIs": [
+          NativeElixirPdfUtilities.Annotations,
           NativeElixirPdfUtilities.Attachments,
           NativeElixirPdfUtilities.Forms,
           NativeElixirPdfUtilities.HtmlToPdf,
@@ -174,7 +177,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           NativeElixirPdfUtilities.Validators.WriterValidator
         ]
       ],
-      source_ref: "v1.2.0",
+      source_ref: "v1.3.0",
       source_url: "https://github.com/Cees-Kettenis/native_elixir_pdf_utilities"
     ]
   end

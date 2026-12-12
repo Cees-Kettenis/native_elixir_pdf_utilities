@@ -36,7 +36,10 @@ defmodule NativeElixirPdfUtilities.Pdf.ObjectMapping do
   def remap(value, reference_map) do
     case value do
       {:ref, reference} ->
-        {:ref, {Map.fetch!(reference_map, reference), elem(reference, 1)}}
+        case Map.fetch!(reference_map, reference) do
+          {_object, _generation} = mapped -> {:ref, mapped}
+          object -> {:ref, {object, elem(reference, 1)}}
+        end
 
       values when is_list(values) ->
         Enum.map(values, &remap(&1, reference_map))
@@ -57,6 +60,52 @@ defmodule NativeElixirPdfUtilities.Pdf.ObjectMapping do
       values when is_map(values) -> Enum.flat_map(Map.values(values), &references/1)
       values when is_list(values) -> Enum.flat_map(values, &references/1)
       _ -> []
+    end
+  end
+
+  @doc "Replaces a parsed object body and its serialization tokens together."
+  @spec replace_body(map(), PdfValidator.value(), binary() | nil) :: map()
+  def replace_body(object, value, stream) do
+    body =
+      if is_binary(stream),
+        do: [tokens(value), :stream, {:stream_data, stream}, :endstream],
+        else: [tokens(value)]
+
+    %{object | value: value, stream: stream, tokens: List.flatten(body)}
+  end
+
+  defp tokens(value) do
+    case value do
+      {:ref, {object, generation}} ->
+        [{:int, object}, {:int, generation}, :R]
+
+      {:hex, bytes} ->
+        {:hex_string, bytes}
+
+      {kind, _} = token when kind in [:name, :string] ->
+        token
+
+      value when is_integer(value) ->
+        {:int, value}
+
+      value when is_float(value) ->
+        {:real, value}
+
+      value when is_boolean(value) ->
+        value
+
+      nil ->
+        :null
+
+      dictionary when is_map(dictionary) ->
+        [
+          :dict_start,
+          Enum.map(Enum.sort(dictionary), fn {name, item} -> [{:name, name}, tokens(item)] end),
+          :dict_end
+        ]
+
+      array when is_list(array) ->
+        [:lbracket, Enum.map(array, &tokens/1), :rbracket]
     end
   end
 end

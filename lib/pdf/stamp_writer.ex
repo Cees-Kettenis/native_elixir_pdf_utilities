@@ -2,9 +2,8 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Pdf.ObjectMapping
-  alias NativeElixirPdfUtilities.Validators.OptionalContentValidator
+  alias NativeElixirPdfUtilities.Validators.{OptionalContentValidator, TaggedEditValidator}
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
-  alias NativeElixirPdfUtilities.Validators.PdfValidator
   alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
   @doc false
   @spec write(map()) :: {:ok, binary()} | {:error, {atom(), map()}}
@@ -14,12 +13,17 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
         target_context: target_context,
         placements: placements,
         copied_objects: copied_objects,
-        opacity: opacity
+        opacity: opacity,
+        target_version: target_version
       }
       when is_list(placements) and is_list(copied_objects) and is_number(opacity) ->
         with {:ok, objects} <-
                build_objects(target_context, placements, copied_objects, opacity, plan) do
-          IncrementalWriter.write(target_context, objects)
+          IncrementalWriter.write(
+            Map.put(target_context, :approval_edit, :stamp),
+            objects,
+            target_version
+          )
         end
 
       _ ->
@@ -60,7 +64,7 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
     # Save the initial page state before existing content changes its transform or clip.
     save_state_id = next_id
 
-    {invocation_ids, _next_id} =
+    {invocation_ids, next_id} =
       Enum.map_reduce(placements, next_id + 1, fn _placement, next_id ->
         {next_id, next_id + 1}
       end)
@@ -77,73 +81,78 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
           [{id, 0, {:value, %{"Type" => {:name, "ExtGState"}, "ca" => opacity, "CA" => opacity}}}]
       end
 
-    page_entries =
-      placements
-      |> Enum.zip(invocation_ids)
-      |> Enum.flat_map(fn {placement, invocation_id} ->
-        form_id = Map.fetch!(form_ids, placement.source.page_number)
+    with {:ok, {tags, structure}} <-
+           TaggedEditValidator.prepare(
+             target_context,
+             Enum.map(placements, & &1.target),
+             Map.get(plan, :tag_edit, :overlay),
+             next_id
+           ) do
+      page_entries =
+        pages(placements, invocation_ids, form_ids, graphics_state_id, save_state_id, tags)
 
-        {resources, xobject_name, graphics_state_name} =
-          stamped_resources(
-            placement.target.resources,
-            form_id,
-            graphics_state_id
-          )
+      objects =
+        [{save_state_id, 0, {:stream, %{}, "q\n"}}] ++
+          copied ++ forms ++ graphics_state ++ page_entries ++ structure
 
-        matrix = placement.matrix
+      case Map.get(plan, :source_layers) do
+        nil ->
+          {:ok, objects}
 
-        invocation =
-          "\nQ\n" <> invocation_stream(matrix, xobject_name, graphics_state_name)
+        layers ->
+          source = ObjectMapping.remap(layers, reference_map)
 
-        page_dictionary =
-          placement.target.dictionary
-          |> Map.put("Resources", resources)
-          |> Map.put(
-            "Contents",
-            [{:ref, {save_state_id, 0}} | placement.target.contents] ++
-              [{:ref, {invocation_id, 0}}]
-          )
-
-        {page_object, page_generation} = placement.target.ref
-
-        [
-          {invocation_id, 0, {:stream, %{}, invocation}},
-          {page_object, page_generation, {:value, page_dictionary}}
-        ]
-      end)
-
-    objects =
-      [{save_state_id, 0, {:stream, %{}, "q\n"}}] ++
-        copied ++ forms ++ graphics_state ++ page_entries
-
-    case Map.get(plan, :source_layers) do
-      nil ->
-        {:ok, objects}
-
-      layers ->
-        source = ObjectMapping.remap(layers, reference_map)
-
-        with {:ok, properties} <-
-               OptionalContentValidator.combine(List.wrap(plan.target_layers) ++ [source]),
-             {:ok, version} <-
-               PdfValidator.resolve(target_context.document, target_context.catalog["Version"]) do
-          {id, gen} = target_context.catalog_ref
-          catalog = Map.put(target_context.catalog, "OCProperties", properties)
-          # An incremental revision must announce newer features in the catalog
-          # since the target's original PDF header remains in place.
-          catalog =
-            case target_context.document.binary do
-              <<"%PDF-1.", minor, _::binary>>
-              when minor < ?7 and version not in [{:name, "1.7"}, {:name, "2.0"}] ->
-                Map.put(catalog, "Version", {:name, "1.7"})
-
-              _ ->
-                catalog
-            end
-
-          {:ok, [{id, gen, {:value, catalog}} | objects]}
-        end
+          with {:ok, properties} <-
+                 OptionalContentValidator.combine(List.wrap(plan.target_layers) ++ [source]) do
+            {id, gen} = target_context.catalog_ref
+            catalog = Map.put(target_context.catalog, "OCProperties", properties)
+            {:ok, [{id, gen, {:value, catalog}} | objects]}
+          end
+      end
     end
+  end
+
+  defp pages(placements, invocation_ids, form_ids, graphics_state_id, save_state_id, tags) do
+    placements
+    |> Enum.zip(invocation_ids)
+    |> Enum.flat_map(fn {placement, invocation_id} ->
+      form_id = Map.fetch!(form_ids, placement.source.page_number)
+
+      {resources, xobject_name, graphics_state_name} =
+        stamped_resources(
+          placement.target.resources,
+          form_id,
+          graphics_state_id
+        )
+
+      matrix = placement.matrix
+
+      tag = Map.get(tags, placement.target.ref, %{})
+      paint = invocation_stream(matrix, xobject_name, graphics_state_name)
+
+      invocation =
+        case tag[:opening] do
+          nil -> "\nQ\n" <> paint
+          opening -> "\nQ\n" <> opening <> "\n" <> paint <> "\nEMC"
+        end
+
+      page_dictionary =
+        placement.target.dictionary
+        |> Map.merge(Map.get(tag, :page, %{}))
+        |> Map.put("Resources", resources)
+        |> Map.put(
+          "Contents",
+          [{:ref, {save_state_id, 0}} | placement.target.contents] ++
+            [{:ref, {invocation_id, 0}}]
+        )
+
+      {page_object, page_generation} = placement.target.ref
+
+      [
+        {invocation_id, 0, {:stream, %{}, invocation}},
+        {page_object, page_generation, {:value, page_dictionary}}
+      ]
+    end)
   end
 
   defp copied_object_entries(copied_objects, reference_map) do

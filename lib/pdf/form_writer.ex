@@ -10,7 +10,7 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
     pages = Enum.flat_map(controls, &appearance_frames/1)
 
     with {:ok, objects, appearances, next} <-
-           render_appearances(context, pages, 0),
+           render_appearances(context, pages, 0, context.declaration.version),
          {:ok, controls, editor_objects, next} <-
            NativeElixirPdfUtilities.Validators.FormAppearanceValidator.encode_controls(
              controls,
@@ -281,11 +281,12 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
   end
 
   @doc false
-  @spec fill(map(), map(), [map()]) :: {:ok, binary()} | {:error, {atom(), map()}}
-  def fill(context, form, fields) do
+  @spec fill(map(), map(), [map()], IncrementalWriter.target()) ::
+          {:ok, binary()} | {:error, {atom(), map()}}
+  def fill(context, form, fields, target) do
     pages = Enum.flat_map(fields, & &1.appearances)
 
-    with {:ok, objects, appearances, next} <- render_appearances(context, pages, 1) do
+    with {:ok, objects, appearances, next} <- render_appearances(context, pages, 1, target) do
       backgrounds =
         fields
         |> Enum.reject(&(&1.type in [:checkbox, :radio]))
@@ -391,14 +392,16 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
           [
             {next, 0, {:value, form_dictionary}},
             {catalog_id, catalog_gen, {:value, catalog}}
-          ]
+          ],
+        target
       )
     end
   end
 
   @doc false
-  @spec flatten(map(), map(), [map()], [map()]) :: {:ok, binary()} | {:error, {atom(), map()}}
-  def flatten(context, form, fields, placements) do
+  @spec flatten(map(), map(), [map()], [map()], IncrementalWriter.target(), map()) ::
+          {:ok, binary()} | {:error, {atom(), map()}}
+  def flatten(context, form, fields, placements, target, structure) do
     next = context.document.trailer["Size"]
 
     removed =
@@ -446,6 +449,15 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
 
             paint = ["q ", matrix, " cm /", name, " Do Q\n"]
 
+            paint =
+              case Map.fetch(structure.marks, placement.widget.ref) do
+                {:ok, mcid} ->
+                  ["/Form <</MCID ", Integer.to_string(mcid), ">> BDC\n", paint, "EMC\n"]
+
+                :error ->
+                  paint
+              end
+
             if placement.layer do
               resources = put_in(resources, ["Properties", name], placement.layer)
               {resources, [commands, "/OC /", name, " BDC\n", paint, "EMC\n"], index + 1}
@@ -461,6 +473,12 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
           |> Map.put("Resources", resources)
           |> Map.put("Annots", annots)
           |> Map.put("Contents", [{:ref, {id, 0}} | first.contents] ++ [{:ref, {id + 1, 0}}])
+
+        dictionary =
+          case Map.fetch(structure.pages, first.page.ref) do
+            {:ok, key} -> Map.put(dictionary, "StructParents", key)
+            :error -> dictionary
+          end
 
         entries =
           [
@@ -482,7 +500,9 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
     with :ok <- FormValidator.capacity(context, next - context.document.trailer["Size"]) do
       IncrementalWriter.write(
         context,
-        page_objects ++ tree_patches ++ [{catalog_id, catalog_gen, {:value, catalog}}]
+        structure.objects ++
+          page_objects ++ tree_patches ++ [{catalog_id, catalog_gen, {:value, catalog}}],
+        target
       )
     end
   end
@@ -542,7 +562,7 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
     {objects ++ forms, Enum.map(forms, fn {id, _, _} -> {:ref, {id, 0}} end), next}
   end
 
-  defp render_appearances(context, pages, extra_objects) do
+  defp render_appearances(context, pages, extra_objects, target) do
     case pages do
       [] ->
         with :ok <- FormValidator.capacity(context, extra_objects) do
@@ -550,9 +570,28 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
         end
 
       _ ->
+        version = if target == {2, 0}, do: [pdf_version: 2], else: []
+
         with {:ok, objects, appearances, next} <-
-               PdfWriter.appearance_objects(pages, context.document.trailer["Size"]),
+               PdfWriter.appearance_objects(pages, context.document.trailer["Size"], version),
              :ok <- FormValidator.capacity(context, length(objects) + extra_objects) do
+          matrices =
+            appearances
+            |> Enum.zip(pages)
+            |> Map.new(fn {{:ref, ref}, page} -> {ref, Map.get(page, :appearance_matrix)} end)
+
+          objects =
+            Enum.map(objects, fn {id, generation, body} = entry ->
+              case Map.get(matrices, {id, generation}) do
+                nil ->
+                  entry
+
+                matrix ->
+                  {:stream, dictionary, content} = body
+                  {id, generation, {:stream, Map.put(dictionary, "Matrix", matrix), content}}
+              end
+            end)
+
           {:ok, objects, appearances, next}
         end
     end

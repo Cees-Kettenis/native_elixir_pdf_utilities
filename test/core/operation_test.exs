@@ -262,7 +262,7 @@ defmodule NativeElixirPdfUtilities.OperationGlobalStateTest do
     end
   end
 
-  test "a resolver retaining excess binary memory is stopped by the worker allowance" do
+  test "the sampled worker allowance stops a resolver that traps exits" do
     # Leave headroom for cold bundled fonts before exercising sampled resolver memory.
     Limits.install(
       Map.merge(Limits.effective(), %{
@@ -279,6 +279,7 @@ defmodule NativeElixirPdfUtilities.OperationGlobalStateTest do
                system_font_discovery: false,
                asset_resolver: fn _request ->
                  # Exercise sampled binary memory; GC heap termination has its own test.
+                 Process.flag(:trap_exit, true)
                  Process.flag(:max_heap_size, 0)
                  send(caller, {:resolver_memory_worker, self()})
                  Process.put(:resolver_retained, :binary.copy(<<0>>, 134_217_728))

@@ -20,6 +20,21 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
   alias NativeElixirPdfUtilities.Pdf.InfoCodec
   alias NativeElixirPdfUtilities.Tokenizer
   alias NativeElixirPdfUtilities.Validators.CollectionValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+
+  @doc "Prepares the permanent and initial revision IDs for a new PDF trailer."
+  @spec fresh_file_identifier(output_version()) :: [value()] | nil
+  def fresh_file_identifier(version) do
+    # ISO 32000-2, Tables 15 and 17, and 14.4. Both IDs start with the same value.
+    case version do
+      {2, 0} ->
+        id = {:hex, :crypto.strong_rand_bytes(16)}
+        [id, id]
+
+      {1, 7} ->
+        nil
+    end
+  end
 
   @doc "Checks the shared entry ceiling for one PDF array or dictionary."
   @spec validate_container_entries(non_neg_integer(), [diagnostic_option()]) ::
@@ -515,6 +530,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           {:free, non_neg_integer(), non_neg_integer()}
           | {:uncompressed, non_neg_integer(), non_neg_integer()}
           | {:compressed, pos_integer(), non_neg_integer()}
+          | :unavailable
 
   @typedoc "Validated cross-reference and trailer data available before object loading."
   @type probe_context :: %{
@@ -550,13 +566,27 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           required(:inherited) => %{optional(binary()) => inherited_value()}
         }
 
+  @typedoc "A PDF version as a major and minor number."
+  @type version :: {non_neg_integer(), non_neg_integer()}
+
+  @typedoc "The normalized output version for PDF 1.7 or PDF 2.0."
+  @type output_version :: {1, 7} | {2, 0}
+
+  @typedoc "The effective source version and the extension declarations from the active catalog."
+  @type declaration :: %{version: version() | nil, extensions: map()}
+
   @typedoc "Reusable validated PDF structure consumed by operation validators."
   @type context :: %{
           required(:document) => document(),
           required(:catalog) => map(),
+          required(:declaration) => declaration(),
           required(:catalog_ref) => ref() | nil,
           required(:page_tree_ref) => ref(),
-          required(:pages) => [page_context()]
+          required(:pages) => [page_context()],
+          optional(:protection) => map(),
+          optional(:approval_edit) => :metadata | :outlines | :stamp,
+          optional(:approval_fields) => %{optional({:ref, ref()}) => {:ref, ref()}},
+          optional(:protection_edit) => :modify | :annotate | {:fill_forms, [binary()]}
         }
 
   @typedoc "A structurally validated indirect stream."
@@ -593,7 +623,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           opts
         )
 
-      Regex.match?(~r/\A%PDF-(1\.[0-7]|2\.0)(?:\s|\r|\n)/, pdf) ->
+      PdfVersionValidator.header_version(pdf) != nil ->
         if admission == :new,
           do:
             NativeElixirPdfUtilities.Validators.ResourceBudgetValidator.reserve(
@@ -932,6 +962,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
         with {:ok, catalog} <- dictionary(document, root, opts),
              {:ok, type} <- resolve(document, Map.get(catalog, "Type"), opts),
              true <- named?(type, "Catalog"),
+             {:ok, declaration} <- PdfVersionValidator.read_declaration(document, catalog, opts),
              {:ok, page_tree_ref} <- required_reference(catalog, "Pages", opts),
              {:ok, traversal, _descendant_count} <-
                walk_page_tree(
@@ -960,6 +991,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
            %{
              document: Map.put(document, :pages, reader_pages),
              catalog: catalog,
+             declaration: declaration,
              catalog_ref: reference_identity(root),
              page_tree_ref: reference_identity(page_tree_ref),
              pages: pages
@@ -976,8 +1008,11 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
 
   @doc """
   Resolves an indirect value with missing-reference and cycle diagnostics.
+
+  Use `missing_reference: :null` for an optional value whose missing indirect
+  object has the semantics of PDF null.
   """
-  @spec resolve(document(), value(), [diagnostic_option()]) ::
+  @spec resolve(document(), value(), [diagnostic_option() | {:missing_reference, :null}]) ::
           {:ok, value()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def resolve(document, value, opts \\ []) do
     with_reference_resolution(opts, fn opts ->
@@ -985,6 +1020,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
         {:ref, ref} ->
           case resolve_reference(document, ref, %{}, 0, opts) do
             {:ok, resolved, _terminal_ref, _chain_depth} -> {:ok, resolved}
+            :optional_null -> {:ok, nil}
             {:error, _} = resolution_error -> resolution_error
           end
 
@@ -992,6 +1028,120 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           {:ok, value}
       end
     end)
+  end
+
+  @doc "Returns the canonical reference (or inline value) together with its resolved dictionary."
+  @spec dictionary_with_ref(document(), value()) ::
+          {:ok, value(), map()} | {:error, Diagnostics.detailed_error()}
+  def dictionary_with_ref(document, value) do
+    case value do
+      {:ref, ref} ->
+        with {:ok, id, dictionary} <-
+               with_reference_resolution([], &referenced_dictionary(document, ref, &1)),
+             do: {:ok, {:ref, id}, dictionary}
+
+      _ ->
+        with {:ok, dictionary} <- dictionary(document, value), do: {:ok, dictionary, dictionary}
+    end
+  end
+
+  @doc "Compares retained PDF resources by their resolved content, including encoded stream bytes."
+  @spec value_signature(document(), value()) :: {:ok, term()} | :unresolved
+  def value_signature(document, value), do: value_signature(document, value, %{})
+
+  defp value_signature(document, value, seen) do
+    charge_reader_budget(:max_work, 1)
+
+    case value do
+      {:ref, ref} ->
+        with false <- Map.has_key?(seen, ref),
+             {:ok, object} <- Map.fetch(document.objects, ref) do
+          seen = Map.put(seen, ref, true)
+
+          if is_binary(object.stream) do
+            with {:ok, signature} <-
+                   value_signature(
+                     document,
+                     Map.delete(object.value, "Length"),
+                     seen
+                   ) do
+              {:ok, {:stream, signature, :crypto.hash(:sha256, object.stream)}}
+            end
+          else
+            value_signature(document, object.value, seen)
+          end
+        else
+          _ -> :unresolved
+        end
+
+      collection when is_map(collection) or is_list(collection) ->
+        collection
+        |> Enum.reduce_while({:ok, []}, fn item, {:ok, result} ->
+          {key, child} = if is_map(collection), do: item, else: {nil, item}
+
+          case value_signature(document, child, seen) do
+            {:ok, signature} -> {:cont, {:ok, [{key, signature} | result]}}
+            :unresolved -> {:halt, :unresolved}
+          end
+        end)
+        |> case do
+          {:ok, result} when is_map(collection) -> {:ok, Map.new(result)}
+          {:ok, result} -> {:ok, Enum.reverse(result)}
+          :unresolved -> :unresolved
+        end
+
+      {kind, bytes} when kind in [:string, :hex] ->
+        {:ok, {:bytes, bytes}}
+
+      _ ->
+        {:ok, value}
+    end
+  end
+
+  @doc "Overlays prepared indirect values for checks that must see the pending document."
+  @spec with_object_values(document(), %{ref() => value()}) :: document()
+  def with_object_values(document, overrides) do
+    objects =
+      Enum.reduce(overrides, document.objects, fn {ref, value}, objects ->
+        Map.update!(objects, ref, &%{&1 | value: value})
+      end)
+
+    %{document | objects: objects}
+  end
+
+  @doc "Resolves a field value, reading decoded bytes for a text stream (ISO 32000, 7.9.3)."
+  @spec resolve_text_or_stream(document(), value()) ::
+          {:ok, value()} | {:error, Diagnostics.detailed_error()}
+  def resolve_text_or_stream(document, entry) do
+    case entry do
+      {:ref, ref} ->
+        with_reference_resolution([], fn opts ->
+          with {:ok, value, terminal, _} <- resolve_reference(document, ref, %{}, 0, opts) do
+            if match?(%{stream: bytes} when is_binary(bytes), document.objects[terminal]) do
+              with {:ok, nil} <- resolve(document, value["F"], opts),
+                   {:ok, prepared} <- prepare_decoded_stream(document, {:ref, terminal}, opts),
+                   {:ok, bytes} <- Reader.decode_prepared_stream(prepared) do
+                {:ok, {:string, bytes}}
+              else
+                {:ok, _file} ->
+                  Diagnostics.error(
+                    :forms,
+                    :unsupported_pdf_feature,
+                    "external-file text streams cannot be read"
+                  )
+
+                error ->
+                  error
+              end
+            else
+              {:ok, value}
+            end
+          end
+        end)
+
+      value ->
+        {:ok, value}
+    end
   end
 
   @doc "Checks selected artwork and retained annotations against the layer configuration available to the output."
@@ -1009,6 +1159,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           :ok | {:error, {atom(), Diagnostics.diagnostic()}}
   def validate_artwork_import(context, selection \\ :all, kind \\ :pages, layers \\ :discard) do
     case context do
+      %{declaration: %{extensions: extensions} = declaration} when map_size(extensions) > 0 ->
+        PdfVersionValidator.unsupported_extension_import(declaration)
+
       %{catalog: %{"OCProperties" => entry}} ->
         with_reader_budget(fn ->
           with_reference_resolution([preserve_layers: layers == :preserve], fn opts ->
@@ -1236,7 +1389,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
   Resolves an optional dictionary entry, applying its default after resolving PDF null.
   Null operands inside arrays and required values retain their original semantics.
   """
-  @spec optional_entry(document(), map(), binary(), value(), [diagnostic_option()]) ::
+  @spec optional_entry(document(), map(), binary(), value(), [
+          diagnostic_option() | {:missing_reference, :null}
+        ]) ::
           {:ok, value()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def optional_entry(document, dictionary, key, default, opts \\ []) do
     with {:ok, value} <- resolve(document, Map.get(dictionary, key), opts) do
@@ -1845,6 +2000,9 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
 
   defp valid_xref_entry?(entry, pdf, size) do
     case entry do
+      :unavailable ->
+        true
+
       {:free, next, generation}
       when is_integer(next) and is_integer(generation) ->
         next >= 0 and next < size and generation in 0..65_535
@@ -1984,8 +2142,8 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
                       cache_reference(ref, terminal_ref, chain_depth, opts)
                       {:ok, value, terminal_ref, chain_depth}
 
-                    {:error, _} = resolution_error ->
-                      resolution_error
+                    failure ->
+                      failure
                   end
 
                 {:ok, %{value: value}} ->
@@ -2002,13 +2160,19 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
                   )
 
                 :missing ->
-                  error(
-                    :resolution,
-                    :invalid_pdf_input,
-                    "indirect object reference is missing",
-                    opts,
-                    object: ref
-                  )
+                  # ISO 32000-1, 7.3.10. A missing optional value must never
+                  # enter the cache used by required references.
+                  if Keyword.get(opts, :missing_reference) == :null do
+                    :optional_null
+                  else
+                    error(
+                      :resolution,
+                      :invalid_pdf_input,
+                      "indirect object reference is missing",
+                      opts,
+                      object: ref
+                    )
+                  end
 
                 :malformed_document ->
                   error(
@@ -2074,8 +2238,19 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
     case document do
       %{objects: objects} when is_map(objects) ->
         case Map.fetch(objects, ref) do
-          {:ok, object} -> {:ok, object}
-          :error -> :missing
+          {:ok, object} ->
+            {:ok, object}
+
+          :error ->
+            case document do
+              %{xref: xref} when is_map_key(xref, elem(ref, 0)) ->
+                if Map.fetch!(xref, elem(ref, 0)) == :unavailable,
+                  do: {:ok, %{value: nil, stream: nil}},
+                  else: :missing
+
+              _ ->
+                :missing
+            end
         end
 
       _ ->

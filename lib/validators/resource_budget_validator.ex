@@ -23,6 +23,44 @@ defmodule NativeElixirPdfUtilities.Validators.ResourceBudgetValidator do
     end
   end
 
+  @doc """
+  Runs optional inspection against its own cumulative resource ceilings.
+  The named counters stay with the operation across calls and worker transfers.
+  """
+  @spec with_subtotal(atom(), (-> result)) :: result when result: term()
+  def with_subtotal(name, fun) do
+    with_budget(fn ->
+      owner = scope()
+      totals = snapshot()
+      previous = for {{^name, key}, used} <- totals, into: %{}, do: {key, used}
+
+      # Switch scopes only while inspecting. Ordinary reservations keep their
+      # direct counter lookup. The child scope cleans up even on an exception.
+      Process.delete(@scope)
+
+      try do
+        with_budget(fn ->
+          restore_counters(previous)
+
+          try do
+            fun.()
+          after
+            Enum.each(snapshot(), fn {key, used} ->
+              counter = {name, key}
+
+              unless Map.has_key?(previous, key),
+                do: Process.put(owner, [counter | Process.get(owner, [])])
+
+              Process.put({owner, counter}, used)
+            end)
+          end
+        end)
+      after
+        Process.put(@scope, owner)
+      end
+    end)
+  end
+
   @doc "Identifies the current allowance for render-local admission caches."
   @spec scope() :: reference() | nil
   def scope, do: Process.get(@scope)

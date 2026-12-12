@@ -9,6 +9,7 @@ defmodule NativeElixirPdfUtilities.Stamp do
 
   Successful operations append an incremental revision. Existing document
   bytes, metadata, outlines, forms, and unselected page objects remain intact.
+  Stamps keep PDF 2.0 destinations at 2.0 and otherwise default to 1.7.
   PDF overlays import page artwork only; annotations, outlines, metadata, and
   interactive forms from the overlay PDF are not copied.
   """
@@ -18,6 +19,8 @@ defmodule NativeElixirPdfUtilities.Stamp do
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Pdf.StampWriter
   alias NativeElixirPdfUtilities.Validators.StampValidator
+
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
 
   @type page_selector :: pos_integer() | Range.t()
   @type position ::
@@ -44,15 +47,21 @@ defmodule NativeElixirPdfUtilities.Stamp do
           | {:opacity, number()}
           | {:rotation, number()}
           | {:system_font_discovery, boolean()}
+          | {:pdf_version, 1 | 2}
+          | {:password, binary()}
   @type overlay_option ::
           {:pages, :all | [page_selector()]}
           | {:overlay_pages, :match | {:repeat, pos_integer()}}
           | {:fit, :exact | :contain | :cover | :stretch}
           | {:opacity, number()}
+          | {:pdf_version, 1 | 2}
+          | {:password, binary()}
+          | {:overlay_password, binary()}
   @type error_reason ::
           :operation_worker_failed
           | :encrypted_pdf
           | :invalid_options
+          | :unsupported_form
           | :invalid_page_selection
           | :invalid_pdf_input
           | :invalid_stamp
@@ -102,8 +111,11 @@ defmodule NativeElixirPdfUtilities.Stamp do
   def overlay(pdf, overlay_pdf, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :overlay_pdf, fn ->
       with :ok <- StampValidator.admit_overlay_inputs(pdf, overlay_pdf),
-           {:ok, target_context} <- Reader.read_admitted(pdf),
-           {:ok, overlay_context} <- Reader.read_for_import(overlay_pdf, :admitted),
+           {:ok, options, password, overlay_password} <- stamp_passwords(options, true),
+           {:ok, target_context} <- Reader.read_admitted(pdf, password),
+           {:ok, overlay_context} <-
+             Reader.read_for_import(overlay_pdf, :admitted, overlay_password),
+           :ok <- ProtectionValidator.require_permission(overlay_context, :extract),
            {:ok, plan} <- StampValidator.prepare_overlay(target_context, overlay_context, options),
            {:ok, stamped} <- StampWriter.write(plan) do
         {:ok, stamped}
@@ -127,7 +139,8 @@ defmodule NativeElixirPdfUtilities.Stamp do
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
   def page_numbers(pdf, options \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :page_numbers, fn ->
-      with {:ok, target_context} <- Reader.read_validated(pdf),
+      with {:ok, options, password, _} <- stamp_passwords(options, false),
+           {:ok, target_context} <- Reader.read_context(pdf, password),
            {:ok, text_plan} <- StampValidator.prepare_page_numbers(target_context, options),
            {:ok, stamped} <- render_generated_stamp(target_context, text_plan) do
         {:ok, stamped}
@@ -139,12 +152,27 @@ defmodule NativeElixirPdfUtilities.Stamp do
 
   defp generated_text_stamp(pdf, text, options, kind, operation) do
     with :ok <- StampValidator.admit_text_inputs(pdf, text),
-         {:ok, target_context} <- Reader.read_admitted(pdf),
+         {:ok, options, password, _} <- stamp_passwords(options, false),
+         {:ok, target_context} <- Reader.read_admitted(pdf, password),
          {:ok, text_plan} <- StampValidator.prepare_text(target_context, text, options, kind),
          {:ok, stamped} <- render_generated_stamp(target_context, text_plan) do
       {:ok, stamped}
     else
       {:error, error} -> owned_error(error, operation)
+    end
+  end
+
+  defp stamp_passwords(options, overlay?) do
+    if Keyword.keyword?(options) do
+      keys = if overlay?, do: [:password, :overlay_password], else: [:password]
+      {passwords, options} = Keyword.split(options, keys)
+
+      with :ok <- ProtectionValidator.validate_password(passwords[:password]),
+           :ok <- ProtectionValidator.validate_password(passwords[:overlay_password]) do
+        {:ok, options, passwords[:password], passwords[:overlay_password]}
+      end
+    else
+      {:ok, options, nil, nil}
     end
   end
 

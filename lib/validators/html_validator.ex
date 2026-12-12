@@ -98,6 +98,8 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
   @render_option_keys [
     :html_recovery,
     :forms,
+    :tagged,
+    :lang,
     :print_viewport,
     :image_selection_density,
     :page_size,
@@ -114,6 +116,10 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
     :hyphenation_dictionaries,
     :metadata,
     :outlines,
+    :pdf_version,
+    :encryption,
+    :output_intent,
+    :page_output_intents,
     :page_furniture,
     :unsupported_glyphs,
     :compress_streams,
@@ -7239,11 +7245,14 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
 
         case unknown do
           [] ->
-            with {:ok, _mode} <-
+            with {:ok, _target} <-
+                   NativeElixirPdfUtilities.Validators.PdfVersionValidator.target(opts),
+                 {:ok, _mode} <-
                    NativeElixirPdfUtilities.Validators.HtmlFormValidator.prepare_mode(
                      Keyword.get(opts, :forms, :interactive),
                      :options
                    ),
+                 :ok <- validate_tagging_options(opts),
                  do: validate_style_options(opts, font_options_result)
 
           unknown ->
@@ -7256,6 +7265,19 @@ defmodule NativeElixirPdfUtilities.Validators.HtmlValidator do
 
       false ->
         Diagnostics.error(:options, :invalid_options, "render options must be a keyword list")
+    end
+  end
+
+  defp validate_tagging_options(opts) do
+    cond do
+      not is_boolean(Keyword.get(opts, :tagged, false)) ->
+        Diagnostics.error(:options, :invalid_options, "tagged must be a boolean")
+
+      Keyword.has_key?(opts, :lang) and not LanguageValidator.valid_identifier?(opts[:lang]) ->
+        Diagnostics.error(:options, :invalid_options, "lang must be a valid language tag")
+
+      true ->
+        :ok
     end
   end
 

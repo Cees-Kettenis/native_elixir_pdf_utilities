@@ -120,6 +120,10 @@ IO.inspect(fields)
 ```
 
 Use exact names from `Forms.fields/1`, including any parent names and periods.
+Filling and flattening keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
+Pass `pdf_version: 2` to upgrade a 1.x document.
+See the [incremental version rules](pdf-information.md#updating-information).
+
 Filling a field updates all its widgets. Other fields, annotations, metadata and
 page content stay in place.
 
@@ -194,6 +198,7 @@ and field-tree entries. Other fields remain editable.
 | Stacking | Uses page annotation order. If a visible selected widget overlaps an earlier retained annotation that can paint, flattening returns `:unsupported_form`. Selecting both overlapping fields preserves their order. |
 | Geometry | Preserves appearance transforms, page rotation and resource names |
 | Layer-controlled widgets | The flattened appearance keeps its original layer visibility rule, including later switches in the viewer. |
+| Tagged widgets | A visible widget with a dedicated Form tag keeps its reading position and field description. Hidden widgets leave reading order. Ambiguous ownership, inconsistent parent-tree entries, or a hidden tag with its own structure ID return `:unsupported_form`. |
 | Hidden / NoView widgets | Removed without painting |
 | Print flag | Screen visibility wins: print-only widgets omitted; screen-only widgets become page content |
 | Invisible flag | Does not hide Widget annotations |
@@ -201,14 +206,39 @@ and field-tree entries. Other fields remain editable.
 
 Earlier values and attachments can remain in PDF history. Flattening is not secure redaction.
 
+## Comb, rotated and editable fields
+
+Filling a comb field with a positive `MaxLen` centers each grapheme in its own
+cell. Left, center and right quadding position the group of occupied cells.
+A widget rotation in multiples of 90 degrees applies to its own appearance.
+If several widgets share a field, filling updates each widget using its rectangle
+and rotation. An editable combo box accepts a declared export value or a
+single-line UTF-8 value. A declared export value displays its option label.
+
+These edits can use `pdf_version: 1` or `pdf_version: 2`. When targeting PDF 2.0,
+the updated PDF must also have usable appearances for retained annotations that
+require them. Fill every field that needs a replacement appearance in the same
+call when upgrading an older form with missing widget appearances.
+
+## Document protection
+
+Pass `password:` to inspect or edit a protected form. User-password access
+requires permission to fill fields, or permission to modify the document for
+flattening. Supported edits preserve the source protection.
+
+An effective permission level of 2 or 3 allows supported incremental fills of
+unlocked fields. The strictest level from DocMDP and signed signature field
+locks applies. FieldMDP locks apply even with the owner password. The filled
+result retains the original signed bytes. See [document protection](pdf-reader.md#document-protection).
+
 ## Unsupported structures
 
 | Input | Result |
 | --- | --- |
-| XFA, pushbuttons, signatures, comb/rich-text fields, editable combo boxes | Unsupported |
-| Field/widget actions or widget-specific rotation | Unsupported |
-| Signed PDFs or signature permissions | Changes rejected |
-| Encrypted PDFs | Rejected by the reader |
+| XFA, pushbuttons, filling signature fields, rich-text fields, comb fields with incompatible flags | Unsupported |
+| Field or widget actions, widget rotation outside integer multiples of 90 degrees | Unsupported |
+| Signed PDF without compatible edit permissions | Diagnostic error |
+| Protected PDF without applicable authentication or permissions | Diagnostic error |
 | Malformed trees, ambiguous names, widgets without a unique page | Diagnostic error |
 | Selected field/widget `/A` or `/AA` actions | Rejected, including indirect actions and chains |
 

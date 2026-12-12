@@ -609,8 +609,8 @@ defmodule NativeElixirPdfUtilities.PdfValidationTest do
       inherited: %{}
     }
 
-    assert {:ok, [%{map: %{{1, 2} => 3}}]} =
-             MergeValidator.prepare_remapping([generation_input], 3)
+    assert {:ok, [%{map: %{{1, 2} => {3, 0}}}]} =
+             MergeValidator.prepare_assembly_remapping([generation_input], 3)
 
     for generation <- 0..10 do
       generated =
@@ -618,6 +618,11 @@ defmodule NativeElixirPdfUtilities.PdfValidationTest do
 
       assert {:ok, [%{map: map}]} = MergeValidator.prepare_remapping([generated], 3)
       assert map == %{{1, generation} => 3}
+
+      assert {:ok, [%{map: references}]} =
+               MergeValidator.prepare_assembly_remapping([generated], 3)
+
+      assert references == %{{1, generation} => {3, 0}}
     end
   end
 

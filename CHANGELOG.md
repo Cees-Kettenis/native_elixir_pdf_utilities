@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.3.0 - 2026-12-12
+
+### PDF versions and metadata
+
+- Read supported older files, including PDF 1.4. `Info.version/1` reports the effective header or catalog version. HTML rendering now defaults to 1.7, as do merge, split and page transforms. Pass `pdf_version: 1` for 1.7 or `pdf_version: 2` for 2.0.
+- Incremental edits keep 2.0 inputs at 2.0 and target 1.7 for older files. They append to the original bytes, keep applicable permanent file IDs and can add missing 2.0 IDs. Compatible no-ops return the original file. Incompatible retained features and extensions return diagnostics. [Version support](docs/pdf-validation.md#pdf-version-support)
+- `Info.get/1` prefers the Info dictionary on PDF 1.x and XMP on PDF 2.0, falling back per field. Use `source: :info` for dictionary-only reads or `source: :prefer_xmp` for XMP-first reads. Metadata updates keep unrelated XMP properties. Reads and rebuilds share XMP processing limits. [Metadata](docs/pdf-information.md)
+
+### Rebuilds, forms and attachments
+
+- Merge, split and page selection preserve supported bookmarks, page labels, opening and named destinations, layers, viewer preferences, comment threads, attachments and forms. Links and widget actions follow retained destinations. The first input with metadata supplies the Info dictionary, XMP and viewer preferences. [Merge rules](docs/pdf-merging.md#what-the-output-keeps)
+- Version conversion keeps supported form values and defaults, page-label prefixes and `/ActualText`, including in Form XObjects and appearances. Metadata, bookmark titles and attachment names decode using the source version. Retained `/Tabs /A`, `/Tabs /W` and `/Path` on Ink, Polygon or PolyLine annotations require 2.0. [Read, write and preserve](docs/pdf-validation.md#read-write-and-preserve)
+- Merging adds input-number suffixes to colliding field and attachment names, such as `customer_1` or `invoice_2.pdf`. Reset and submit actions stay scoped to their source form. Unicode filenames and the lookup keys needed by links between embedded PDFs survive supported merges and later embeds. [Attachments](docs/pdf-attachments.md)
+- PDF 2.0 can associate an embedded file with the document or a page and record its relationship. Page associations follow the page during assembly. [Associated files](docs/pdf-attachments.md#associate-a-file-with-a-pdf-or-page)
+- Filling and flattening handle rotated widgets, comb fields and editable choices. Flattening a supported tagged field keeps its visible value in reading order. [Forms](docs/pdf-forms.md#flatten-selected-fields)
+
+### Page content and accessibility
+
+- Extract horizontal and vertical CJK text using bundled character maps. Text extraction recognizes encoded inline images and preserves surrounding text and `/ActualText` labels. [Text extraction](docs/text-extraction.md)
+- HTML rendering preserves 16-bit image and soft-mask samples and accepts ICC profiles through `output_intent:` and PDF 2.0 `page_output_intents:`. Rebuilds preserve supported page colour contexts, transparency, encoded scans and PDF 2.0 image measurements. [PDF output options](docs/html-to-pdf-compatibility.md#pdf-output-options)
+- `Annotations` lists, adds and updates notes, replies, highlights, underlines, strikeouts and named stamps. Edits generate usable appearances and diagnose malformed colors. Rebuilds enforce PDF 2.0 appearance requirements. Clipped and transformed links retain their hit regions. [Annotations](docs/pdf-annotations.md)
+- `tagged: true` writes accessible reading order and structure. A tagged fragment needs `lang:`. Tags follow computed heading levels, nested documents, form labels and table spans and scopes. Wrapped links and reused image maps retain their names, destinations and hit regions. Compatible rebuilds keep one tag tree, including when adding a blank cover. [Tagged HTML](docs/html-to-pdf-examples.md#tagged-html)
+- Supported comments, text stamps and watermarks join the tagged page's reading order. Running page numbers stay outside it. Edits check annotation tab order and retained PDF/A or PDF/UA claims, and diagnose ambiguous reading-order changes. [Stamping limits](docs/pdf-stamping.md#preservation-and-limits)
+
+### Passwords and signatures
+
+- Open Standard password protection revisions 2–6, including RC4, AES-128 and AES-256, and enforce user permissions. Create AES-128 (R4) protection for PDF 1.7 or AES-256 (R6) for PDF 2.0. Compatible edits preserve protection, including supported embedded-file crypt filters. Replacing protection requires the source owner password. Protected merges require explicit output protection. [Document protection](docs/pdf-reader.md#document-protection)
+- AES-256 revision 5 is readable and can be rebuilt with replacement protection and the owner password. Writes under revision 5 return a diagnostic. PDF MAC integrity protection supports reading only. [Open a protected PDF](docs/pdf-reader.md#open-a-protected-pdf)
+- For unlocked approval-signed PDFs, metadata, outline and stamp edits append outside the signed revision. Merge, split and page selection can create unsigned copies with the visible signature artwork. Certification and field locks still govern permitted fills and annotation edits. [Signed inputs](docs/pdf-reader.md#edit-a-signed-pdf)
+
+### Reliability and documentation
+
+- The redesigned PDF Playground offers editable templates, live previews and sample PDFs on mobile and desktop.
+- Skip collapsed-border calculations for tables with separate borders. Completed font loads survive cache restarts. Sampled memory cancellation stops workers that trap exits. [Resource limits](docs/resource-limits.md#operation-allowance)
+- Preserve integer destinations in `MergeValidator.prepare_remapping/2` while rebuilds track source generations. Published types cover PDF version declarations and existing default-arity calls and results.
+- The Hex package includes the CJK maps. Independent readers verify generated, edited and rebuilt AES output, and the SASLprep tables have a reproducible generator. The guides include searchable HTML, CSS and PDF feature indexes, version limits, annotation examples and password diagnostics. [User guide](docs/README.md)
+
 ## 1.2.0 - 2026-11-30
 
 ### HTML and stylesheets
@@ -206,12 +243,12 @@ workload reuses the same 512px PNG ten times. The 100-row document used
 **77% fewer BEAM reductions** and produced a **90% smaller PDF**,
 shrinking from 1,632,177 to 166,852 bytes.
 
-| Workload | v0.20.0 | v0.21.0 | Speedup |
-| --- | ---: | ---: | ---: |
-| 100-row HTML render | 353.0 ms | 159.2 ms | 2.2× |
-| 100-row PDF text extraction | 256.9 ms | 67.2 ms | 3.8× |
-| repeated text layout | 52.2 ms | 28.2 ms | 1.8× |
-| ten repeated 512px PNG images | 4462.4 ms | 447.6 ms | 10.0× |
+| Workload                      |   v0.20.0 |  v0.21.0 | Speedup |
+| ----------------------------- | --------: | -------: | ------: |
+| 100-row HTML render           |  353.0 ms | 159.2 ms |   2.2× |
+| 100-row PDF text extraction   |  256.9 ms |  67.2 ms |   3.8× |
+| repeated text layout          |   52.2 ms |  28.2 ms |   1.8× |
+| ten repeated 512px PNG images | 4462.4 ms | 447.6 ms |  10.0× |
 
 Median of five warm runs on Ryzen 5 7600, Elixir 1.20.4 / OTP 29.1,
 using identical workloads and each version's defaults. Small documents can

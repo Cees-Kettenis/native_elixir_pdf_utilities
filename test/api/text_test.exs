@@ -581,7 +581,7 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
       assert {:ok, %{pages: [%{spans: [%{text: actual}]}]}} =
                Text.extract_spans(source, actual_text: true)
 
-      assert actual == %{"<FEFFD835DC65>" => "𝑥", "<EFBBBF78>" => "x", "(\\200)" => "•"}[text]
+      assert actual == %{"<FEFFD835DC65>" => "𝑥", "<EFBBBF78>" => "ï»¿x", "(\\200)" => "•"}[text]
     end
   end
 
@@ -627,7 +627,6 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
           "/Span 1 BDC",
           "/Span << /ActualText 12 >> BDC EMC",
           "/Span << /ActualText <FEFF00> >> BDC EMC",
-          "/Span << /ActualText <EFBBBFFF> >> BDC EMC",
           "/Span << /ActualText >> BDC EMC",
           "/Span << /ActualText (a) foo BDC EMC"
         ] do
@@ -989,7 +988,7 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
     end
   end
 
-  test "rejects inline images before interpreting binary pixels as instructions" do
+  test "skips inline image pixels without interpreting them as instructions" do
     for pixels <- [
           "BT /F1 12 Tf (FAKE) Tj ET",
           <<255, 0, 40, 60>>,
@@ -999,18 +998,384 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
         "BI /W #{byte_size(pixels)} /H 1 /BPC 8 /CS /G ID " <>
           pixels <> " EI BT /F1 12 Tf (REAL) Tj ET"
 
-      for result <- [Text.extract(page_pdf(content)), Text.extract_spans(page_pdf(content))] do
-        assert {:error, {:unsupported_pdf_feature, diagnostic}} = result
-        assert diagnostic.stage == :content
-        assert diagnostic.reason == :unsupported_pdf_feature
-        assert diagnostic.message =~ "inline images"
-        assert diagnostic.message =~ "page 1"
-        assert diagnostic.module == Text
-      end
+      assert {:ok, "REAL"} = Text.extract(page_pdf(content), layout: false)
+
+      assert {:ok, %{pages: [%{spans: [%{text: "REAL"}]}]}} =
+               Text.extract_spans(page_pdf(content))
     end
 
     assert {:ok, "BI ID EI"} =
              Text.extract(page_pdf("% BI\nBT /F1 12 Tf (BI ID EI) Tj ET"), layout: false)
+  end
+
+  test "uses the active colour-space resources to parse named inline images" do
+    # The same payload has a valid stop for either Gray or RGB. Only the Gray
+    # page exposes the intermediate text. The second page reuses the stream.
+    first = "BT /F1 12 Tf (Before) Tj ET "
+    last = " EI BT /F1 12 Tf (After) Tj ET"
+    gray_text = String.pad_trailing(" EI BT /F1 12 Tf (Gray) Tj ET", 32)
+    inline = "BI /W 16 /H 1 /BPC 8 /CS /Named ID " <> String.duplicate("x", 16)
+    stream = first <> inline <> gray_text <> last
+
+    objects = [
+      {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+      {2,
+       "<< /Type /Pages /Kids [3 0 R 4 0 R 8 0 R] /Count 3 /Resources 9 0 R /MediaBox [0 0 100 100] >>"},
+      {3, "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>"},
+      {4, "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources 10 0 R >>"},
+      {5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"},
+      {6, stream_object("", stream)},
+      {7,
+       stream_object(
+         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources 10 0 R",
+         stream
+       )},
+      {8, "<< /Type /Page /Parent 2 0 R /Contents 11 0 R >>"},
+      {9, "<< /Font << /F1 5 0 R >> /ColorSpace 12 0 R /XObject << /F 7 0 R >> >>"},
+      {10,
+       "<< /Font << /F1 5 0 R >> /ColorSpace << /Named [/CalRGB << /WhitePoint [0.95 1 1.09] >>] >> >>"},
+      {11, stream_object("", "/F Do")},
+      {12, "<< /Named 13 0 R >>"},
+      {13, "/DeviceGray"}
+    ]
+
+    assert {:ok, %{pages: pages}} = Text.extract_spans(pdf(objects))
+
+    assert Enum.map(pages, fn page -> Enum.map(page.spans, & &1.text) end) ==
+             [["Before", "Gray", "After"], ["Before", "After"], ["Before", "After"]]
+
+    for colorspace <- [
+          "[/CalGray << /WhitePoint [0.95 1 1.09] >>]",
+          "[/ICCBased 14 0 R]",
+          "[/DeviceN [/Ink] /DeviceGray 15 0 R]"
+        ] do
+      alternate =
+        List.keyreplace(objects, 13, 0, {13, colorspace}) ++
+          [
+            {14, stream_object("/N 1", "profile")},
+            {15, "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>"}
+          ]
+
+      assert {:ok, "Before Gray After
+Before After
+Before After"} =
+               Text.extract(pdf(alternate), layout: false)
+    end
+
+    malformed = List.keyreplace(objects, 12, 0, {12, "/Invalid"})
+    assert {:error, {:invalid_pdf_input, _}} = Text.extract(pdf(malformed))
+  end
+
+  test "skips encoded inline images and retains before, after and ActualText operators" do
+    fake = " EI BT /F1 12 Tf (FAKE) Tj ET"
+    literal_run = <<byte_size(fake) - 1, fake::binary, 129, 42, 128>>
+
+    jpeg =
+      <<255, 216, 255, 255, 224, 0, 6, 255, 217, 69, 73, 255, 218, 0, 2, 55, 255, 0, 255, 208, 41,
+        255, 217>>
+
+    for {dictionary, payload} <- [
+          {"/F /AHx", "ff 20 ff>"},
+          {"/F [/A85 /Fl]", "z~>"},
+          {"/F /RL", literal_run},
+          {"/F /Fl", :zlib.compress(fake)},
+          {"/F /DCT", jpeg},
+          {"/F /JPX /L #{byte_size(fake)}", fake},
+          {"/IM true", <<128>>},
+          {"/CS [/I /G 1 <00FF>] /BPC 1", <<128>>},
+          {"/CS /RGB /BPC 8", <<128, 160, 240>>},
+          {"/CS /CMYK /BPC 8", <<128, 160, 240, 0>>}
+        ] do
+      content =
+        "BT /F1 12 Tf (Before) Tj ET\n/Span << /ActualText (picture) >> BDC " <>
+          "BI /W 1 /H 1 #{dictionary} ID " <>
+          payload <>
+          " \n EI EMC\nBT /F1 12 Tf (After) Tj ET"
+
+      assert {:ok, %{pages: [%{spans: spans}]}} =
+               Text.extract_spans(page_pdf(content), actual_text: true)
+
+      assert Enum.map(spans, & &1.text) == ["Before", "picture", "After"]
+      assert Enum.at(spans, 1).image_resource == "inline"
+    end
+
+    # An uncompressed Deflate block can contain the same bytes as the EI token.
+    zlib = :zlib.open()
+    :ok = :zlib.deflateInit(zlib, 0)
+    stream = zlib |> :zlib.deflate(fake, :finish) |> IO.iodata_to_binary()
+    :ok = :zlib.deflateEnd(zlib)
+    :zlib.close(zlib)
+    source = page_pdf("BI /F /Fl ID " <> stream <> " EI BT /F1 12 Tf (After) Tj ET")
+    assert {:ok, "After"} = Text.extract(source)
+  end
+
+  test "diagnoses malformed or unsupported inline image boundaries" do
+    for {content, reason, message} <- [
+          {"BI", :invalid_pdf_input, "no ID"},
+          {"BI /W ID x EI", :invalid_pdf_input, "dictionary"},
+          {"BI /W 1 ID%foo", :invalid_pdf_input, "whitespace"},
+          {"BI /L -1 ID a EI", :invalid_pdf_input, "positive integer"},
+          {"BI /L 99 ID x EI", :invalid_pdf_input, "requires an EI"},
+          {"BI /W 1 /H 1 /CS /G /BPC 8 ID x AB", :invalid_pdf_input, "requires an EI"},
+          {"BI /CS /G /BPC 8 ID x EI", :invalid_pdf_input, "dimensions"},
+          {"BI /W 1 /H 1 /CS /G /BPC 3 ID x EI", :invalid_pdf_input, "bits per component"},
+          {"BI /W 1 /H 1 /CS /Alias /BPC 8 ID x EI", :unsupported_pdf_feature, "colour space"},
+          {"BI /F /CCF ID x EI", :unsupported_pdf_feature, "explicit length"},
+          {"BI /F false ID x EI", :unsupported_pdf_feature, "explicit length"},
+          {"BI /F /AHx ID ff EI", :invalid_pdf_input, "filter end marker"},
+          {"BI /F /RL ID " <> <<9, 0>>, :invalid_pdf_input, "truncated"},
+          {"BI /F /RL ID ", :invalid_pdf_input, "no end marker"},
+          {"BI /F /Fl ID xyz EI", :invalid_pdf_input, "complete stream"},
+          {"BI /F /DCT ID x EI", :invalid_pdf_input, "JPEG start marker"},
+          {"BI /F /DCT ID " <> <<255, 216, 255, 224, 0, 12>>, :invalid_pdf_input,
+           "truncated JPEG"},
+          {"BI /F /DCT ID " <> <<255, 216, 255, 218, 0, 2, 0>>, :invalid_pdf_input,
+           "JPEG end marker"},
+          {"BI /F /DCT ID " <> <<255, 216, 0>>, :invalid_pdf_input, "JPEG end marker"},
+          {"123 BI", :invalid_pdf_input, "cannot have operands"}
+        ] do
+      assert {:error, {^reason, diagnostic}} = Text.extract(page_pdf(content))
+      assert diagnostic.message =~ message
+      assert diagnostic.stage == :content
+    end
+  end
+
+  test "bounds inline image grammar and rejects a preset Flate dictionary" do
+    alias NativeElixirPdfUtilities.Tokenizer
+    alias NativeElixirPdfUtilities.Validators.InlineImageValidator
+
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+    Limits.install(%{original | max_entries: 6})
+
+    assert {:error, {:resource_limit_exceeded, %{message: message}}} =
+             InlineImageValidator.skip(Tokenizer.new("/W 1 /H 1 /BPC 8 ID "), 1, 1)
+
+    assert message =~ "max_entries"
+
+    Limits.install(%{original | max_depth: 2})
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             InlineImageValidator.skip(Tokenizer.new("/F [[[/Fl]]] ID "), 1, 1)
+
+    Limits.install(original)
+
+    assert {:error, {:invalid_pdf_input, _}} =
+             InlineImageValidator.skip(Tokenizer.new("/W (unclosed"), 1, 1)
+
+    zlib = :zlib.open()
+    :ok = :zlib.deflateInit(zlib)
+    _checksum = :zlib.deflateSetDictionary(zlib, "pixels")
+    image = zlib |> :zlib.deflate("pixels", :finish) |> IO.iodata_to_binary()
+    :ok = :zlib.deflateEnd(zlib)
+    :zlib.close(zlib)
+    source = page_pdf("BI /F /Fl ID " <> image <> " EI")
+    assert_error(Text.extract(source), :invalid_pdf_input, :content)
+
+    data = for seed <- 1..750, into: <<>>, do: :crypto.hash(:sha256, <<seed::16>>)
+    valid = page_pdf("BI /F /Fl ID " <> :zlib.compress(data) <> " EI BT /F1 12 Tf (After) Tj ET")
+    assert {:ok, "After"} = Text.extract(valid)
+
+    oversized = page_pdf("BI /F /Fl ID " <> :zlib.compress(:binary.copy(<<0>>, 25_000)) <> " EI")
+    assert_error(Text.extract(oversized), :resource_limit_exceeded, :content)
+
+    Limits.install(%{original | max_numeric_token_bytes: 4})
+
+    assert {:error, {:resource_limit_exceeded, _}} =
+             InlineImageValidator.skip(Tokenizer.new("/W 12345 ID "), 1, 1)
+  end
+
+  test "inherits a vertical CMap with W2 positioning, ToUnicode mappings and ActualText" do
+    parent_encoding =
+      "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 begincidchar <0001> 17 <0002> 18 endcidchar"
+
+    parent_unicode =
+      "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0041> <0002> <0042> endbfchar"
+
+    font =
+      "<< /Type /Font /Subtype /Type0 /Encoding 9 0 R /DescendantFonts [8 0 R] /ToUnicode 10 0 R >>"
+
+    descendant =
+      "<< /Type /Font /Subtype /CIDFontType2 /W [17 [400 600]] /DW2 [880 -900] /W2 [17 [-700 100 500] 18 18 -950 200 850] >>"
+
+    options = [
+      font: font,
+      descendant: descendant,
+      extra_objects: [
+        {9, stream_object("/UseCMap 11 0 R", "1 begincidchar <0002> 18 endcidchar")},
+        {10, stream_object("/UseCMap 12 0 R", "1 beginbfchar <0002> <03A9> endbfchar")},
+        {11, stream_object("/WMode 1", parent_encoding)},
+        {12, stream_object("", parent_unicode)}
+      ]
+    ]
+
+    content =
+      "BT /F1 20 Tf 1 0 0 1 100 100 Tm [<0001> 100] TJ /Span << /ActualText (ALT) >> BDC <0002> Tj EMC ET"
+
+    source = page_pdf(content, options)
+    assert {:ok, "AALT"} = Text.extract(source, layout: false)
+
+    assert {:ok, %{pages: [%{spans: [first, second]}]}} =
+             Text.extract_spans(source, actual_text: false)
+
+    assert first.text == "A" and second.text == "Ω"
+    assert first.writing_mode == 1 and second.writing_mode == 1
+    assert_in_delta first.x, 98, 0.0001
+    assert_in_delta first.y, 702, 0.0001
+    assert_in_delta first.end_y, 716, 0.0001
+    assert_in_delta second.x, 96, 0.0001
+    assert_in_delta second.y, 725, 0.0001
+    assert_in_delta second.end_y, 744, 0.0001
+
+    source = page_pdf("BT /F1 20 Tf <0003> Tj ET", options)
+
+    assert {:error, {:unsupported_text_encoding, %{stage: :text_encoding, message: message}}} =
+             Text.extract(source)
+
+    assert message =~ "no Unicode mapping"
+  end
+
+  test "extracts unchanged Unicode codes from an inherited predefined Encoding" do
+    font = "<< /Type /Font /Subtype /Type0 /Encoding 9 0 R /DescendantFonts [8 0 R] >>"
+    descendant = "<< /Type /Font /Subtype /CIDFontType0 /DW 1000 >>"
+    inherited = "/UseCMap /UniJIS-UTF16-H /WMode 1"
+
+    source =
+      page_pdf("BT /F1 20 Tf <65E5> Tj ET",
+        font: font,
+        descendant: descendant,
+        extra_objects: [{9, stream_object(inherited, "1 begincidchar <672C> 17 endcidchar")}]
+      )
+
+    assert {:ok, %{pages: [%{spans: [%{text: "日", writing_mode: 1}]}]}} =
+             Text.extract_spans(source)
+
+    source =
+      page_pdf("BT /F1 20 Tf <672C> Tj ET",
+        font: font,
+        descendant: descendant,
+        extra_objects: [{9, stream_object(inherited, "1 begincidchar <672C> 17 endcidchar")}]
+      )
+
+    assert_error(Text.extract(source), :unsupported_text_encoding, :text_encoding)
+  end
+
+  test "reports malformed vertical metrics and recursive CMap inheritance" do
+    font =
+      "<< /Type /Font /Subtype /Type0 /Encoding 9 0 R /DescendantFonts [8 0 R] /ToUnicode 7 0 R >>"
+
+    unicode =
+      "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar"
+
+    content = "BT /F1 20 Tf <0001> Tj ET"
+
+    source =
+      page_pdf(content,
+        font: font,
+        cmap: unicode,
+        extra_objects: [{9, stream_object("/UseCMap 9 0 R", "")}]
+      )
+
+    assert_error(Text.extract(source), :invalid_pdf_input, :cmap)
+
+    for dw2 <- ["[880 -700]", "[3]"],
+        w2 <- ["[1 [-700 20]]", "[1 3 /Bad 20 30]", "[/Bad]"] do
+      descendant = "<< /Type /Font /Subtype /CIDFontType2 /DW2 #{dw2} /W2 #{w2} >>"
+
+      source =
+        page_pdf(content,
+          font: font,
+          descendant: descendant,
+          cmap: unicode,
+          extra_objects: [{9, stream_object("/UseCMap /Identity-V", "")}]
+        )
+
+      assert {:error, {:invalid_pdf_input, %{stage: stage}}} = Text.extract(source)
+      assert stage in [:font, :validation]
+    end
+
+    source =
+      page_pdf(content,
+        font: font,
+        cmap: unicode,
+        extra_objects: [{9, stream_object("/UseCMap /Identity-H /WMode 2", "")}]
+      )
+
+    assert_error(Text.extract(source), :invalid_pdf_input, :cmap)
+  end
+
+  test "uses a bounded CMap ancestry and diagnoses unsupported names, modes and W2 ranges" do
+    original = Limits.effective()
+    on_exit(fn -> Limits.install(original) end)
+
+    font =
+      "<< /Type /Font /Subtype /Type0 /Encoding 9 0 R /DescendantFonts [8 0 R] /ToUnicode 7 0 R >>"
+
+    cmap =
+      "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar"
+
+    content = "BT /F1 10 Tf <0001> Tj ET"
+
+    assert_error(
+      Text.extract(
+        page_pdf(content, font: String.replace(font, "9 0 R", "/MadeUp-CMap"), cmap: cmap)
+      ),
+      :unsupported_text_encoding,
+      :cmap
+    )
+
+    assert_error(
+      Text.extract(
+        page_pdf(content,
+          font: font,
+          cmap: cmap,
+          extra_objects: [{9, stream_object("/UseCMap /Identity-H", "/WMode invalid def")}]
+        )
+      ),
+      :invalid_pdf_input,
+      :cmap
+    )
+
+    for width <- ["[65536 [-700 20 40]]", "[0 65536 -700 20 40]"] do
+      descendant = "<< /Type /Font /Subtype /CIDFontType2 /W2 #{width} >>"
+
+      source =
+        page_pdf(content,
+          font: font,
+          cmap: cmap,
+          descendant: descendant,
+          extra_objects: [{9, stream_object("/UseCMap /Identity-V", "")}]
+        )
+
+      assert {:error, {_, %{stage: :font}}} = Text.extract(source)
+    end
+
+    duplicates = String.replace(font, "[8 0 R]", "[8 0 R 8 0 R]")
+
+    source =
+      page_pdf(content,
+        font: duplicates,
+        cmap: cmap,
+        extra_objects: [{9, stream_object("/UseCMap /Identity-V", "")}]
+      )
+
+    assert_error(Text.extract(source), :invalid_pdf_input, :font)
+
+    chain = Enum.map(9..26, &{&1, stream_object("/UseCMap #{&1 + 1} 0 R", "")})
+
+    source =
+      page_pdf(content,
+        font: font,
+        cmap: cmap,
+        extra_objects: chain ++ [{27, stream_object("/UseCMap /Identity-V", "")}]
+      )
+
+    Limits.install(%{original | max_depth: 12})
+
+    assert {:error, {:resource_limit_exceeded, %{stage: :cmap, message: message}}} =
+             Text.extract(source)
+
+    assert message =~ "UseCMap inheritance"
   end
 
   test "extracts a Type0 ToUnicode CMap without mixing it with another font" do
@@ -3123,26 +3488,26 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
       |> Text.extract_spans()
     end
 
-    assert {:error, {:unsupported_text_encoding, %{stage: :cmap}}} =
+    assert {:ok, %{pages: [%{spans: [%{text: "A", writing_mode: 1}]}]}} =
              render.(" /Encoding /Identity-V", nil)
 
     assert {:error, {:invalid_pdf_input, %{stage: :font}}} = render.("", nil)
 
     encoding = "1 begincodespacerange\n<00> <FF>\nendcodespacerange"
 
-    assert {:error, {:unsupported_text_encoding, %{stage: :cmap}}} =
+    assert {:ok, %{pages: [%{spans: [%{text: "A"}]}]}} =
              render.(" /Encoding 9 0 R", stream_object("/WMode 1", encoding))
 
-    assert {:error, {:unsupported_text_encoding, %{stage: :cmap}}} =
+    assert {:ok, %{pages: [%{spans: [%{text: "A"}]}]}} =
              render.(" /Encoding 9 0 R", stream_object("/UseCMap /Identity-H", encoding))
 
-    assert {:error, {:unsupported_text_encoding, %{stage: :cmap}}} =
+    assert {:ok, %{pages: [%{spans: [%{text: "A"}]}]}} =
              render.(
                " /Encoding 9 0 R",
                stream_object("", "/Identity-H usecmap\n" <> encoding)
              )
 
-    assert {:error, {:unsupported_text_encoding, %{stage: :cmap}}} =
+    assert {:ok, %{pages: [%{spans: [%{text: "A"}]}]}} =
              render.(
                " /Encoding 9 0 R",
                stream_object("", "/WMode 1 def\n" <> encoding)
@@ -3763,7 +4128,7 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
   end
 
   @tag :cmap_whitespace
-  test "NUL-separated metadata cannot bypass unsupported CMap mode and inheritance checks" do
+  test "NUL-separated metadata preserves CMap mode and inheritance checks" do
     cmap = "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <01> <0041> endbfchar"
 
     source =
@@ -3791,10 +4156,11 @@ defmodule NativeElixirPdfUtilities.TextGlobalStateTest do
           extra_objects: [{9, stream_object("", encoding)}]
         )
 
-      assert {:error, {:unsupported_text_encoding, diagnostic}} = Text.extract(source)
-      assert diagnostic.stage == :cmap
-      assert diagnostic.module == Text and diagnostic.operation == :extract
-      assert diagnostic.message =~ "Type0 Encoding" and diagnostic.message =~ "page 1"
+      assert {:ok, %{pages: [%{spans: [span]}]}} = Text.extract_spans(source)
+      assert span.text == "A"
+
+      assert Map.get(span, :writing_mode, 0) ==
+               if(String.starts_with?(metadata, "/WMode"), do: 1, else: 0)
     end
   end
 

@@ -68,6 +68,9 @@ View numbers may be `nil` to leave that setting unchanged, except in `:fit_r`.
 Detection reuses existing bookmarks. Otherwise it guesses headings from text
 size and position. Review the result for your document. It does not perform OCR.
 `Outlines.automatic(pdf)` combines detection and writing when no review is needed.
+`Outlines.put/3` and `Outlines.automatic/2` accept `pdf_version: 2` for PDF 2.0
+revisions. By default they keep PDF 2.0 inputs at 2.0 and use 1.7 for 1.x inputs. See the
+[incremental version rules](pdf-information.md#updating-information).
 
 If no suitable text or existing bookmarks are found, detection returns a
 [diagnostic](diagnostics.md) with reason `:no_outline_source`.
@@ -100,8 +103,12 @@ diagnostic. `Outlines.get/1` continues to report a
 switch-only bookmark with `:page` set to `nil`.
 
 Updates preserve page content by appending a revision. Previous bookmarks
-remain in earlier file bytes, and existing signatures may be affected.
+remain in earlier file bytes. On an unlocked approval-signed PDF, the new revision is outside the original signature.
 Unsupported bookmark actions are read as destinationless titles.
+
+Pass `password:` for protected PDFs. Updating bookmarks requires permission
+to modify the document. Detecting headings from page text requires extraction
+permission. See [document protection](pdf-reader.md#document-protection).
 
 Invalid input returns `:invalid_outlines`; malformed source bookmarks return
 `:invalid_pdf_input`. See [Diagnostics](diagnostics.md) and

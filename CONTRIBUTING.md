@@ -63,9 +63,13 @@ exercises rendering and PDF editing workflows:
 
 ```bash
 cd dev/manual_web
+npm ci
 mix deps.get
 mix run --no-halt
 ```
+
+Use Node.js 24 or later for the playground. `npm ci` builds the editor and PDF
+preview locally. After editing the JavaScript or templates, run `npm run build`.
 
 Open [the app](http://127.0.0.1:4001) or its
 [OpenAPI document](http://127.0.0.1:4001/openapi.json). Use synthetic fixture

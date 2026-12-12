@@ -1,6 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry do
   @moduledoc "Geometry for validator-prepared image maps, with ordered masks, even-odd polygons and clipped PDF quadrilaterals."
-  alias NativeElixirPdfUtilities.HtmlToPdf.DrawingGeometry
+  alias NativeElixirPdfUtilities.HtmlToPdf.{DrawingGeometry, SemanticStructure}
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, ImageMapValidator}
 
   @doc false
@@ -98,10 +98,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry do
           end)
         end)
 
-      Enum.flat_map(model.areas, fn area ->
+      model.areas
+      |> Enum.with_index(fn area, index ->
         case Map.get(quads, area.identity) do
           nil ->
-            []
+            nil
 
           {area, quads} ->
             {left, bottom, right, top} = bounds(quads)
@@ -118,12 +119,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageMapGeometry do
               image_map: model.identity
             }
 
-            case area.destination do
-              {:uri, url} -> [Map.put(box, :link_url, url)]
-              destination -> [Map.put(box, :link_destination, destination)]
-            end
+            box =
+              case area.destination do
+                {:uri, url} -> Map.put(box, :link_url, url)
+                destination -> Map.put(box, :link_destination, destination)
+              end
+
+            SemanticStructure.image_map_link(box, model, index, area)
         end
       end)
+      |> Enum.reject(&is_nil/1)
     end
   end
 

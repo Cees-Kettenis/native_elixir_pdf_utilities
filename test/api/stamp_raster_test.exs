@@ -16,6 +16,34 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
     {:ok, artifact_dir: directory}
   end
 
+  test "tagged stamps keep selectable words and add one paragraph to the reading order",
+       %{artifact_dir: directory} do
+    alias NativeElixirPdfUtilities.HtmlToPdf
+
+    for version <- [1, 2] do
+      [ordinary, tagged] =
+        for tagged? <- [false, true] do
+          {:ok, source} =
+            HtmlToPdf.render("<p>Original</p>", lang: "en", tagged: tagged?, pdf_version: version)
+
+          {:ok, output} = Stamp.text(source, "Approuvé par Alice")
+          path = Path.join(directory, "stamp-#{version}-#{tagged?}.pdf")
+          File.write!(path, output)
+          {boxes, 0} = System.cmd("pdftotext", ["-bbox", path, "-"])
+
+          if tagged? do
+            {order, 0} = System.cmd("pdfinfo", ["-struct-text", path])
+            assert order =~ ~r/"Original".*P \(block\).*"Approuvé par Alice"/s
+          end
+
+          Regex.scan(~r/<word [^>]+>[^<]+<\/word>/u, boxes)
+        end
+
+      assert length(ordinary) == 4
+      assert tagged == ordinary
+    end
+  end
+
   test "page imports preserve layer visibility and independently switchable artwork",
        %{
          artifact_dir: directory
@@ -114,6 +142,13 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
     [hidden, visible] = layers
     assert {:ok, revised} = Stamp.overlay(blank, hidden)
     assert {:ok, revised_context} = Reader.read_validated(revised)
+    assert revised_context.declaration.version == {1, 7}
+    assert revised_context.catalog["Version"] == nil
+
+    # The HTML writer now starts at 1.7. Preserve the legacy-catalog upgrade case.
+    <<"%PDF-1.7", tail::binary>> = blank
+    assert {:ok, revised} = Stamp.overlay("%PDF-1.4" <> tail, hidden)
+    assert {:ok, revised_context} = Reader.read_validated(revised)
     assert revised_context.catalog["Version"] == {:name, "1.7"}
 
     assert {:ok, newer} =
@@ -121,6 +156,9 @@ defmodule NativeElixirPdfUtilities.StampRasterTest do
                {catalog_id, generation,
                 {:value, Map.put(context.catalog, "Version", {:name, "2.0"})}}
              ])
+
+    assert {:error, {:unsupported_pdf_feature, %{stage: :version}}} =
+             Stamp.overlay(newer, hidden, pdf_version: 1)
 
     assert {:ok, revised} = Stamp.overlay(newer, hidden)
     assert {:ok, revised_context} = Reader.read_validated(revised)

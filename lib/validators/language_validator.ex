@@ -443,6 +443,57 @@ defmodule NativeElixirPdfUtilities.Validators.LanguageValidator do
   @private_regex ~r/\Ax(?:-[a-z0-9]{1,8})+\z/
   @extended_range_regex ~r/\A(?:[a-z]{1,8}|\*)(?:-(?:[a-z0-9]{1,8}|\*))*\z/
 
+  @doc false
+  @spec prepare_tagged_language(map(), keyword()) ::
+          {:ok, keyword()} | {:error, Diagnostics.detailed_error()}
+  def prepare_tagged_language(dom, opts) do
+    if Keyword.get(opts, :tagged, false) do
+      html = Enum.find(dom.children, &match?(%{type: :element, tag: "html"}, &1))
+      lang = opts[:lang] || get_in(html, [:attributes, "lang"])
+
+      if valid_identifier?(lang) do
+        {:ok, Keyword.put(opts, :lang, lang)}
+      else
+        Diagnostics.error(
+          :options,
+          :invalid_options,
+          "tagged rendering requires a valid <html lang> or lang: option"
+        )
+      end
+    else
+      {:ok, opts}
+    end
+  end
+
+  @doc "Checks whether a document supplies a well-formed BCP 47 identifier."
+  @spec valid_identifier?(term()) :: boolean()
+  def valid_identifier?(value) do
+    if is_binary(value) do
+      folded = String.downcase(value, :ascii)
+
+      case Regex.named_captures(@tag_regex, folded) do
+        %{"variants" => variants, "extensions" => extensions} ->
+          variants = String.split(variants, "-", trim: true)
+          extensions = Regex.scan(~r/-([0-9a-wy-z])((?:-[a-z0-9]{2,8})+)/, extensions)
+          unique_subtags?(variants, extensions)
+
+        nil ->
+          Map.has_key?(@preferred_tags, folded) or
+            folded in ~w(cel-gaulish i-default i-enochian i-mingo zh-min) or
+            Regex.match?(@private_regex, folded)
+      end
+    else
+      false
+    end
+  end
+
+  defp unique_subtags?(variants, extensions) do
+    singletons = Enum.map(extensions, &Enum.at(&1, 1))
+
+    length(variants) == length(Enum.uniq(variants)) and
+      length(singletons) == length(Enum.uniq(singletons))
+  end
+
   @doc "Prepares a UTF-8 language identifier using HTML's existing unknown-language and alias rules."
   @spec prepare_identifier(term()) :: {:ok, [binary()]} | {:error, {atom(), map()}}
   def prepare_identifier(value) do
@@ -495,10 +546,8 @@ defmodule NativeElixirPdfUtilities.Validators.LanguageValidator do
           is_map(parts) ->
             variants = String.split(parts["variants"], "-", trim: true)
             extensions = Regex.scan(~r/-([0-9a-wy-z])((?:-[a-z0-9]{2,8})+)/, parts["extensions"])
-            singletons = Enum.map(extensions, &Enum.at(&1, 1))
 
-            if length(variants) == length(Enum.uniq(variants)) and
-                 length(singletons) == length(Enum.uniq(singletons)) do
+            if unique_subtags?(variants, extensions) do
               [language | extlangs] = String.split(parts["language"], "-")
               language = Map.get(@preferred_subtags, {"language", language}, language)
 

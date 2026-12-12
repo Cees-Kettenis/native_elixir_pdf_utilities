@@ -9,10 +9,14 @@ defmodule NativeElixirPdfUtilities.Outlines do
   """
 
   alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
   alias NativeElixirPdfUtilities.Pdf.OutlineDetector
   alias NativeElixirPdfUtilities.Pdf.OutlineWriter
   alias NativeElixirPdfUtilities.Pdf.Reader
   alias NativeElixirPdfUtilities.Validators.OutlineValidator
+  alias NativeElixirPdfUtilities.Validators.IncrementalValidator
+
+  alias NativeElixirPdfUtilities.Validators.ProtectionValidator
 
   @typedoc "A supported PDF destination view."
   @type view :: OutlineValidator.view()
@@ -33,6 +37,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   @type error_reason ::
           :operation_worker_failed
           | :encrypted_pdf
+          | :invalid_options
+          | :unsupported_form
           | :invalid_outlines
           | :invalid_pdf_input
           | :no_outline_source
@@ -49,9 +55,12 @@ defmodule NativeElixirPdfUtilities.Outlines do
   """
   @spec get(binary()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def get(pdf) do
+  @spec get(binary(), keyword()) ::
+          {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def get(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :get_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, items} <- OutlineValidator.extract(context) do
         {:ok, items}
       else
@@ -68,13 +77,19 @@ defmodule NativeElixirPdfUtilities.Outlines do
   outline. A map may set `:view`, `:open`, and `:children`; `:page` may be nil
   for a destinationless grouping item. Leaf items normalize `:open` to `true`
   because they have no children to expand or collapse.
+
+  Revisions keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7.
+  Pass `pdf_version: 2` to upgrade a 1.x document.
   """
   @spec put(binary(), [item_input()]) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def put(pdf, items) do
+  @spec put(binary(), [item_input()], keyword()) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def put(pdf, items, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :put_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
-           {:ok, updated} <- write_items(context, items) do
+      with {:ok, target} <- IncrementalValidator.target(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
+           {:ok, updated} <- write_items(context, items, target) do
         {:ok, updated}
       else
         {:error, error} -> owned_error(error, :put_outlines)
@@ -91,9 +106,12 @@ defmodule NativeElixirPdfUtilities.Outlines do
   """
   @spec detect(binary()) ::
           {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def detect(pdf) do
+  @spec detect(binary(), keyword()) ::
+          {:ok, [item()]} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def detect(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :detect_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
+      with {:ok, opts} <- ProtectionValidator.input_options(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
            {:ok, items} <- detect_items(context) do
         {:ok, items}
       else
@@ -105,15 +123,24 @@ defmodule NativeElixirPdfUtilities.Outlines do
   @doc """
   Detects an outline and writes it back to the PDF in one operation.
 
-  This is equivalent to passing the result of `detect/1` to `put/2`.
+  On PDF 2.0 upgrades, existing titles are checked for text that the upgrade
+  would reinterpret before they are decoded for writing.
   """
   @spec automatic(binary()) ::
           {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
-  def automatic(pdf) do
+  @spec automatic(binary(), keyword()) ::
+          {:ok, binary()} | {:error, {error_reason(), Diagnostics.diagnostic()}}
+  def automatic(pdf, opts \\ []) do
     NativeElixirPdfUtilities.Operation.run(__MODULE__, :automatic_outlines, fn ->
-      with {:ok, context} <- Reader.read_validated(pdf),
+      with {:ok, target} <- IncrementalValidator.target(opts),
+           {:ok, context} <- Reader.read_context(pdf, opts[:password]),
+           :ok <-
+             if(target == {2, 0} and context.declaration.version < target,
+               do: OutlineValidator.validate_pdf20_upgrade(context.document, context.catalog),
+               else: :ok
+             ),
            {:ok, items} <- detect_items(context),
-           {:ok, updated} <- write_items(context, items) do
+           {:ok, updated} <- write_items(context, items, target) do
         {:ok, updated}
       else
         {:error, error} -> owned_error(error, :automatic_outlines)
@@ -124,7 +151,8 @@ defmodule NativeElixirPdfUtilities.Outlines do
   defp detect_items(context) do
     case OutlineValidator.extract(context) do
       {:ok, []} ->
-        with {:ok, document} <-
+        with :ok <- ProtectionValidator.require_permission(context, :extract),
+             {:ok, document} <-
                NativeElixirPdfUtilities.Text.extract_context_spans(context, %{
                  order: :visual,
                  actual_text: false
@@ -136,10 +164,17 @@ defmodule NativeElixirPdfUtilities.Outlines do
     end
   end
 
-  defp write_items(context, items) do
-    with {:ok, items} <- OutlineValidator.normalize(items, length(context.pages)),
-         :ok <- OutlineValidator.validate_incremental_capacity(context, items),
-         do: OutlineWriter.write(context, items)
+  defp write_items(context, items, target) do
+    context = Map.put(context, :approval_edit, :outlines)
+
+    with {:ok, items} <- OutlineValidator.normalize(items, length(context.pages)) do
+      if items == [] and is_nil(context.catalog["Outlines"]) do
+        IncrementalWriter.write(context, [], target)
+      else
+        with :ok <- OutlineValidator.validate_incremental_capacity(context, items),
+             do: OutlineWriter.write(context, items, target)
+      end
+    end
   end
 
   defp owned_error({reason, diagnostic}, operation) do

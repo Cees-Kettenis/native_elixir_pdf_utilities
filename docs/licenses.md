@@ -350,6 +350,14 @@ The CFF standard strings, predefined charsets and StandardEncoding mappings in
 uses fontTools under its MIT license. Its notice is retained in
 `priv/licenses/cff-character-mappings-MIT.txt`.
 
+## Adobe CMap resources
+
+The predefined CJK CMaps come from
+[Adobe cmap-resources](https://github.com/adobe-type-tools/cmap-resources/tree/f5cf3bca7fdfeaceb77aa82847e974f2306c20b4).
+The compressed copies retain the source notices. See the bundled
+[Adobe CMap license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/licenses/adobe-cmap-resources.md)
+and [CMap provenance](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/HEAD/priv/cmaps/README.md).
+
 ## Brotli dictionary and transform data
 
 The Brotli static dictionary, context tables, dictionary transforms and codec

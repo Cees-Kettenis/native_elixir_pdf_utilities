@@ -21,6 +21,11 @@ File.write!("confidential.pdf", confidential)
 Text stamps default to centered, 12-point text. Watermarks default to centered
 text, an automatically fitted size, 15% opacity, and 45-degree clockwise rotation.
 
+On a tagged PDF, each text stamp or text watermark becomes a paragraph at the end
+of the selected page’s reading order. If a structure element spans pages and
+has no suitable insertion point on the selected page, the edit returns
+`unsupported_pdf_feature`. Running page numbers are pagination artifacts.
+
 ## Page numbers
 
 ```elixir
@@ -65,7 +70,9 @@ individual characters.
 
 ## PDF overlays
 
-Use another PDF's artwork as a letterhead or overlay:
+Use another PDF's artwork as a letterhead or overlay on an untagged target.
+On a tagged target, imported artwork has no supplied reading order or text
+equivalent and returns `unsupported_pdf_feature`.
 
 ```elixir
 {:ok, letterhead} = File.read("letterhead.pdf")
@@ -91,6 +98,11 @@ their own identities. The same [layer configuration rules](pdf-merging.md#what-t
 apply as for merging. Overlay annotations, bookmarks, metadata and interactive
 forms are omitted.
 
+When overlay artwork declares an output intent, the destination page must
+provide a matching color context. An incompatible context produces a version
+diagnostic. Imported graphics settings such as black-point compensation can
+also require a PDF 2.0 target.
+
 ## Coordinates and page geometry
 
 Selections use one-based page numbers and ascending, unit-step ranges, such as
@@ -105,8 +117,17 @@ page reference.
 ## Preservation and limits
 
 Stamping appends a revision and preserves the target's original content,
-metadata, bookmarks, and form configuration. Existing signatures may not cover
-the new content. Stamping is not redaction.
+metadata, bookmarks, and form configuration. Stamping an unlocked approval-signed target appends a revision outside the original signature.
+Stamping is not redaction.
+
+Pass `password:` for a protected target and `overlay_password:` for protected
+overlay artwork. A user password requires permission to modify the target
+and permission to extract from the overlay. Supported edits preserve the
+target's protection. See [document protection](pdf-reader.md#document-protection).
+
+Stamp operations keep PDF 2.0 destinations at 2.0 and otherwise default to 1.7.
+Pass `pdf_version: 2` to upgrade a 1.x destination. A target below the source's effective version returns
+a diagnostic. See the [incremental version rules](pdf-information.md#updating-information).
 
 Text and overlays are bounded by [stamping limits](resource-limits.md#shared-processing-budgets).
 Invalid selections, unavailable fonts, missing glyphs, unsupported PDFs, and

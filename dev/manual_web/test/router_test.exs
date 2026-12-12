@@ -48,7 +48,11 @@ defmodule ManualWeb.RouterTest do
     response = request(:get, "/")
 
     assert response.status == 200
-    assert response.resp_body =~ "src=\"/brand-banner.svg\""
+    assert response.resp_body =~ ~s(src="/assets/build/app.js")
+    assert response.resp_body =~ ~s(href="/assets/app.css")
+    assert response.resp_body =~ ~s(name="pdf_version")
+    assert request(:get, "/assets/app.css").status == 200
+    assert request(:get, "/assets/favicon.ico").status == 404
     assert response.resp_body =~ "href=\"/favicon.ico\""
     refute response.resp_body =~ "Manual PDF checks"
     assert response.resp_body =~ "Merge PDFs"
@@ -64,6 +68,40 @@ defmodule ManualWeb.RouterTest do
     assert get_resp_header(response, "content-security-policy") != []
   end
 
+  test "the playground offers both PDF targets and rejects invalid choices" do
+    params = %{"page_size" => "a4", "orientation" => "portrait", "html" => "<p>Welcome</p>"}
+
+    for {target, header} <- [{"1", "%PDF-1.7"}, {"2", "%PDF-2.0"}] do
+      response = post("/html-to-pdf", Map.put(params, "pdf_version", target))
+      assert response.status == 200
+      assert String.starts_with?(response.resp_body, header)
+    end
+
+    assert post("/html-to-pdf", Map.put(params, "pdf_version", "3")).status == 422
+  end
+
+  test "playground examples render with their expected pages and editable fields" do
+    for {name, pages} <- [{"orbit", 1}, {"quote", 1}, {"schedule", 4}, {"brief", 1}] do
+      html = File.read!(Path.expand("../assets/examples/#{name}.html", __DIR__))
+
+      result =
+        post("/html-to-pdf", %{
+          "page_size" => "a4",
+          "orientation" => "portrait",
+          "margin" => "0",
+          "html" => html
+        })
+
+      assert result.status == 200
+      assert pdf_page_count(result.resp_body) == pages
+
+      if name == "brief" do
+        assert {:ok, fields} = NativeElixirPdfUtilities.Forms.fields(result.resp_body)
+        assert Enum.map(fields, & &1.name) == ["full_name", "project", "notes"]
+      end
+    end
+  end
+
   test "serves an OpenAPI description for every operation" do
     response = request(:get, "/openapi.json")
     document = Jason.decode!(response.resp_body)
@@ -73,6 +111,7 @@ defmodule ManualWeb.RouterTest do
     assert Map.keys(document["paths"]) |> Enum.sort() ==
              Enum.sort([
                "/",
+               "/assets/{path}",
                "/brand-banner.svg",
                "/favicon.ico",
                "/html-to-pdf",

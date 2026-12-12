@@ -313,12 +313,12 @@ defmodule NativeElixirPdfUtilities.Validators.FormAppearanceValidator do
                collect(fonts, fn font ->
                  case font do
                    %{
-                     "Family" => {:string, family},
+                     "Family" => {kind, family},
                      "Weight" => weight,
                      "Style" => {:name, style},
                      "Data" => source
                    }
-                   when style in ["normal", "italic"] ->
+                   when kind in [:string, :hex] and style in ["normal", "italic"] ->
                      with true <-
                             Enum.all?(
                               Map.keys(font),

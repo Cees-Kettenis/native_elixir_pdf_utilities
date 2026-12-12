@@ -230,15 +230,16 @@ defmodule NativeElixirPdfUtilities.Validators.ListBoxAppearanceValidator do
             case row do
               %{
                 "Index" => index,
-                "Label" => {:string, label},
+                "Label" => {label_kind, label},
                 "Geometry" =>
                   [x, top, width, height, text_x, text_top, size, line, spacing] = geometry,
                 "Color" => color,
-                "Family" => {:string, family},
+                "Family" => {family_kind, family},
                 "Weight" => weight,
                 "Style" => {:name, font_style}
               }
-              when (is_nil(index) or index == :null or (is_integer(index) and index >= 0)) and
+              when label_kind in [:string, :hex] and family_kind in [:string, :hex] and
+                     (is_nil(index) or index == :null or (is_integer(index) and index >= 0)) and
                      is_binary(label) and is_binary(family) and is_list(color) and
                      length(color) in [3, 4] ->
                 with true <-

@@ -14,6 +14,7 @@ defmodule NativeElixirPdfUtilities.Operation do
     case Process.get(@scope_key) do
       nil ->
         request = OperationValidator.prepare(module, operation)
+        sampled_overage = :atomics.new(1, signed: false)
         owner = self()
         metadata = Logger.metadata()
 
@@ -27,7 +28,9 @@ defmodule NativeElixirPdfUtilities.Operation do
             # starts, so caller exit during setup cannot orphan an active job.
             # Sampling can wait for the worker to be scheduled; the caller's
             # independent receive deadline must never wait on that sampling.
-            spawn_link(fn -> watch_memory(Process.monitor(owner), worker, request) end)
+            spawn_link(fn ->
+              watch_memory(Process.monitor(owner), worker, request, sampled_overage)
+            end)
 
             result =
               try do
@@ -66,26 +69,30 @@ defmodule NativeElixirPdfUtilities.Operation do
           end)
 
         try do
-          receive do
-            {:DOWN, ^monitor, :process, ^worker, reason} ->
-              case reason do
-                {:operation_result, {:operation_raise, kind, value, stacktrace}} ->
-                  :erlang.raise(kind, value, stacktrace)
+          outcome =
+            receive do
+              {:DOWN, ^monitor, :process, ^worker, reason} -> {:down, reason}
+            after
+              max(0, request.deadline - System.monotonic_time(:millisecond)) -> :timeout
+            end
 
-                {:operation_result, result} ->
-                  if System.monotonic_time(:millisecond) >= request.deadline,
-                    do: OperationValidator.failure(request, :timeout),
-                    else: result
+          case {:atomics.get(sampled_overage, 1), outcome} do
+            {1, _} ->
+              OperationValidator.failure(request, :memory)
 
-                :operation_memory_exceeded ->
-                  OperationValidator.failure(request, :memory)
-
-                reason ->
-                  OperationValidator.failure(request, :worker, reason)
-              end
-          after
-            max(0, request.deadline - System.monotonic_time(:millisecond)) ->
+            {0, :timeout} ->
               OperationValidator.failure(request, :timeout)
+
+            {0, {:down, {:operation_result, {:operation_raise, kind, value, stacktrace}}}} ->
+              :erlang.raise(kind, value, stacktrace)
+
+            {0, {:down, {:operation_result, result}}} ->
+              if System.monotonic_time(:millisecond) >= request.deadline,
+                do: OperationValidator.failure(request, :timeout),
+                else: result
+
+            {0, {:down, reason}} ->
+              OperationValidator.failure(request, :worker, reason)
           end
         after
           Process.exit(worker, :kill)
@@ -109,15 +116,21 @@ defmodule NativeElixirPdfUtilities.Operation do
     end
   end
 
-  defp watch_memory(owner_monitor, worker, request) do
+  defp watch_memory(owner_monitor, worker, request, sampled_overage) do
     receive do
       {:DOWN, ^owner_monitor, :process, _owner, _reason} ->
         Process.exit(worker, :kill)
     after
       request.interval ->
         case OperationValidator.memory(worker, request) do
-          :ok -> watch_memory(owner_monitor, worker, request)
-          :exceeded -> exit(:operation_memory_exceeded)
+          :ok ->
+            watch_memory(owner_monitor, worker, request, sampled_overage)
+
+          :exceeded ->
+            # A callback can trap linked exits. Record the cause before the
+            # untrappable kill, whose DOWN reason is shared with other kills.
+            :atomics.put(sampled_overage, 1, 1)
+            Process.exit(worker, :kill)
         end
     end
   end

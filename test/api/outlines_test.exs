@@ -292,7 +292,9 @@ defmodule NativeElixirPdfUtilities.OutlinesTest do
     assert {:ok, %{outlines: []}} =
              WriterValidator.prepare([%{size: {10, 10}, boxes: []}], outlines: false)
 
-    assert {:ok, empty_assembly} = AssemblyWriter.write([])
+    assert {:ok, empty_assembly} =
+             AssemblyWriter.write([], %{version: "1.7", id: nil, output_intents: nil})
+
     assert String.starts_with?(empty_assembly, "%PDF-")
 
     assert {:ok, dom} = HtmlParser.parse("<h1>Title</h1>")

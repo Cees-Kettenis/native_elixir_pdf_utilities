@@ -1,0 +1,169 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<<
+/Producer (pypdf)
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 2
+/Kids [ 4 0 R 5 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+/AcroForm 14 0 R
+>>
+endobj
+4 0 obj
+<<
+/Type /Page
+/Resources <<
+>>
+/MediaBox [ 0.0 0.0 240 240 ]
+/Parent 2 0 R
+/Annots [ 8 0 R 11 0 R ]
+>>
+endobj
+5 0 obj
+<<
+/Type /Page
+/Resources <<
+>>
+/MediaBox [ 0.0 0.0 240 240 ]
+/Parent 2 0 R
+/Annots [ 9 0 R 13 0 R ]
+>>
+endobj
+6 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+endobj
+7 0 obj
+<<
+/T (code)
+/FT /Tx
+/Ff 16777216
+/DA (\057Helvetica 12 Tf 0 g)
+/MaxLen 6
+/Q 1
+/V (OLD)
+/Kids [ 8 0 R 9 0 R ]
+>>
+endobj
+8 0 obj
+<<
+/Type /Annot
+/Subtype /Widget
+/P 4 0 R
+/F 4
+/Rect [ 10 160 150 190 ]
+/MK <<
+/R 0
+>>
+/Parent 7 0 R
+>>
+endobj
+9 0 obj
+<<
+/Type /Annot
+/Subtype /Widget
+/P 5 0 R
+/F 4
+/Rect [ 150 20 184 150 ]
+/MK <<
+/R 90
+>>
+/Parent 7 0 R
+>>
+endobj
+10 0 obj
+<<
+/T (selection)
+/FT /Ch
+/Ff 393216
+/DA (\057Helvetica 12 Tf 0 g)
+/Opt [ [ (A) (Alpha) ] [ (B) (Beta) ] ]
+/V (A)
+/Kids [ 11 0 R ]
+>>
+endobj
+11 0 obj
+<<
+/Type /Annot
+/Subtype /Widget
+/P 4 0 R
+/F 4
+/Rect [ 10 100 180 130 ]
+/MK <<
+/R 180
+>>
+/Parent 10 0 R
+>>
+endobj
+12 0 obj
+<<
+/T (plain)
+/FT /Tx
+/Ff 0
+/DA (\057Helvetica 12 Tf 0 g)
+/Kids [ 13 0 R ]
+>>
+endobj
+13 0 obj
+<<
+/Type /Annot
+/Subtype /Widget
+/P 5 0 R
+/F 4
+/Rect [ 20 20 60 170 ]
+/MK <<
+/R -90
+>>
+/Parent 12 0 R
+>>
+endobj
+14 0 obj
+<<
+/Fields [ 7 0 R 10 0 R 12 0 R ]
+/DR <<
+/Font <<
+/Helvetica 6 0 R
+>>
+>>
+/DA (\057Helvetica 12 Tf 0 g)
+>>
+endobj
+xref
+0 15
+0000000000 65535 f 
+0000000015 00000 n 
+0000000054 00000 n 
+0000000119 00000 n 
+0000000185 00000 n 
+0000000304 00000 n 
+0000000423 00000 n 
+0000000493 00000 n 
+0000000621 00000 n 
+0000000740 00000 n 
+0000000860 00000 n 
+0000001010 00000 n 
+0000001133 00000 n 
+0000001227 00000 n 
+0000001348 00000 n 
+trailer
+<<
+/Size 15
+/Root 3 0 R
+/Info 1 0 R
+>>
+startxref
+1471
+%%EOF

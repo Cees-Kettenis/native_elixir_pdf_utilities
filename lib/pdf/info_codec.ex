@@ -5,45 +5,56 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
   alias NativeElixirPdfUtilities.Pdf.TextEncoding
   alias NativeElixirPdfUtilities.Validators.PdfDateValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @type pdf_date :: PdfDateValidator.pdf_date()
 
   @doc false
   @spec decode_text(binary()) :: {:ok, String.t()} | :error
-  def decode_text(bytes) do
-    case bytes do
-      <<0xFE, 0xFF, encoded::binary>> ->
-        unicode_to_utf8(encoded, {:utf16, :big})
+  def decode_text(bytes), do: decode_text_for_version(bytes, {2, 0})
 
-      <<0xEF, 0xBB, 0xBF, encoded::binary>> ->
-        case String.valid?(encoded) do
-          true -> {:ok, encoded}
-          false -> :error
-        end
-
-      bytes when is_binary(bytes) ->
-        decode_pdf_doc(bytes)
-    end
+  @doc false
+  @spec decode_text_for_version(binary(), PdfVersionValidator.version() | nil) ::
+          {:ok, String.t()} | :error
+  def decode_text_for_version(bytes, version) do
+    {encoding, payload} = text_encoding(bytes, version)
+    decode_payload(encoding, payload)
   end
 
   @doc "Decodes a PDF metadata string within a UTF-8 byte allowance."
   @spec decode_text(binary(), non_neg_integer()) :: {:ok, String.t()} | :error | :limit_exceeded
-  def decode_text(bytes, remaining) do
-    # A PDFDocEncoding byte or Unicode scalar expands to at most four UTF-8 bytes.
-    # Ordinary short metadata fits without a separate sizing pass.
-    if byte_size(bytes) * 4 <= remaining do
-      decode_text(bytes)
-    else
-      case bytes do
-        <<0xFE, 0xFF, encoded::binary>> ->
-          decode_bounded(encoded, :utf16, remaining, [])
+  @spec decode_text(binary(), non_neg_integer(), PdfVersionValidator.version() | nil) ::
+          {:ok, String.t()} | :error | :limit_exceeded
+  def decode_text(bytes, remaining, version \\ {2, 0}) do
+    {encoding, payload} = text_encoding(bytes, version)
 
-        <<0xEF, 0xBB, 0xBF, encoded::binary>> ->
-          if byte_size(encoded) <= remaining, do: decode_text(bytes), else: :limit_exceeded
+    cond do
+      encoding == :utf8 ->
+        if byte_size(payload) <= remaining,
+          do: decode_payload(encoding, payload),
+          else: :limit_exceeded
 
-        encoded ->
-          decode_bounded(encoded, :pdf_doc, remaining, [])
-      end
+      byte_size(payload) * 4 <= remaining ->
+        decode_payload(encoding, payload)
+
+      true ->
+        decode_bounded(payload, encoding, remaining, [])
+    end
+  end
+
+  defp text_encoding(bytes, version) do
+    case bytes do
+      <<0xFE, 0xFF, payload::binary>> -> {:utf16, payload}
+      <<0xEF, 0xBB, 0xBF, payload::binary>> when version >= {2, 0} -> {:utf8, payload}
+      _ -> {:pdf_doc, bytes}
+    end
+  end
+
+  defp decode_payload(encoding, bytes) do
+    case encoding do
+      :utf16 -> unicode_to_utf8(bytes, {:utf16, :big})
+      :utf8 -> if String.valid?(bytes), do: {:ok, bytes}, else: :error
+      :pdf_doc -> decode_pdf_doc(bytes)
     end
   end
 
@@ -82,6 +93,16 @@ defmodule NativeElixirPdfUtilities.Pdf.InfoCodec do
           _ ->
             {:hex, <<0xFE, 0xFF>> <> :unicode.characters_to_binary(text, :utf8, {:utf16, :big})}
         end
+    end
+  end
+
+  @doc "Encodes a text string for the selected output version."
+  @spec encode_text(String.t(), PdfVersionValidator.target()) ::
+          {:string, binary()} | {:hex, binary()}
+  def encode_text(text, version) do
+    case version do
+      {1, 7} -> encode_text(text)
+      {2, 0} -> {:hex, <<0xEF, 0xBB, 0xBF, text::binary>>}
     end
   end
 

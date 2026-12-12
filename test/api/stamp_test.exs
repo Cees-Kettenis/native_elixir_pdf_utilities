@@ -1059,7 +1059,7 @@ defmodule NativeElixirPdfUtilities.StampTest do
              StampValidator.prepare_generated_overlay(
                target_context,
                overlay_context,
-               %{target_pages: [], appearances: []}
+               %{target_pages: [], appearances: [], target_version: {1, 7}}
              )
 
     assert empty_plan.placements == []

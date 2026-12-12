@@ -263,11 +263,11 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorGlobalStateTest do
     Limits.install(Limits.defaults())
     {:ok, context} = Reader.read_validated(pdf)
     {:ok, existing} = AttachmentValidator.inspect_document(context)
-    {:ok, prepared} = AttachmentValidator.prepare([file], [])
+    {:ok, prepared, nil} = AttachmentValidator.prepare([file], [])
     Limits.install(Map.put(Limits.defaults(), :max_entries, context.document.trailer["Size"]))
 
     assert {:error, {:resource_limit_exceeded, _}} =
-             AttachmentValidator.prepare_write(context, existing, prepared)
+             AttachmentValidator.prepare_write(context, existing, prepared, {1, 7})
 
     Limits.install(Map.put(Limits.defaults(), :max_input_bytes, byte_size(pdf)))
 
@@ -340,13 +340,13 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorGlobalStateTest do
     assert {:ok, context} = Reader.read_validated(pdf)
     assert {:ok, existing} = AttachmentValidator.inspect_document(context)
 
-    assert {:ok, prepared} =
+    assert {:ok, prepared, nil} =
              AttachmentValidator.prepare([%{filename: "new.txt", bytes: "new"}], [])
 
     Limits.install(%{Limits.effective() | max_entries: 1})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             AttachmentValidator.prepare_write(context, existing, prepared)
+             AttachmentValidator.prepare_write(context, existing, prepared, {1, 7})
 
     assert diagnostic.stage == :limits and
              diagnostic.message == "attachment count exceeds max_entries"
@@ -356,13 +356,18 @@ defmodule NativeElixirPdfUtilities.AttachmentValidatorGlobalStateTest do
     original = Limits.effective()
     assert {:ok, context} = Reader.read_validated(pdf)
     assert {:ok, existing} = AttachmentValidator.inspect_document(context)
-    assert {:ok, two} = AttachmentValidator.prepare([%{filename: "two.txt", bytes: "tw"}], [])
-    assert {:ok, three} = AttachmentValidator.prepare([%{filename: "two.txt", bytes: "two"}], [])
+
+    assert {:ok, two, nil} =
+             AttachmentValidator.prepare([%{filename: "two.txt", bytes: "tw"}], [])
+
+    assert {:ok, three, nil} =
+             AttachmentValidator.prepare([%{filename: "two.txt", bytes: "two"}], [])
+
     Limits.install(%{original | max_input_bytes: 5})
-    assert :ok = AttachmentValidator.prepare_write(context, existing, two)
+    assert :ok = AttachmentValidator.prepare_write(context, existing, two, {1, 7})
 
     assert {:error, {:resource_limit_exceeded, diagnostic}} =
-             AttachmentValidator.prepare_write(context, existing, three)
+             AttachmentValidator.prepare_write(context, existing, three, {1, 7})
 
     assert diagnostic.message =~ "max_input_bytes"
     Limits.install(original)

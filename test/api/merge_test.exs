@@ -234,6 +234,61 @@ defmodule NativeElixirPdfUtilities.MergeGlobalStateTest do
     assert destination == {:ref, page.ref}
   end
 
+  test "metadata reads and assembly charge scanned XMP to the active operation" do
+    alias NativeElixirPdfUtilities.{Info, Split, Transform}
+    alias NativeElixirPdfUtilities.TestSupport.ResourceBudget
+
+    limits = Limits.effective()
+
+    packet = fn inner ->
+      ~s(<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><Description>#{inner}</Description></RDF>)
+    end
+
+    # Equal packet lengths keep the byte cost of the PDF itself constant.
+    nested =
+      packet.(String.duplicate("<item>", 11) <> "report" <> String.duplicate("</item>", 11))
+
+    flat = String.pad_trailing(packet.("report"), byte_size(nested))
+
+    source = fn xml ->
+      merge_pdf([
+        {1, "<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>"},
+        {2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+        {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"},
+        {4,
+         "<< /Type /Metadata /Subtype /XML /Length #{byte_size(xml)} >>\nstream\n#{xml}\nendstream"}
+      ])
+    end
+
+    shallow = source.(flat)
+    deep = source.(nested)
+
+    for run <- [&Info.get/1, &Merge.merge([&1]), &Split.by_page/1, &Transform.pick_pages(&1, [1])] do
+      Limits.install(%{limits | max_depth: 12})
+
+      assert {:error, {:resource_limit_exceeded, %{message: "XMP exceeds max_depth"}}} =
+               run.(deep)
+
+      assert {:ok, _} = run.(shallow)
+      Limits.install(%{limits | max_depth: 13})
+
+      assert {{:ok, _}, fewer} =
+               ResourceBudget.measure_operation(:max_entries, fn -> run.(shallow) end)
+
+      assert {{:ok, _}, used} =
+               ResourceBudget.measure_operation(:max_entries, fn -> run.(deep) end)
+
+      assert used >= fewer + 22
+
+      Limits.install(%{limits | max_entries: used - 1})
+      assert {:error, {:resource_limit_exceeded, %{message: message}}} = run.(deep)
+      assert message =~ "max_entries"
+      assert {:ok, _} = run.(shallow)
+      Limits.install(%{limits | max_entries: used})
+      assert {:ok, _} = run.(deep)
+    end
+  end
+
   test "merging respects the shared parsing allowance and remapping retains its capacity guard" do
     source =
       merge_pdf([

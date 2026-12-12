@@ -3,58 +3,65 @@ defmodule NativeElixirPdfUtilities.Validators.TransformValidator do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Validators.AssemblyValidator
-  alias NativeElixirPdfUtilities.Validators.MergeValidator
   alias NativeElixirPdfUtilities.Validators.PdfValidator
+  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
 
   @type page_selector :: pos_integer() | Range.t()
+  @type output :: {[map()], map()}
 
   @doc false
-  @spec prepare_pick(PdfValidator.context(), term()) ::
-          {:ok, MergeValidator.input_context()}
+  @spec prepare_pick(PdfValidator.context(), term(), term()) ::
+          {:ok, output()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_pick(context, selection) do
-    with {:ok, page_count} <- page_count(context),
+  def prepare_pick(context, selection, options \\ []) do
+    with {:ok, target} <- AssemblyValidator.target(options),
+         {:ok, page_count} <- page_count(context),
          {:ok, page_numbers} <- expand_page_selection(selection, page_count, false) do
-      prepare_output(context, page_numbers)
+      prepare_output(context, page_numbers, %{}, target)
     end
   end
 
   @doc false
-  @spec prepare_delete(PdfValidator.context(), term()) ::
-          {:ok, MergeValidator.input_context()}
+  @spec prepare_delete(PdfValidator.context(), term(), term()) ::
+          {:ok, output()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_delete(context, selection) do
-    with {:ok, page_count} <- page_count(context),
+  def prepare_delete(context, selection, options) do
+    with {:ok, target} <- AssemblyValidator.target(options),
+         {:ok, page_count} <- page_count(context),
          {:ok, deleted} <- expand_page_selection(selection, page_count, true),
          deleted = MapSet.new(deleted),
          remaining = Enum.reject(page_numbers(page_count), &MapSet.member?(deleted, &1)),
          :ok <- validate_nonempty_output(remaining) do
-      prepare_output(context, remaining)
+      prepare_output(context, remaining, %{}, target)
     end
   end
 
   @doc false
   @spec prepare_rotation(PdfValidator.context(), term(), term()) ::
-          {:ok, MergeValidator.input_context()}
+          {:ok, output()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_rotation(context, degrees, options) do
     with {:ok, rotation} <- validate_rotation(degrees),
-         {:ok, selection} <- rotation_selection(options),
+         {:ok, target} <- AssemblyValidator.target(options, [:pages, :pdf_version]),
+         selection = Keyword.get(options, :pages, :all),
          {:ok, page_count} <- page_count(context),
          {:ok, page_numbers} <- expand_rotation_selection(selection, page_count),
          rotations = Map.new(page_numbers, &{&1, rotation}) do
-      prepare_output(context, page_numbers(page_count), rotations)
+      prepare_output(context, page_numbers(page_count), rotations, target)
     end
   end
 
-  @doc false
-  @spec prepare_output(PdfValidator.context(), [pos_integer()], map()) ::
-          {:ok, MergeValidator.input_context()}
+  @spec prepare_output(
+          PdfValidator.context(),
+          [pos_integer()],
+          map(),
+          PdfVersionValidator.target()
+        ) ::
+          {:ok, output()}
           | {:error, {atom(), Diagnostics.diagnostic()}}
-  def prepare_output(context, page_numbers, rotations \\ %{}) do
-    with {:ok, input} <- AssemblyValidator.prepare(context, page_numbers, rotations),
-         {:ok, [input]} <- MergeValidator.prepare_remapping([input], 3) do
-      {:ok, input}
+  defp prepare_output(context, page_numbers, rotations, target) do
+    with {:ok, input} <- AssemblyValidator.prepare(context, page_numbers, rotations, target) do
+      AssemblyValidator.prepare_output([input], target)
     end
   end
 
@@ -171,21 +178,6 @@ defmodule NativeElixirPdfUtilities.Validators.TransformValidator do
 
       false ->
         error(:rotation, :invalid_rotation, "rotation must be an integer multiple of 90 degrees")
-    end
-  end
-
-  defp rotation_selection(options) do
-    case options do
-      options when is_list(options) ->
-        case Keyword.keyword?(options) and
-               length(options) == length(Keyword.keys(options) |> Enum.uniq()) and
-               Enum.all?(Keyword.keys(options), &(&1 == :pages)) do
-          true -> {:ok, Keyword.get(options, :pages, :all)}
-          false -> error(:options, :invalid_options, "rotation options only accept :pages")
-        end
-
-      _ ->
-        error(:options, :invalid_options, "rotation options must be a keyword list")
     end
   end
 

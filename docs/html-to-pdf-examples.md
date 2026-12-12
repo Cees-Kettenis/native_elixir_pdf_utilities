@@ -16,6 +16,33 @@ Each recipe has complete HTML, its render command, and the actual native PDF out
 
 The examples use synthetic data and the bundled DejaVu Sans font. System font discovery is disabled so the layout does not depend on installed fonts. See [HTML and CSS support](html-to-pdf-compatibility.md) for the supported subset and [Diagnostics](diagnostics.md) for failures.
 
+## Tagged HTML
+
+```elixir
+{:ok, pdf} =
+  NativeElixirPdfUtilities.HtmlToPdf.render(
+    "<article><h1>Monthly report</h1><p>Revenue increased in May.</p></article>",
+    tagged: true,
+    lang: "en",
+    pdf_version: 2
+  )
+```
+
+Tagging uses the HTML source order and semantics for headings, paragraphs,
+lists, tables, links, figures and form controls. The root `<html lang>`
+provides the document language. The `lang:` option overrides it and can
+supply the language for a fragment. A nested `lang` attribute sets the
+language for its passage or phrase. Use `alt` on meaningful images and
+labels for interactive form controls. Each visible image-map link uses its
+`<area alt>` text at the position of the mapped image. PDF 1.7 and PDF 2.0 use their
+respective standard tag sets. Visible content from an embedded HTML document
+appears at its host’s position in reading order. Each child document resolves
+its own field labels and can declare its own language. An iframe in a paragraph
+separates the surrounding text into passages before and after the child.
+Decorative content under `aria-hidden="true"` still paints and is excluded from
+reading order. Keep active links and editable fields outside such a subtree so
+their annotations can be tagged.
+
 ## Simple HTML
 
 ### Render HTML
@@ -1950,7 +1977,10 @@ Use `outlines: :headings` with heading offsets to control semantic bookmark nest
 <div headingreset headingoffset="1"><h1>Reset to level two</h1></div></section>
 ```
 
-Offsets alter bookmark levels while authored typography remains unchanged.
+Tagged headings and automatic bookmarks use the same computed level, up to nine,
+including for headings styled `display: contents`. PDF 2.0 supports levels seven
+through nine directly. PDF 1.7 retains their names and maps them to the standard
+`H6` role for readers. Heading offsets do not change the printed typography.
 
 ### Inline-block alignment
 
@@ -2109,13 +2139,3 @@ An ordinary CSS display changes a schema's layout. For example,
 `<msup style="display:inline-flex;gap:3pt"><mn>1</mn><mn>2</mn></msup>`
 places its children in a flex row. Omit that display override for a mathematical
 superscript. See the [MathML support and limits](html-to-pdf-compatibility.md#mathml-in-html).
-
-## Regenerate these outputs
-
-The previews come from the library's PDFs. To regenerate the HTML files, PDFs, and previews from the code above, run this from the repository root:
-
-```sh
-mix run scripts/examples/generate-html-to-pdf.exs
-```
-
-The script executes every Elixir example independently. Preview generation requires Poppler's `pdftoppm`; rendering the PDFs only needs the library. Generated files live in `docs/assets/html-to-pdf-examples` and are included in the published documentation.

@@ -195,6 +195,9 @@ defmodule ManualWeb.Validator do
         Map.get(params, "forms", "interactive") not in ["interactive", "static"] ->
           error(:html_to_pdf, "select interactive or static forms")
 
+        Map.get(params, "pdf_version", "1") not in ["1", "2"] ->
+          error(:html_to_pdf, "select PDF 1.7 or PDF 2.0")
+
         is_nil(page_size) ->
           error(:html_to_pdf, "select a supported page size")
 
@@ -214,6 +217,11 @@ defmodule ManualWeb.Validator do
           options =
             if Map.get(params, "forms") == "static",
               do: Keyword.put(options, :forms, :static),
+              else: options
+
+          options =
+            if params["pdf_version"] == "2",
+              do: Keyword.put(options, :pdf_version, 2),
               else: options
 
           case optional_text(Map.get(params, "margin")) do

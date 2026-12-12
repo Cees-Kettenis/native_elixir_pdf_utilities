@@ -11,6 +11,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
   alias NativeElixirPdfUtilities.Validators.ResourceBudgetValidator
   import Bitwise
 
+  @predefined_cmaps ~w(UniJIS-UTF16-H UniJIS-UTF16-V UniGB-UTF16-H UniGB-UTF16-V
+                       UniCNS-UTF16-H UniCNS-UTF16-V UniKS-UTF16-H UniKS-UTF16-V)
   @max_cid 65_535
   @cmap_whitespace ~S(\x00\t\n\f\r )
   @cmap_space "[#{@cmap_whitespace}]"
@@ -207,63 +209,40 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
   end
 
   defp replacement_text(document, properties, page, preparation) do
-    case Map.fetch(properties, "ActualText") do
-      :error ->
-        {:ok, nil, preparation}
+    with {:ok, value} <-
+           PdfValidator.resolve(document, properties["ActualText"], missing_reference: :null) do
+      case value do
+        absent when absent in [nil, :null] ->
+          {:ok, nil, preparation}
 
-      {:ok, value} ->
-        with {:ok, value} <- Reader.resolve(document, value) do
-          case value do
-            {kind, bytes} when kind in [:string, :hex, :hex_string] and is_binary(bytes) ->
-              remaining = Limits.get(:max_output_bytes) - preparation.extracted_bytes
+        {kind, bytes} when kind in [:string, :hex, :hex_string] and is_binary(bytes) ->
+          remaining = Limits.get(:max_output_bytes) - preparation.extracted_bytes
 
-              minimum_decoded_bytes =
-                case bytes do
-                  <<0xFE, 0xFF, encoded::binary>> -> div(byte_size(encoded), 2)
-                  <<0xEF, 0xBB, 0xBF, encoded::binary>> -> byte_size(encoded)
-                  bytes -> byte_size(bytes)
-                end
+          case InfoCodec.decode_text(bytes, remaining, preparation.source_version) do
+            {:ok, text} ->
+              {:ok, text,
+               %{preparation | extracted_bytes: preparation.extracted_bytes + byte_size(text)}}
 
-              if minimum_decoded_bytes > remaining do
-                error(
-                  :limits,
-                  :resource_limit_exceeded,
-                  "ActualText bytes exceed the extraction limit",
-                  page: page
-                )
-              else
-                case InfoCodec.decode_text(bytes) do
-                  {:ok, text} when byte_size(text) <= remaining ->
-                    {:ok, text,
-                     %{
-                       preparation
-                       | extracted_bytes: preparation.extracted_bytes + byte_size(text)
-                     }}
+            :limit_exceeded ->
+              error(
+                :limits,
+                :resource_limit_exceeded,
+                "decoded ActualText bytes exceed the extraction limit",
+                page: page
+              )
 
-                  {:ok, _text} ->
-                    error(
-                      :limits,
-                      :resource_limit_exceeded,
-                      "decoded ActualText bytes exceed the extraction limit",
-                      page: page
-                    )
-
-                  :error ->
-                    error(
-                      :content,
-                      :invalid_pdf_input,
-                      "ActualText must contain a valid PDF text string",
-                      page: page
-                    )
-                end
-              end
-
-            _ ->
-              error(:content, :invalid_pdf_input, "ActualText must be a PDF text string",
+            :error ->
+              error(
+                :content,
+                :invalid_pdf_input,
+                "ActualText must contain a valid PDF text string",
                 page: page
               )
           end
-        end
+
+        _ ->
+          error(:content, :invalid_pdf_input, "ActualText must be a PDF text string", page: page)
+      end
     end
   end
 
@@ -290,6 +269,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
              {:ok, subtype} <- Reader.resolve(document, Map.get(xobject, "Subtype")) do
           case name?(subtype, "Form") do
             true ->
+              form_resources = Map.get(xobject, "Resources", resources)
+
               with {:ok, preparation_context} <-
                      TextValidator.charge_form_expansion(preparation_context, page),
                    {:ok, instructions, preparation_context} <-
@@ -297,7 +278,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
                        document,
                        xobject_ref,
                        page,
-                       preparation_context
+                       preparation_context,
+                       form_resources
                      ),
                    :ok <- TextValidator.validate_scopes([instructions], page),
                    {:ok, matrix} <- matrix_value(document, Map.get(xobject, "Matrix")),
@@ -305,7 +287,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
                      prepare_instructions(
                        instructions,
                        document,
-                       Map.get(xobject, "Resources", resources),
+                       form_resources,
                        %{font: inherited_font, stack: [], preparation: preparation_context},
                        page,
                        depth + 1
@@ -440,38 +422,23 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
 
   defp parse_font(document, font, font_name, page, preparation_context) do
     cmap =
-      case Map.get(font, "ToUnicode") do
-        nil ->
-          {:ok, nil, preparation_context}
-
-        cmap_ref ->
-          with {:ok, stream, preparation_context} <-
-                 TextValidator.decoded_stream(
-                   document,
-                   cmap_ref,
-                   page,
-                   preparation_context
-                 ),
-               {:ok, preparation_context} <-
-                 reserve_cmap_work(stream, preparation_context, page, font_name, "ToUnicode"),
-               {:ok, cmap, cmap_bytes} <-
-                 parse_cmap(stream, page, font_name, preparation_context.cmap_bytes) do
-            {:ok, cmap, %{preparation_context | cmap_bytes: cmap_bytes}}
-          end
-      end
+      read_unicode_cmap(document, font["ToUnicode"], page, font_name, preparation_context, %{})
 
     with {:ok, cmap, preparation_context} <- cmap,
          {:ok, cid_encoding, preparation_context} <-
            type0_cid_encoding(document, font, page, font_name, preparation_context),
          {:ok, preparation_context} <- reserve_font_work(preparation_context, 1),
          {:ok, widths, default_width, preparation_context} <-
-           font_metrics(document, font, preparation_context) do
+           font_metrics(document, font, preparation_context),
+         {:ok, vertical, preparation_context} <-
+           vertical_metrics(document, font, cid_encoding, preparation_context) do
       {:ok,
        %{
          name: font_name,
          dictionary: font,
          cmap: cmap,
          cid_encoding: cid_encoding,
+         vertical: vertical,
          document: document,
          encoding_key: make_ref(),
          widths: widths,
@@ -487,74 +454,201 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     end
   end
 
-  defp type0_cid_encoding(document, font, page, font_name, preparation_context) do
-    case name?(Map.get(font, "Subtype"), "Type0") do
-      true ->
-        case Map.get(font, "Encoding") do
-          {:name, "Identity-H"} ->
-            {:ok, :identity, preparation_context}
+  defp type0_cid_encoding(document, font, page, font_name, preparation) do
+    if name?(font["Subtype"], "Type0") do
+      case font["Encoding"] do
+        nil ->
+          error(:font, :invalid_pdf_input, "Type0 font Encoding entry is missing",
+            page: page,
+            font: font_name
+          )
 
-          {:name, _name} ->
-            error(
-              :cmap,
-              :unsupported_text_encoding,
-              "predefined Type0 Encoding CMaps other than Identity-H are unsupported",
-              page: page,
-              font: font_name
-            )
+        value ->
+          read_cid_cmap(document, value, page, font_name, preparation, %{})
+      end
+    else
+      {:ok, nil, preparation}
+    end
+  end
 
+  defp read_cid_cmap(document, value, page, font, preparation, seen) do
+    with {:ok, seen} <- visit_cmap(value, seen, page, font),
+         {:ok, resolved} <- Reader.resolve(document, value) do
+      case resolved do
+        {:name, identity} when identity in ["Identity-H", "Identity-V"] ->
+          {:ok,
+           %{
+             codespaces: [{<<0, 0>>, <<255, 255>>}],
+             mappings: %{},
+             notdef: %{},
+             identity: true,
+             mode: if(identity == "Identity-V", do: 1, else: 0)
+           }, preparation}
+
+        {:name, predefined} when predefined in @predefined_cmaps ->
+          read_predefined_cmap(document, predefined, page, font, preparation, seen)
+
+        {:name, name} ->
+          error(
+            :cmap,
+            :unsupported_text_encoding,
+            "Type0 Encoding usecmap or predefined map /#{name} is unsupported",
+            page: page,
+            font: font
+          )
+
+        _ ->
+          with {:ok, dictionary} <- Reader.dictionary(document, value),
+               {:ok, data, preparation} <-
+                 TextValidator.decoded_stream(document, value, page, preparation) do
+            prepare_cid_cmap(document, data, dictionary, page, font, preparation, seen)
+          end
+      end
+    end
+  end
+
+  defp read_predefined_cmap(document, name, page, font, preparation, seen) do
+    case Map.fetch(preparation.predefined_cmaps, name) do
+      {:ok, cmap} ->
+        {:ok, cmap, preparation}
+
+      :error ->
+        data =
+          :native_elixir_pdf_utilities
+          |> Application.app_dir("priv/cmaps/#{name}.gz")
+          |> File.read!()
+          |> :zlib.gunzip()
+
+        with {:ok, cmap, preparation} <-
+               prepare_cid_cmap(document, data, %{}, page, font, preparation, seen) do
+          cmap = Map.put(cmap, :unicode_mappings, cmap.mappings)
+          {:ok, cmap, put_in(preparation.predefined_cmaps[name], cmap)}
+        end
+    end
+  end
+
+  defp prepare_cid_cmap(document, stream, dictionary, page, font, preparation, seen) do
+    with {:ok, preparation} <-
+           reserve_cmap_work(stream, preparation, page, font, "Type0 Encoding"),
+         stream = strip_cmap_comments(stream),
+         dependency = dictionary["UseCMap"] || named_base(stream),
+         {:ok, parent, preparation} <-
+           if(dependency,
+             do: read_cid_cmap(document, dependency, page, font, preparation, seen),
+             else: {:ok, nil, preparation}
+           ),
+         {:ok, dictionary_mode} <- Reader.resolve(document, dictionary["WMode"]),
+         {:ok, mode} <- cmap_mode(dictionary_mode, stream, parent, page, font),
+         {:ok, local} <- parse_cid_cmap(stream, page, font, parent && parent.codespaces) do
+      base = parent || %{mappings: %{}, notdef: %{}, identity: false}
+
+      cmap = %{
+        local
+        | mappings: Map.merge(base.mappings, local.mappings),
+          notdef: Map.merge(base.notdef, local.notdef)
+      }
+
+      # A derived Encoding can retain the predefined Unicode codes whose CID
+      # mapping is unchanged. An override needs its own ToUnicode mapping.
+      unicode_mappings =
+        case base[:unicode_mappings] do
           nil ->
-            error(:font, :invalid_pdf_input, "Type0 font Encoding entry is missing",
-              page: page,
-              font: font_name
-            )
+            nil
 
-          encoding ->
-            with {:ok, dictionary} <- Reader.dictionary(document, encoding),
-                 {:ok, stream, preparation_context} <-
-                   TextValidator.decoded_stream(
-                     document,
-                     encoding,
-                     page,
-                     preparation_context
-                   ) do
-              case {Map.get(dictionary, "UseCMap"), Map.get(dictionary, "WMode", 0)} do
-                {nil, 0} ->
-                  with {:ok, preparation_context} <-
-                         reserve_cmap_work(
-                           stream,
-                           preparation_context,
-                           page,
-                           font_name,
-                           "Type0 Encoding"
-                         ),
-                       {:ok, cmap} <- parse_cid_cmap(stream, page, font_name) do
-                    {:ok, cmap, preparation_context}
-                  end
-
-                {nil, _vertical} ->
-                  error(
-                    :cmap,
-                    :unsupported_text_encoding,
-                    "vertical Type0 Encoding CMaps are unsupported",
-                    page: page,
-                    font: font_name
-                  )
-
-                {_use_cmap, _writing_mode} ->
-                  error(
-                    :cmap,
-                    :unsupported_text_encoding,
-                    "Type0 Encoding UseCMap inheritance is unsupported",
-                    page: page,
-                    font: font_name
-                  )
-              end
-            end
+          inherited ->
+            overridden = for {code, cid} <- local.mappings, inherited[code] != cid, do: code
+            Map.drop(inherited, overridden)
         end
 
-      false ->
-        {:ok, nil, preparation_context}
+      {:ok,
+       Map.merge(cmap, %{identity: base.identity, mode: mode, unicode_mappings: unicode_mappings}),
+       preparation}
+    end
+  end
+
+  defp cmap_mode(dictionary_mode, stream, parent, page, font) do
+    mode =
+      dictionary_mode ||
+        case Regex.run(
+               ~r/\/WMode#{@cmap_space}+([^#{@cmap_whitespace}]+)#{@cmap_space}+def\b/,
+               stream
+             ) do
+          [_, "0"] -> 0
+          [_, "1"] -> 1
+          [_, _] -> :invalid
+          nil -> if parent, do: parent.mode, else: 0
+        end
+
+    if mode in [0, 1],
+      do: {:ok, mode},
+      else:
+        error(:cmap, :invalid_pdf_input, "Type0 Encoding WMode must be 0 or 1",
+          page: page,
+          font: font
+        )
+  end
+
+  defp read_unicode_cmap(document, value, page, font, preparation, seen) do
+    if is_nil(value) do
+      {:ok, nil, preparation}
+    else
+      with {:ok, seen} <- visit_cmap(value, seen, page, font),
+           {:ok, dictionary} <- Reader.dictionary(document, value),
+           {:ok, stream, preparation} <-
+             TextValidator.decoded_stream(document, value, page, preparation),
+           {:ok, preparation} <- reserve_cmap_work(stream, preparation, page, font, "ToUnicode"),
+           stream = strip_cmap_comments(stream),
+           {:ok, base} <- unicode_base(dictionary, stream, page, font),
+           {:ok, parent, preparation} <-
+             read_unicode_cmap(document, base, page, font, preparation, seen),
+           {:ok, cmap, count} <- parse_cmap(stream, page, font, preparation.cmap_bytes, parent) do
+        {:ok, cmap, %{preparation | cmap_bytes: count}}
+      end
+    end
+  end
+
+  defp unicode_base(dictionary, stream, page, font) do
+    case dictionary["UseCMap"] || named_base(stream) do
+      nil ->
+        {:ok, nil}
+
+      {:ref, _} = parent ->
+        {:ok, parent}
+
+      _ ->
+        error(
+          :cmap,
+          :unsupported_text_encoding,
+          "ToUnicode usecmap requires an embedded Unicode CMap",
+          page: page,
+          font: font
+        )
+    end
+  end
+
+  defp named_base(stream) do
+    case Regex.run(~r/\/([^#{@cmap_whitespace}]+)#{@cmap_space}+usecmap\b/, stream) do
+      [_, name] -> {:name, name}
+      nil -> nil
+    end
+  end
+
+  defp visit_cmap(value, seen, page, font) do
+    cond do
+      map_size(seen) >= Limits.get(:max_depth) ->
+        error(:cmap, :resource_limit_exceeded, "UseCMap inheritance exceeds max_depth",
+          page: page,
+          font: font
+        )
+
+      Map.has_key?(seen, value) ->
+        error(:cmap, :invalid_pdf_input, "UseCMap inheritance contains a cycle",
+          page: page,
+          font: font
+        )
+
+      true ->
+        {:ok, Map.put(seen, value, true)}
     end
   end
 
@@ -663,6 +757,67 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     else
       {:error, _} = metric_error -> metric_error
       _ -> error(:font, :invalid_pdf_input, "Type0 descendant font metrics are malformed")
+    end
+  end
+
+  defp vertical_metrics(document, font, encoding, preparation) do
+    if match?(%{mode: 1}, encoding) do
+      with {:ok, [descendant_ref]} <- Reader.resolve(document, font["DescendantFonts"]),
+           {:ok, descendant} <- Reader.dictionary(document, descendant_ref),
+           {:ok, [origin_y, advance]} <-
+             PdfValidator.number_array(document, Map.get(descendant, "DW2", [880, -1000]), 2),
+           {:ok, values} <- Reader.resolve(document, descendant["W2"]),
+           {:ok, metrics, preparation} <- vertical_widths(values || [], %{}, 0, preparation) do
+        {:ok, %{default: {advance, origin_y}, metrics: metrics}, preparation}
+      else
+        {:error, _} = failure -> failure
+        _ -> error(:font, :invalid_pdf_input, "vertical CID font metrics are malformed")
+      end
+    else
+      {:ok, nil, preparation}
+    end
+  end
+
+  defp vertical_widths(values, metrics, used, preparation) do
+    case values do
+      [] ->
+        {:ok, metrics, preparation}
+
+      [first, listed | rest] when is_integer(first) and first >= 0 and is_list(listed) ->
+        count = div(length(listed), 3)
+
+        with true <-
+               rem(length(listed), 3) == 0 and Enum.all?(listed, &PdfValidator.valid_number?/1),
+             :ok <- validate_cid_width_entries(first, count, used),
+             {:ok, preparation} <- reserve_font_work(preparation, count) do
+          additions =
+            listed
+            |> Enum.chunk_every(3)
+            |> Enum.with_index(first)
+            |> Map.new(fn {[advance, x, y], cid} -> {cid, {advance, x, y}} end)
+
+          vertical_widths(rest, Map.merge(metrics, additions), used + count, preparation)
+        else
+          false -> error(:font, :invalid_pdf_input, "CID font W2 metrics are malformed")
+          {:error, _} = failure -> failure
+        end
+
+      [first, last, advance, x, y | rest]
+      when is_integer(first) and first >= 0 and is_integer(last) and last >= first ->
+        count = last - first + 1
+
+        with true <- Enum.all?([advance, x, y], &PdfValidator.valid_number?/1),
+             :ok <- validate_cid_width_entries(first, count, used),
+             {:ok, preparation} <- reserve_font_work(preparation, count) do
+          additions = Map.new(first..last, &{&1, {advance, x, y}})
+          vertical_widths(rest, Map.merge(metrics, additions), used + count, preparation)
+        else
+          false -> error(:font, :invalid_pdf_input, "CID font W2 metrics are malformed")
+          {:error, _} = failure -> failure
+        end
+
+      _ ->
+        error(:font, :invalid_pdf_input, "CID font W2 array is malformed")
     end
   end
 
@@ -780,8 +935,15 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
 
     work =
       case font do
-        %{cmap: %{lookup_work: work, min_width: width}} -> div(byte_size(bytes), width) * work
-        _ -> 0
+        %{cmap: %{lookup_work: work, min_width: width}} ->
+          div(byte_size(bytes), width) * work
+
+        %{cid_encoding: %{unicode_mappings: mappings, lookup_work: work, min_width: width}}
+        when is_map(mappings) ->
+          div(byte_size(bytes), width) * work
+
+        _ ->
+          0
       end
 
     with {:ok, font, preparation} <- prepare_decoding_font(font, preparation, page),
@@ -806,6 +968,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
 
       font.cmap ->
         with {:ok, decoded} <- decode_cmap(bytes, font.cmap, page, font.name, remaining) do
+          {:ok, Map.put(decoded, :width_codes, width_codes(font, decoded))}
+        end
+
+      is_map(font.cid_encoding) and is_map(font.cid_encoding[:unicode_mappings]) ->
+        with {:ok, decoded} <- decode_cmap(bytes, font.cid_encoding, page, font.name, remaining) do
           {:ok, Map.put(decoded, :width_codes, width_codes(font, decoded))}
         end
 
@@ -1020,12 +1187,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
 
   defp width_codes(font, decoded) do
     case font.cid_encoding do
-      :identity ->
-        Enum.map(decoded.source_codes, &:binary.decode_unsigned/1)
-
-      %{mappings: mappings, notdef: notdef} ->
+      %{mappings: mappings, notdef: notdef, identity: identity} ->
         Enum.map(decoded.source_codes, fn source ->
-          Map.get(mappings, source, Map.get(notdef, source, 0))
+          Map.get_lazy(mappings, source, fn ->
+            if identity, do: :binary.decode_unsigned(source), else: Map.get(notdef, source, 0)
+          end)
         end)
 
       nil ->
@@ -1033,129 +1199,84 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     end
   end
 
-  defp parse_cmap(stream, page, font, cmap_bytes) do
+  defp parse_cmap(stream, page, font, cmap_bytes, parent) do
     allowance =
       if ResourceBudgetValidator.active?(),
         do: ResourceBudgetValidator.remaining(:max_decoded_bytes),
         else: Limits.get(:max_decoded_bytes) - cmap_bytes
 
-    stream = strip_cmap_comments(stream)
-
-    case Regex.match?(~r/\/[^#{@cmap_whitespace}]+#{@cmap_space}+usecmap\b/, stream) do
-      true ->
-        error(
-          :cmap,
-          :unsupported_text_encoding,
-          "ToUnicode usecmap inheritance is unsupported",
+    with {:ok, codespaces} <-
+           parse_codespaces(stream, "ToUnicode", font, parent && parent.codespaces),
+         {:ok, mappings, remaining} <- parse_unicode_mappings(stream, allowance),
+         mappings = Map.merge((parent && parent.mappings) || %{}, mappings),
+         true <- map_size(mappings) > 0,
+         :ok <-
+           if(ResourceBudgetValidator.active?(),
+             do:
+               ResourceBudgetValidator.reserve(
+                 :max_decoded_bytes,
+                 allowance - remaining,
+                 :limits,
+                 operation: :extract,
+                 module: __MODULE__
+               ),
+             else: :ok
+           ) do
+      {:ok, with_lookup_cost(%{codespaces: codespaces, mappings: mappings}),
+       cmap_bytes + allowance - remaining}
+    else
+      false ->
+        error(:cmap, :unsupported_text_encoding, "ToUnicode CMap has no usable Unicode mappings",
           page: page,
           font: font
         )
 
-      false ->
-        with {:ok, codespaces} <- parse_codespaces(stream, "ToUnicode", font),
-             {:ok, mappings, remaining} <-
-               parse_unicode_mappings(
-                 stream,
-                 allowance
-               ),
-             true <- map_size(mappings) > 0,
-             :ok <-
-               if(ResourceBudgetValidator.active?(),
-                 do:
-                   ResourceBudgetValidator.reserve(
-                     :max_decoded_bytes,
-                     allowance - remaining,
-                     :limits,
-                     operation: :extract,
-                     module: __MODULE__
-                   ),
-                 else: :ok
-               ) do
-          sizes =
-            codespaces
-            |> Enum.map(fn {first, _last} -> byte_size(first) end)
-            |> Enum.uniq()
-            |> Enum.sort(:desc)
-
-          {:ok,
-           %{
-             codespaces: codespaces,
-             mappings: mappings,
-             sizes: sizes,
-             min_width: List.last(sizes),
-             lookup_work: length(sizes) * (length(codespaces) + 1)
-           }, cmap_bytes + allowance - remaining}
-        else
-          false ->
-            error(
-              :cmap,
-              :unsupported_text_encoding,
-              "ToUnicode CMap has no usable Unicode mappings",
-              page: page,
-              font: font
-            )
-
-          {:error, _} = error ->
-            error
-        end
+      {:error, _} = error ->
+        error
     end
   catch
     {:pdf_reader_budget, {:error, {reason, diagnostic}}} ->
       error(:cmap, reason, diagnostic.message, page: page, font: font)
   end
 
-  defp parse_cid_cmap(stream, page, font) do
-    stream = strip_cmap_comments(stream)
+  defp with_lookup_cost(cmap) do
+    sizes =
+      cmap.codespaces
+      |> Enum.map(fn {first, _} -> byte_size(first) end)
+      |> Enum.uniq()
+      |> Enum.sort(:desc)
 
-    cond do
-      Regex.match?(~r/\/[^#{@cmap_whitespace}]+#{@cmap_space}+usecmap\b/, stream) ->
+    Map.merge(cmap, %{
+      sizes: sizes,
+      min_width: List.last(sizes),
+      lookup_work: length(sizes) * (length(cmap.codespaces) + 1)
+    })
+  end
+
+  defp parse_cid_cmap(stream, page, font, inherited) do
+    with {:ok, codespaces} <- parse_codespaces(stream, "Type0 Encoding", font, inherited),
+         {:ok, mappings} <- parse_cid_mappings(stream, ["cidchar", "cidrange"], 0),
+         {:ok, notdef} <-
+           parse_cid_mappings(stream, ["notdefchar", "notdefrange"], map_size(mappings)) do
+      {:ok, with_lookup_cost(%{codespaces: codespaces, mappings: mappings, notdef: notdef})}
+    else
+      :limit ->
         error(
           :cmap,
-          :unsupported_text_encoding,
-          "Type0 Encoding usecmap inheritance is unsupported",
+          :resource_limit_exceeded,
+          "Type0 Encoding CMap entry count exceeds the limit",
           page: page,
           font: font
         )
 
-      Regex.match?(~r/\/WMode#{@cmap_space}+1#{@cmap_space}+def\b/, stream) ->
-        error(
-          :cmap,
-          :unsupported_text_encoding,
-          "vertical Type0 Encoding CMaps are unsupported",
+      :error ->
+        error(:cmap, :invalid_pdf_input, "Type0 Encoding CMap mappings are malformed",
           page: page,
           font: font
         )
 
-      true ->
-        with {:ok, codespaces} <- parse_codespaces(stream, "Type0 Encoding", font),
-             {:ok, mappings} <-
-               parse_cid_mappings(stream, ["cidchar", "cidrange"], 0),
-             {:ok, notdef} <-
-               parse_cid_mappings(
-                 stream,
-                 ["notdefchar", "notdefrange"],
-                 map_size(mappings)
-               ) do
-          {:ok, %{codespaces: codespaces, mappings: mappings, notdef: notdef}}
-        else
-          :limit ->
-            error(
-              :cmap,
-              :resource_limit_exceeded,
-              "Type0 Encoding CMap entry count exceeds the limit",
-              page: page,
-              font: font
-            )
-
-          :error ->
-            error(:cmap, :invalid_pdf_input, "Type0 Encoding CMap mappings are malformed",
-              page: page,
-              font: font
-            )
-
-          {:error, _} = cmap_error ->
-            cmap_error
-        end
+      {:error, _} = cmap_error ->
+        cmap_error
     end
   catch
     {:pdf_reader_budget, {:error, {reason, diagnostic}}} ->
@@ -1328,7 +1449,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     end)
   end
 
-  defp parse_codespaces(stream, label, font) do
+  defp parse_codespaces(stream, label, font, inherited) do
     sections = Regex.scan(@codespace_section, stream)
 
     sections
@@ -1360,11 +1481,11 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
       end
     end)
     |> case do
-      {:ok, []} ->
+      {:ok, []} when is_nil(inherited) ->
         error(:cmap, :invalid_pdf_input, "#{label} codespace range is missing", font: font)
 
       {:ok, values} ->
-        {:ok, Enum.reverse(values)}
+        {:ok, Enum.uniq(Enum.reverse(values, inherited || []))}
 
       result ->
         result
@@ -1669,17 +1790,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
         if candidate do
           {code, rest} = candidate
 
-          case Map.get(cmap.mappings, code) do
-            nil ->
-              error(
-                :text_encoding,
-                :unsupported_text_encoding,
-                "ToUnicode CMap has no mapping for a shown character code",
-                page: page,
-                font: font
-              )
-
-            mapped_text ->
+          case unicode_mapping(cmap, code) do
+            mapped_text when is_binary(mapped_text) ->
               with {:ok, remaining} <- charge_bytes(remaining, byte_size(mapped_text), :text) do
                 decode_cmap_bytes(
                   rest,
@@ -1695,16 +1807,35 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
                 {:error, {reason, diagnostic}} ->
                   {:error, {reason, with_debug_details(diagnostic, page: page, font: font)}}
               end
+
+            _ ->
+              error(
+                :text_encoding,
+                :unsupported_text_encoding,
+                "CMap has no Unicode mapping for a shown character code",
+                page: page,
+                font: font
+              )
           end
         else
           error(
             :text_encoding,
             :unsupported_text_encoding,
-            "shown character code is outside the ToUnicode codespace",
+            "shown character code is outside the CMap codespace",
             page: page,
             font: font
           )
         end
+    end
+  end
+
+  defp unicode_mapping(cmap, code) do
+    case Map.get(cmap[:unicode_mappings] || cmap.mappings, code) do
+      cid when is_integer(cid) ->
+        :unicode.characters_to_binary(code, {:utf16, :big}, :utf8)
+
+      value ->
+        value
     end
   end
 

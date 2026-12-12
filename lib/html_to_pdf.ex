@@ -37,6 +37,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   alias NativeElixirPdfUtilities.Validators.FontValidator
   alias NativeElixirPdfUtilities.Validators.PrintMediaValidator
   alias NativeElixirPdfUtilities.Validators.HtmlValidator
+  alias NativeElixirPdfUtilities.Validators.LanguageValidator
 
   @type page_size :: PageGeometry.page_size_input()
   @type page_margin :: PageGeometry.margin_input()
@@ -100,9 +101,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           optional(:patterns) => [String.t()],
           optional(:exceptions) => [String.t()]
         }
+  alias NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure
+
   @type render_option ::
           {:html_recovery, boolean()}
           | {:forms, :interactive | :static}
+          | {:tagged, boolean()}
+          | {:lang, String.t()}
           | {:print_viewport, {number(), number()}}
           | {:image_selection_density, number()}
           | {:page_size, page_size()}
@@ -119,6 +124,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:hyphenation_dictionaries, %{optional(String.t()) => hyphenation_dictionary()}}
           | {:metadata, pdf_metadata()}
           | {:outlines, outlines()}
+          | {:pdf_version, 1 | 2}
+          | {:encryption, keyword() | map()}
+          | {:output_intent, map() | keyword()}
+          | {:page_output_intents, %{pos_integer() => map() | keyword()}}
           | {:page_furniture, page_furniture() | false | nil}
           | {:unsupported_glyphs, unsupported_glyphs()}
           | {:compress_streams, boolean()}
@@ -146,12 +155,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | :unsupported_font
           | :unsupported_glyph
           | :unsupported_html
+          | :unsupported_pdf_feature
           | File.posix()
   @type error_detail :: Diagnostics.diagnostic()
   @type detailed_error_reason :: {error_reason(), error_detail()}
 
   @doc """
   Renders an HTML document to a PDF binary.
+
+  Omit `pdf_version:` or pass integer `1` to write PDF 1.7.
+  Pass integer `2` to write PDF 2.0.
+
+  Use `output_intent:` to embed an ICC profile at document level. Supply
+  `:icc_profile`, `:subtype`, `:output_condition_identifier`, and a
+  `:description` for a custom condition. A standard condition can identify
+  its registry with `:registry_name`. Supply `page_output_intents:` as a map
+  keyed by one-based output page number after pagination. Page-level intents
+  require PDF 2.0 and override the document intent of the same subtype.
 
   Authored nonvoid HTML elements require closing tags by default. Set `html_recovery: true`
   for optional end tags, unclosed HTML elements at end of input, and browser
@@ -247,6 +267,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
   styles use their own media viewport including scrollbars. Client dimensions
   govern their layout.
 
+  Set `tagged: true` to generate a logical structure tree from HTML semantics.
+  The document uses the root `<html lang>` attribute or the explicit `lang:`
+  option. A tagged fragment requires a valid `lang:` option.
   """
   @spec render(String.t(), [render_option()]) ::
           {:ok, binary()} | {:error, detailed_error_reason()}
@@ -343,13 +366,22 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
             image_budget,
             fn _context ->
               NativeElixirPdfUtilities.HtmlToPdf.ReadingFlow.with_document(fn ->
-                with {:ok, prepared} <-
+                with {:ok, encryption} <-
+                       NativeElixirPdfUtilities.Validators.ProtectionValidator.output_options(
+                         opts[:encryption]
+                       ),
+                     {:ok, prepared} <-
                        NativeElixirPdfUtilities.Validators.TemplateExecutionValidator.prepare_source(
                          html,
                          opts,
                          image_budget
                        ),
-                     {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options) do
+                     {:ok, pdf_binary} <- PdfWriter.render(prepared.pages, prepared.options),
+                     {:ok, pdf_binary} <-
+                       NativeElixirPdfUtilities.Pdf.ProtectionWriter.write(
+                         pdf_binary,
+                         if(encryption, do: {:new, encryption})
+                       ) do
                   {:ok, pdf_binary}
                 end
               end)
@@ -378,7 +410,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
                opts
              ),
            {:ok, effective_opts} <- effective_render_options_detailed(dom, opts),
+           {:ok, effective_opts} <- LanguageValidator.prepare_tagged_language(dom, effective_opts),
            {:ok, styled_tree} <- Style.compute_detailed(dom, effective_opts, image_budget),
+           styled_tree = SemanticStructure.prepare(styled_tree, effective_opts),
            :ok <- HtmlValidator.release_style_input(dom),
            {:ok, styled_tree} <-
              FontFallback.resolve(

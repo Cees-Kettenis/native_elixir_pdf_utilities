@@ -9,6 +9,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewport do
   alias NativeElixirPdfUtilities.HtmlToPdf.Layout
   alias NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage
   alias NativeElixirPdfUtilities.HtmlToPdf.ResourceContext
+  alias NativeElixirPdfUtilities.HtmlToPdf.SemanticStructure
   alias NativeElixirPdfUtilities.HtmlToPdf.ScrollbarPainter
   alias NativeElixirPdfUtilities.HtmlToPdf.Style
   alias NativeElixirPdfUtilities.Validators.EmbeddedViewportValidator
@@ -349,6 +350,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewport do
                  media_viewport,
                  Map.get(prepared, :frame_margins)
                ),
+             tree = SemanticStructure.prepare_child(tree, prepared),
              {:ok, tree} <-
                FontFallback.resolve(tree, Keyword.get(opts, :unsupported_glyphs, :replace)) do
           {:ok,
@@ -415,6 +417,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.EmbeddedViewport do
                       height: height,
                       image: image
                     }
+                    |> SemanticStructure.paint(surface)
                   ]
               end
 

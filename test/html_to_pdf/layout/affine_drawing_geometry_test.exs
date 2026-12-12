@@ -76,6 +76,53 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AffineDrawingGeometryTest do
     end
   end
 
+  test "rotated and reflected PDF link quads preserve winding and the exact hit region", %{
+    group: group
+  } do
+    rotation = {0.6, 0.8, -0.8, 0.6, 40, 20}
+    reflection = {-0.6, -0.8, -0.8, 0.6, 52, 36}
+
+    for family <- [1, 2], matrix <- [rotation, reflection] do
+      page = %{size: {100, 100}, boxes: [%{group | transform: matrix}]}
+      assert {:ok, pdf} = PdfWriter.render([page], pdf_version: family)
+      assert {:ok, document} = Reader.read(pdf)
+
+      [annotation] =
+        for %{value: %{"Subtype" => {:name, "Link"}} = value} <- Map.values(document.objects),
+            do: value
+
+      assert annotation["Rect"] == [24, 20, 52, 48]
+      assert annotation["A"]["URI"] == {:string, "https://example.com/affine"}
+
+      quads =
+        annotation["QuadPoints"]
+        |> Enum.chunk_every(8)
+        |> Enum.map(fn [x1, y1, x2, y2, x3, y3, x4, y4] ->
+          [{x1, y1}, {x2, y2}, {x3, y3}, {x4, y4}]
+        end)
+
+      assert Enum.any?(quads, &DrawingGeometry.clip_contains?({:polygon, &1}, 38, 33))
+      refute Enum.any?(quads, &DrawingGeometry.clip_contains?({:polygon, &1}, 25, 21))
+
+      areas =
+        for quad <- quads do
+          assert length(Enum.uniq(quad)) == 4
+          assert Enum.all?(quad, fn {x, y} -> x >= 24 and x <= 52 and y >= 20 and y <= 48 end)
+          edges = Enum.zip(quad, tl(quad) ++ [hd(quad)])
+          [{first, second} | _] = edges
+
+          assert elem(first, 1) + elem(second, 1) ==
+                   Enum.min(Enum.map(edges, fn {{_, y}, {_, v}} -> y + v end))
+
+          area = Enum.reduce(edges, 0.0, fn {{x, y}, {u, v}}, sum -> sum + x * v - u * y end) / 2
+          assert area > 0
+          area
+        end
+
+      assert_in_delta Enum.sum(areas), 400, 0.001
+    end
+  end
+
   test "nested rotated clips restrict a sheared image link to its parallelogram", %{
     group: group
   } do
@@ -95,7 +142,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AffineDrawingGeometryTest do
       annotation["QuadPoints"]
       |> Enum.chunk_every(8)
       |> Enum.map(fn [x1, y1, x2, y2, x3, y3, x4, y4] ->
-        [{x1, y1}, {x2, y2}, {x4, y4}, {x3, y3}]
+        [{x1, y1}, {x2, y2}, {x3, y3}, {x4, y4}]
       end)
 
     refute Enum.any?(quads, &DrawingGeometry.clip_contains?({:polygon, &1}, 11, 29))
@@ -174,7 +221,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AffineDrawingGeometryTest do
       annotation["QuadPoints"]
       |> Enum.chunk_every(8)
       |> Enum.map(fn [x1, y1, x2, y2, x3, y3, x4, y4] ->
-        [{x1, y1}, {x2, y2}, {x4, y4}, {x3, y3}]
+        [{x1, y1}, {x2, y2}, {x3, y3}, {x4, y4}]
       end)
 
     refute Enum.any?(quads, &DrawingGeometry.clip_contains?({:polygon, &1}, 21, 49))
@@ -287,7 +334,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.AffineDrawingGeometryTest do
       annotation["QuadPoints"]
       |> Enum.chunk_every(8)
       |> Enum.map(fn [x1, y1, x2, y2, x3, y3, x4, y4] ->
-        [{x1, y1}, {x2, y2}, {x4, y4}, {x3, y3}]
+        [{x1, y1}, {x2, y2}, {x3, y3}, {x4, y4}]
       end)
 
     refute Enum.any?(quads, &DrawingGeometry.clip_contains?({:polygon, &1}, 23, 22))

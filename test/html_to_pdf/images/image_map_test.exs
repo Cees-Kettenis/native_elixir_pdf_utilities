@@ -5,6 +5,7 @@ Code.require_file(Paths.support("png_fixture.ex"))
 defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageMapTest do
   use ExUnit.Case, async: true
   alias NativeElixirPdfUtilities.HtmlToPdf
+  alias NativeElixirPdfUtilities.Pdf.Reader
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     ResourceContext,
@@ -136,6 +137,77 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageMapTest do
       assert ImageMapValidator.lookup(pages, 1, 3.75, 96.25) ==
                {:ok, {:uri, "https://example.com/rect"}}
     end)
+  end
+
+  test "tagged map links retain each placement's area names, geometry and destinations" do
+    uri = "https://example.org/reports"
+    image = fn alt -> "<img src='#{@image}' width=80 height=40 alt='#{alt}' usemap='#nav'>" end
+
+    html = """
+    <map name=nav>
+      <area coords="8,8,16,16">
+      <area coords="0,0,32,40" href="#{uri}" alt="Reports">
+      <area coords="32,0,52,40" href="#{uri}" alt="More reports">
+      <area shape=default href="#summary" alt="Summary">
+      <area shape=default href="#unused" alt="Fully covered">
+    </map>
+    <p>Before #{image.("Report index")} between #{image.("")} after</p>
+    <p id=summary>Summary</p><p id=unused>Other</p>
+    """
+
+    for target <- [1, 2] do
+      assert {:ok, ordinary} = HtmlToPdf.render(html, pdf_version: target)
+      assert {:ok, tagged} = HtmlToPdf.render(html, tagged: true, lang: "en", pdf_version: target)
+
+      assert {:ok, %{document: doc, catalog: catalog, pages: [page]}} =
+               Reader.read_validated(tagged)
+
+      assert {:ok, %{document: plain_doc, pages: [plain_page]}} = Reader.read_validated(ordinary)
+      assert {:ok, root} = Reader.dictionary(doc, catalog["StructTreeRoot"])
+      assert {:ok, tree} = Reader.dictionary(doc, root["ParentTree"])
+      parents = tree["Nums"] |> Enum.chunk_every(2) |> Map.new(fn [key, ref] -> {key, ref} end)
+      refs = page.dictionary["Annots"]
+      plain_refs = plain_page.dictionary["Annots"]
+      assert length(refs) == 6 and length(plain_refs) == 6
+      page_ref = {:ref, page.ref}
+      labels = ["Reports", "More reports", "Summary"]
+
+      owners =
+        Enum.zip([refs, plain_refs, labels ++ labels])
+        |> Enum.map(fn {ref, plain_ref, label} ->
+          assert {:ok, link} = Reader.dictionary(doc, ref)
+          assert {:ok, plain} = Reader.dictionary(plain_doc, plain_ref)
+          assert link["Rect"] == plain["Rect"]
+          assert link["QuadPoints"] == plain["QuadPoints"] and length(link["QuadPoints"]) >= 8
+
+          if label == "Summary" do
+            assert [^page_ref, {:name, "XYZ"} | coords] = link["Dest"]
+            assert plain["Dest"] == [{:ref, plain_page.ref}, {:name, "XYZ"} | coords]
+          else
+            assert %{"S" => {:name, "URI"}, "URI" => {:string, ^uri}} = link["A"]
+            assert link["A"] == plain["A"]
+          end
+
+          assert {:string, ^label} = link["Contents"]
+          owner = Map.fetch!(parents, link["StructParent"])
+
+          assert {:ok,
+                  %{
+                    "S" => {:name, "Link"},
+                    "Alt" => {:string, ^label},
+                    "K" => [%{"Type" => {:name, "OBJR"}, "Obj" => ^ref, "Pg" => ^page_ref}]
+                  }} =
+                   Reader.dictionary(doc, owner)
+
+          owner
+        end)
+
+      assert length(Enum.uniq(owners)) == 6
+      assert {:ok, first_link} = Reader.dictionary(doc, hd(owners))
+      assert {:ok, paragraph} = Reader.dictionary(doc, first_link["P"])
+      assert paragraph["S"] == {:name, "P"}
+      assert Enum.filter(paragraph["K"], &(&1 in owners)) == owners
+    end
   end
 
   test "concave and self-intersecting polygons retain the even-odd interior" do

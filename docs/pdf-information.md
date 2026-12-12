@@ -1,87 +1,76 @@
 # PDF information and metadata
 
-Use `NativeElixirPdfUtilities.Info` to read metadata, count pages, check page
-sizes, or update a document's title and other information.
+Use `Info` to read a PDF's metadata, version and page sizes, or to change
+fields such as its title and author.
 
 ```elixir
 alias NativeElixirPdfUtilities.Info
 
-{:ok, pdf} = File.read("report.pdf")
-{:ok, information} = Info.get(pdf)
-{:ok, page_count} = Info.page_count(pdf)
+pdf = File.read!("report.pdf")
+{:ok, metadata} = Info.get(pdf)
+{:ok, version} = Info.version(pdf)
 ```
+
+`Info.version/1` returns a string such as `"1.7"`. A valid higher version in
+the document catalog takes precedence over the file header.
+[PDF version support](pdf-validation.md#pdf-version-support)
 
 ## Read metadata
 
-`Info.get/1` returns a map with these keys. Missing fields are `nil`.
+`Info.get/1` returns a map. Missing fields are `nil`.
 
-| Keys | Returned value |
+| Fields | Value |
 | --- | --- |
-| `:title`, `:author`, `:subject`, `:keywords`, `:producer` | String or `nil` |
-| `:creation_date`, `:modification_date` | `NaiveDateTime` or `nil` |
+| `:title`, `:author`, `:subject`, `:keywords`, `:producer` | String |
+| `:creation_date`, `:modification_date` | `NaiveDateTime` using the time recorded in the PDF |
 
-Dates retain the document's wall-clock time. A timezone suffix is validated,
-but the returned date is not converted to UTC. XMP metadata is not read.
+PDFs can store metadata in an Info dictionary and in an XML packet called XMP.
+PDF 1.x reads the dictionary first. PDF 2.0 reads XMP first. Both use the other
+store for missing fields. An empty string counts as a value. Pass
+`source: :info` to read only the dictionary, as in v1.2, or
+`source: :prefer_xmp` to read XMP first for any version.
 
 ## Updating information
 
 ```elixir
-{:ok, updated_pdf} =
-  Info.put(pdf,
-    title: "Monthly statement",
-    author: "Finance team",
-    keywords: ["statement", "monthly"],
-    modification_date: DateTime.utc_now()
-  )
-
-File.write!("updated.pdf", updated_pdf)
+{:ok, updated} = Info.put(pdf, title: "Monthly statement", author: "Finance team")
+File.write!("updated.pdf", updated)
 ```
 
-Pass a map or keyword list using the fields above. Omitted fields stay
-unchanged; `nil` removes a field. Keywords accept a string or a list of strings.
-Text must be valid UTF-8. Dates accept `Date`, `NaiveDateTime`, `DateTime`,
-ISO 8601 strings, or valid PDF date strings. Dates must fit the supported PDF
-representation with a four-digit year from 0000 to 9999. Negative years return
-a diagnostic before any metadata is written.
+Pass a map or keyword list. Omit fields to keep their values or pass `nil` to
+remove them where permitted. Keywords accept a string or a list of strings.
+Dates accept Elixir date and datetime values, ISO 8601 strings, and PDF date
+strings. Text must be valid UTF-8. See `NativeElixirPdfUtilities.Info.put/3`
+for the accepted date types.
 
-The update preserves page content and unrelated information. It appends a
-revision, so old metadata remains in the file's earlier bytes. This is not
-secure deletion and may affect existing signatures. XMP is not updated.
-An empty patch returns the original binary.
+The edit appends a revision, so earlier metadata remains in the file. PDF
+1.7 updates existing metadata stores or creates an Info dictionary if
+needed. PDF 2.0 moves edited descriptive fields into XMP and synchronizes
+dates in the Info dictionary where required.
+
+Edits keep PDF 2.0 inputs at 2.0 and otherwise default to 1.7. Pass
+`pdf_version: 1` for 1.7 or `pdf_version: 2` for 2.0. A revision can raise
+the version or keep it. An empty patch returns the original bytes when you
+omit the target. An explicit target can still append a revision to upgrade
+the version or supply missing PDF 2.0 file identifiers.
+[PDF version support](pdf-validation.md#pdf-version-support) · [Signed documents](pdf-reader.md#edit-a-signed-pdf)
 
 ## Page count and geometry
 
 ```elixir
 {:ok, count} = Info.page_count(pdf)
 {:ok, pages} = Info.page_sizes(pdf)
-
-Enum.each(pages, fn page ->
-  IO.inspect({page.page_number, page.width, page.height, page.rotation})
-end)
 ```
 
-Each size entry contains:
-
-| Field | Meaning |
-| --- | --- |
-| `:page_number` | One-based page number |
-| `:width`, `:height` | MediaBox dimensions after rotation and UserUnit scaling |
-| `:unit` | Always `:point`, or 1/72 inch |
-| `:rotation` | `0`, `90`, `180`, or `270` degrees |
-| `:media_box` | `%{left: ..., bottom: ..., right: ..., top: ...}` before UserUnit scaling |
-
-Dimensions use the MediaBox, not the visible CropBox. For placing stamps, see
-[stamp coordinates](pdf-stamping.md#coordinates-and-page-geometry).
+Each entry has a one-based `:page_number`, `:width` and `:height` in PDF points
+(1/72 inch), `:unit` set to `:point`, and `:rotation` in degrees. The dimensions
+come from the full page box (MediaBox) and include rotation and scaling.
+`:media_box` gives the original left, bottom, right and top coordinates.
+[Stamp coordinates](pdf-stamping.md#coordinates-and-page-geometry)
 
 ## Encryption status
 
-```elixir
-{:ok, encrypted?} = Info.encrypted?(pdf)
-```
-
-This checks encryption without decrypting the document. Other information
-operations require an unencrypted PDF.
-
-Failures return the shared [diagnostic tuple](diagnostics.md). See
-[PDF input support](pdf-reader.md#supported-inputs) and
-[metadata limits](resource-limits.md#shared-processing-budgets) for restrictions.
+`Info.encrypted?(pdf)` checks whether the file declares encryption and works
+without a password. Pass `password:` to open a protected PDF for other
+`Info` calls. Updating metadata requires permission to modify the file.
+[Document protection](pdf-reader.md#document-protection) · [Diagnostics](diagnostics.md) · [Resource limits](resource-limits.md#shared-processing-budgets)
