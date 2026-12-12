@@ -420,51 +420,7 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
       |> Enum.reduce({[], next}, fn {{page_id, page_gen}, placements}, {objects, id} ->
         first = hd(placements)
 
-        {resources, invocations, _next_name} =
-          placements
-          |> Enum.reject(&is_nil(&1.stream))
-          |> Enum.reduce({first.resources, [], 1}, fn placement,
-                                                      {resources, commands, next_name} ->
-            xobjects = resources["XObject"]
-
-            {name, index} =
-              Stream.iterate(next_name, &(&1 + 1))
-              |> Enum.find_value(fn index ->
-                name = "NEPUForm#{index}"
-
-                unless Map.has_key?(xobjects, name) or
-                         (placement.layer != nil and Map.has_key?(resources["Properties"], name)),
-                       do: {name, index}
-              end)
-
-            resources =
-              Map.put(resources, "XObject", Map.put(xobjects, name, {:ref, placement.stream}))
-
-            matrix =
-              Enum.map(placement.matrix, fn number ->
-                {:ok, encoded} = InfoCodec.serialize_value(number)
-                encoded
-              end)
-              |> Enum.intersperse(" ")
-
-            paint = ["q ", matrix, " cm /", name, " Do Q\n"]
-
-            paint =
-              case Map.fetch(structure.marks, placement.widget.ref) do
-                {:ok, mcid} ->
-                  ["/Form <</MCID ", Integer.to_string(mcid), ">> BDC\n", paint, "EMC\n"]
-
-                :error ->
-                  paint
-              end
-
-            if placement.layer do
-              resources = put_in(resources, ["Properties", name], placement.layer)
-              {resources, [commands, "/OC /", name, " BDC\n", paint, "EMC\n"], index + 1}
-            else
-              {resources, [commands, paint], index + 1}
-            end
-          end)
+        {resources, invocations} = widget_artwork(placements, structure.marks)
 
         annots = Enum.reject(first.annots, &MapSet.member?(removed, &1))
 
@@ -505,6 +461,59 @@ defmodule NativeElixirPdfUtilities.Pdf.FormWriter do
         target
       )
     end
+  end
+
+  @doc false
+  @spec widget_artwork([map()], map()) :: {map(), iodata()}
+  def widget_artwork(placements, marks) do
+    first = hd(placements)
+
+    {resources, invocations, _next_name} =
+      placements
+      |> Enum.reject(&is_nil(&1.stream))
+      |> Enum.reduce({first.resources, [], 1}, fn placement, {resources, commands, next_name} ->
+        xobjects = resources["XObject"]
+
+        {name, index} =
+          Stream.iterate(next_name, &(&1 + 1))
+          |> Enum.find_value(fn index ->
+            name = "NEPUForm#{index}"
+
+            unless Map.has_key?(xobjects, name) or
+                     (placement.layer != nil and Map.has_key?(resources["Properties"], name)),
+                   do: {name, index}
+          end)
+
+        resources =
+          Map.put(resources, "XObject", Map.put(xobjects, name, {:ref, placement.stream}))
+
+        matrix =
+          Enum.map(placement.matrix, fn number ->
+            {:ok, encoded} = InfoCodec.serialize_value(number)
+            encoded
+          end)
+          |> Enum.intersperse(" ")
+
+        paint = ["q ", matrix, " cm /", name, " Do Q\n"]
+
+        paint =
+          case Map.fetch(marks, placement.widget.ref) do
+            {:ok, mcid} ->
+              ["/Form <</MCID ", Integer.to_string(mcid), ">> BDC\n", paint, "EMC\n"]
+
+            :error ->
+              paint
+          end
+
+        if placement.layer do
+          resources = put_in(resources, ["Properties", name], placement.layer)
+          {resources, [commands, "/OC /", name, " BDC\n", paint, "EMC\n"], index + 1}
+        else
+          {resources, [commands, paint], index + 1}
+        end
+      end)
+
+    {resources, invocations}
   end
 
   @doc false

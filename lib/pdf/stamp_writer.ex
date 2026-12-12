@@ -128,7 +128,9 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
       matrix = placement.matrix
 
       tag = Map.get(tags, placement.target.ref, %{})
-      paint = invocation_stream(matrix, xobject_name, graphics_state_name)
+
+      paint =
+        invocation_stream(matrix, xobject_name, graphics_state_name || placement[:graphics_state])
 
       invocation =
         case tag[:opening] do
@@ -136,15 +138,20 @@ defmodule NativeElixirPdfUtilities.Pdf.StampWriter do
           opening -> "\nQ\n" <> opening <> "\n" <> paint <> "\nEMC"
         end
 
+      save = {:ref, {save_state_id, 0}}
+      invoke = {:ref, {invocation_id, 0}}
+
+      contents =
+        case placement[:transform] do
+          {:background, _} -> [save, invoke | placement.target.contents]
+          _ -> [save | placement.target.contents] ++ [invoke]
+        end
+
       page_dictionary =
         placement.target.dictionary
         |> Map.merge(Map.get(tag, :page, %{}))
         |> Map.put("Resources", resources)
-        |> Map.put(
-          "Contents",
-          [{:ref, {save_state_id, 0}} | placement.target.contents] ++
-            [{:ref, {invocation_id, 0}}]
-        )
+        |> Map.put("Contents", contents)
 
       {page_object, page_generation} = placement.target.ref
 

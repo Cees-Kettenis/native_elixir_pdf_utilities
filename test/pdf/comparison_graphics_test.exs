@@ -1,7 +1,9 @@
 defmodule NativeElixirPdfUtilities.Compare.GraphicsTest do
   use ExUnit.Case, async: true
 
+  alias NativeElixirPdfUtilities.Compare
   alias NativeElixirPdfUtilities.Compare.Graphics
+  alias NativeElixirPdfUtilities.Pdf.IncrementalWriter
 
   @opts %{position_tolerance: 0.5, compare_images: true, compare_layout: true}
   @pair %{original: 1, revised: 2, action: :moved}
@@ -135,6 +137,51 @@ defmodule NativeElixirPdfUtilities.Compare.GraphicsTest do
       other = %{@logo | key: <<61>>, rect: [left, 20, 80, 45], paint_index: 1}
       assert [] = changes([@logo, other], [%{other | paint_index: 0}, %{@logo | paint_index: 1}])
     end
+  end
+
+  test "repainting a white rectangle over previously visible text changes the layout" do
+    text = "BT /F 12 Tf 10 40 Td (Total due) Tj ET\n"
+    cover = "q 1 g 0 30 95 30 re f Q\n"
+    visible = document(cover <> text)
+    hidden = document(text <> cover)
+
+    for {original, revised} <- [{visible, hidden}, {hidden, visible}] do
+      assert {:ok, %{changes: [%{type: :layout, subject: :paint_order}]}} =
+               Compare.compare(original, revised)
+
+      assert {:ok, %{changes: []}} = Compare.compare(original, revised, mode: :content)
+    end
+
+    split = document("BT /F 12 Tf 10 40 Td [(Total ) (due)] TJ ET\n" <> cover)
+    assert {:ok, %{changes: []}} = Compare.compare(hidden, split)
+
+    extra = document("BT /F 12 Tf 10 80 Td (Bill) Tj ET\n" <> text <> cover)
+    assert {:ok, %{summary: %{layout_changes: 0}}} = Compare.compare(hidden, extra)
+  end
+
+  defp document(content) do
+    font = %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}
+
+    page = %{
+      "Type" => {:name, "Page"},
+      "Parent" => {:ref, {2, 0}},
+      "MediaBox" => [0, 0, 100, 100],
+      "Resources" => %{"Font" => %{"F" => font}},
+      "Contents" => {:ref, {4, 0}}
+    }
+
+    catalog = %{"Type" => {:name, "Catalog"}, "Pages" => {:ref, {2, 0}}}
+    pages = %{"Type" => {:name, "Pages"}, "Kids" => [{:ref, {3, 0}}], "Count" => 1}
+
+    assert {:ok, pdf} =
+             IncrementalWriter.write_document("%PDF-1.7\n", %{"Root" => {:ref, {1, 0}}}, [
+               {1, 0, {:value, catalog}},
+               {2, 0, {:value, pages}},
+               {3, 0, {:value, page}},
+               {4, 0, {:stream, %{}, content}}
+             ])
+
+    pdf
   end
 
   defp changes(original, revised, options \\ @opts) do
