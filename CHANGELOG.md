@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 - 2026-12-14
+## 1.3.0 - 2026-12-12
 
 ### PDF versions and metadata
 
