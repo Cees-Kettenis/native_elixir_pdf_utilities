@@ -8,6 +8,7 @@ defmodule ManualWeb.Router do
   alias ManualWeb.OpenApi
   alias ManualWeb.Page
   alias ManualWeb.Validator
+  alias NativeElixirPdfUtilities.Compare
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.HtmlToPdf
   alias NativeElixirPdfUtilities.Info
@@ -314,6 +315,22 @@ defmodule ManualWeb.Router do
          {:ok, disposition} <- Validator.disposition(conn.params["disposition"]),
          {:ok, updated} <- Outlines.put(pdf, outlines) do
       send_pdf(conn, updated, "updated-outlines.pdf", disposition)
+    else
+      {:error, _} = operation_error -> send_error(conn, operation_error)
+    end
+  end
+
+  post "/compare" do
+    with {:ok, output, options} <- Validator.comparison_options(conn.params),
+         {:ok, disposition} <- Validator.disposition(conn.params["disposition"]),
+         {:ok, original} <- Validator.read_pdf(conn.params["original"], :compare),
+         {:ok, revised} <- Validator.read_pdf(conn.params["revised"], :compare),
+         compare = if(output == :report, do: &Compare.compare/3, else: &Compare.visual/3),
+         {:ok, result} <- compare.(original, revised, options) do
+      case output do
+        :report -> send_html(conn, 200, Page.comparison_result(result))
+        :pdf -> send_pdf(conn, result, "comparison.pdf", disposition)
+      end
     else
       {:error, _} = operation_error -> send_error(conn, operation_error)
     end

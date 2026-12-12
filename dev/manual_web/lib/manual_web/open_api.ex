@@ -334,6 +334,44 @@ defmodule ManualWeb.OpenApi do
               "application/pdf"
             )
         },
+        "/compare" => %{
+          "post" =>
+            upload_operation(
+              "Compare two PDFs and return a formatted JSON report or a review PDF",
+              %{
+                "original" => %{"type" => "string", "format" => "binary"},
+                "revised" => %{"type" => "string", "format" => "binary"},
+                "original_password" => %{"type" => "string", "format" => "password"},
+                "revised_password" => %{"type" => "string", "format" => "password"},
+                "mode" => %{
+                  "type" => "string",
+                  "enum" => ["strict", "content", "visual"],
+                  "default" => "strict"
+                },
+                "output" => %{
+                  "type" => "string",
+                  "enum" => ["report", "side_by_side", "tracked_changes", "overlay"],
+                  "default" => "report"
+                },
+                "pages" => %{"type" => "string", "enum" => ["all", "changed"], "default" => "all"},
+                "summary" => %{
+                  "type" => "string",
+                  "enum" => ["true", "false"],
+                  "default" => "true"
+                },
+                "disposition" => disposition_schema()
+              },
+              ["original", "revised"],
+              "text/html"
+            )
+            |> put_in(["responses", "200", "content", "application/pdf"], %{
+              "schema" => %{"type" => "string", "format" => "binary"}
+            })
+            |> put_in(["responses", "422"], %{
+              "description" => "Invalid upload, comparison options or input document",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
+        },
         "/text" => %{
           "post" =>
             upload_operation(

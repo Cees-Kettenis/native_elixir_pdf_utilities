@@ -63,6 +63,7 @@ defmodule ManualWeb.RouterTest do
     assert response.resp_body =~ "SVG to PNG"
     assert response.resp_body =~ "action=\"/svg-to-png\""
     assert response.resp_body =~ "PDF outlines and bookmarks"
+    assert response.resp_body =~ ~s(action="/compare")
     assert response.resp_body =~ "Extract text"
     assert response.resp_body =~ "Inspect PDF information"
     assert get_resp_header(response, "content-security-policy") != []
@@ -124,6 +125,7 @@ defmodule ManualWeb.RouterTest do
                "/forms/flatten",
                "/attachments",
                "/attachments/embed",
+               "/compare",
                "/openapi.json",
                "/stamp/overlay",
                "/stamp/page-numbers",
@@ -142,6 +144,16 @@ defmodule ManualWeb.RouterTest do
                "/transform/pick",
                "/transform/rotate"
              ])
+
+    compare = document["paths"]["/compare"]["post"]
+    assert compare["responses"]["200"]["content"]["application/pdf"]
+    assert compare["responses"]["200"]["content"]["text/html"]
+    assert compare["responses"]["422"]["content"]["text/html"]
+    schema = compare["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert schema["required"] == ["original", "revised"]
+
+    assert schema["properties"]["output"]["enum"] ==
+             ~w(report side_by_side tracked_changes overlay)
 
     svg = document["paths"]["/svg-to-png"]["post"]
     assert svg["responses"]["200"]["content"]["image/png"]
@@ -528,6 +540,67 @@ defmodule ManualWeb.RouterTest do
 
     assert details.title == "Details"
     assert details.view == :fit_b
+  end
+
+  test "compares independently protected documents and escapes the JSON report" do
+    params =
+      for {side, text} <- [{"original", "First"}, {"revised", "&lt;Second&gt;"}], into: %{} do
+        {:ok, pdf} =
+          HtmlToPdf.render(text, encryption: [owner_password: "secret-#{side}", permissions: []])
+
+        {side, upload(pdf, "#{side}.pdf")}
+      end
+
+    assert %{status: 422} = post("/compare", params)
+    options = %{"original_password" => "secret-original", "revised_password" => "secret-revised"}
+    response = post("/compare", Map.merge(params, options))
+    assert response.status == 200
+    assert response.resp_body =~ "PDF comparison"
+    assert response.resp_body =~ "&quot;changed?&quot;: true"
+    assert response.resp_body =~ "&quot;mode&quot;: &quot;strict&quot;"
+    assert response.resp_body =~ "First"
+    assert response.resp_body =~ "&lt;Second&gt;"
+    refute response.resp_body =~ "secret-"
+  end
+
+  test "keeps report details readable when PDF names contain non-UTF-8 bytes" do
+    body = ManualWeb.Page.comparison_result(%{font: <<255>>, text: "<script>sample</script>"})
+    assert body =~ "JSON unavailable"
+    assert body =~ "&lt;&lt;255&gt;&gt;"
+    assert body =~ "&lt;script&gt;sample&lt;/script&gt;"
+    refute body =~ "<script>"
+  end
+
+  test "renders the requested comparison presentation and validates inputs" do
+    params = %{
+      "original" => upload(rendered_pdf("First"), "before.pdf"),
+      "revised" => upload(rendered_pdf("Second"), "after.pdf"),
+      "pages" => "changed",
+      "summary" => "false",
+      "disposition" => "attachment"
+    }
+
+    for {mode, output, title} <- [
+          {"strict", "side_by_side", "Side by side"},
+          {"content", "tracked_changes", "Tracked changes"},
+          {"visual", "overlay", "Overlay"}
+        ] do
+      response = post("/compare", Map.merge(params, %{"mode" => mode, "output" => output}))
+      assert response.status == 200
+
+      assert get_resp_header(response, "content-disposition") == [
+               ~s(attachment; filename="comparison.pdf")
+             ]
+
+      assert pdf_page_count(response.resp_body) == 1
+      assert {:ok, text} = Text.extract(response.resp_body)
+      assert text =~ title
+    end
+
+    for key <- ~w(original revised mode output pages summary disposition) do
+      assert %{status: 422, resp_body: body} = post("/compare", Map.put(params, key, "unknown"))
+      assert body =~ ":invalid_input"
+    end
   end
 
   test "extracts plain text and positioned spans" do

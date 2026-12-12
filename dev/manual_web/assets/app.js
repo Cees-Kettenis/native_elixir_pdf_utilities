@@ -1,16 +1,16 @@
 import {
   createIcons, createElement, Menu, X, Moon, Sun, BookOpen, ArrowUpRight, CodeXml,
   Image, Combine, Scissors, RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark,
-  FilePenLine, TextSearch, Info, Braces, FileJson, LayoutTemplate, ChevronDown,
+  FilePenLine, FileDiff, TextSearch, Info, Braces, FileJson, LayoutTemplate, ChevronDown,
   SlidersHorizontal, Download, Upload, Copy, RotateCcw, Play, Eye, Minus, Plus,
   Maximize, Minimize, ChevronLeft, ChevronRight, ExternalLink, FileText, Settings2,
 } from "lucide";
 import { examples, createEditor } from "./editor.js";
-import { filePicker } from "./files.js";
+import { filePicker, sampleQuotes } from "./files.js";
 import { clearPreview, preview, placeholder, message, status } from "./preview.js";
 
 const icons = { Menu, X, Moon, BookOpen, ArrowUpRight, CodeXml, Image, Combine, Scissors,
-  RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark, FilePenLine, TextSearch, Info,
+  RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark, FilePenLine, FileDiff, TextSearch, Info,
   Braces, FileJson, LayoutTemplate, ChevronDown, SlidersHorizontal, Download, Upload,
   Copy, RotateCcw, Play, Eye, Minus, Plus, Maximize, ChevronLeft, ChevronRight, ExternalLink };
 createIcons({ icons, nameAttr: "data-icon", attrs: { "aria-hidden": "true" } });
@@ -116,11 +116,32 @@ function changed() {
     status(auto ? "Updating" : "Edited");
     if (auto) timer = setTimeout(run, 500);
   } else {
-    const file = form.elements.pdf?.files[0] ?? form.elements["pdfs[]"]?.files[0];
+    if (tool.id === "compare") {
+      $(".download").hidden = form.elements.output.value === "report";
+      $("#compare .sample").hidden = Boolean(form.elements.original.files.length || form.elements.revised.files.length);
+    }
+    const file = form.elements.pdf?.files[0] ?? form.elements["pdfs[]"]?.files[0] ?? form.elements.original?.files[0];
     if (file) preview(file, "original.pdf", false, true);
     else placeholder(createElement(FileText), "Run the tool to see your result here");
   }
 }
+
+$("#compare .sample").onclick = async event => {
+  invalidate();
+  const button = event.currentTarget;
+  const controller = new AbortController();
+  request = controller;
+  button.disabled = true;
+  button.textContent = "Preparing quotes…";
+  try {
+    await sampleQuotes(form, controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) notify(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Try sample quotes";
+  }
+};
 
 async function run() {
   invalidate();
@@ -187,6 +208,7 @@ $(".upload").onclick = () => form.querySelector("input[type=file]").click();
 $(".reset").onclick = () => {
   if (source && source.value !== examples[example] && !confirm("Discard changes to this example?")) return;
   form.reset();
+  for (const details of form.querySelectorAll("details")) details.open = false;
   if (source) {
     drafts.delete(example);
     loadExample();

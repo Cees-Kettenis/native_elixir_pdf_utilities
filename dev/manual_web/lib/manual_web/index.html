@@ -37,6 +37,7 @@
   <a href="#outlines"><i data-icon="Bookmark"></i>Bookmarks</a>
   <a href="#metadata"><i data-icon="FilePenLine"></i>Edit metadata</a>
   <h2>Inspect</h2>
+  <a href="#compare"><i data-icon="FileDiff"></i>Compare PDFs</a>
   <a href="#text"><i data-icon="TextSearch"></i>Extract text</a>
   <a href="#info"><i data-icon="Info"></i>PDF information</a>
   <a href="#tokenize"><i data-icon="Braces"></i>Tokenizer</a>
@@ -439,6 +440,62 @@
             </select>
           </label>
           <button type="submit">Apply metadata</button>
+        </form>
+      </section>
+      <section id="compare">
+        <h2>Compare PDFs</h2>
+        <form action="/compare" method="post" enctype="multipart/form-data" target="_blank">
+          <div class="fields">
+            <label>Original PDF <input type="file" name="original" accept="application/pdf,.pdf" required></label>
+            <label>Revised PDF <input type="file" name="revised" accept="application/pdf,.pdf" required></label>
+          </div>
+          <button type="button" class="sample enhanced">Try sample quotes</button>
+          <div class="fields">
+            <label>Comparison mode
+              <select name="mode">
+                <option value="strict">Strict</option>
+                <option value="content">Content</option>
+                <option value="visual">Visual</option>
+              </select>
+            </label>
+            <label>Output
+              <select name="output">
+                <option value="side_by_side">Side by side</option>
+                <option value="tracked_changes">Tracked changes</option>
+                <option value="overlay">Overlay</option>
+                <option value="report">JSON report</option>
+              </select>
+            </label>
+          </div>
+          <div class="fields review-options">
+            <label>Review pages
+              <select name="pages">
+                <option value="all">All pages</option>
+                <option value="changed">Changed pages only</option>
+              </select>
+            </label>
+            <label>Summary
+              <select name="summary">
+                <option value="true">Include summary</option>
+                <option value="false">Skip summary</option>
+              </select>
+            </label>
+            <label class="disposition">Response
+              <select name="disposition">
+                <option value="inline">Open in browser</option>
+                <option value="attachment">Download</option>
+              </select>
+            </label>
+          </div>
+          <details>
+            <summary>PDF passwords</summary>
+            <div class="fields">
+              <label>Original password <input type="password" name="original_password" autocomplete="off"></label>
+              <label>Revised password <input type="password" name="revised_password" autocomplete="off"></label>
+            </div>
+            <p>The review PDF is unencrypted.</p>
+          </details>
+          <button type="submit">Compare PDFs</button>
         </form>
       </section>
       <section id="text">

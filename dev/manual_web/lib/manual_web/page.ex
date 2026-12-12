@@ -28,6 +28,15 @@ defmodule ManualWeb.Page do
     result(title, ["<pre>", escape(json), "</pre>"])
   end
 
+  @doc "Preserves comparison data as an Elixir term when PDF names contain non-UTF-8 bytes."
+  @spec comparison_result(map()) :: binary()
+  def comparison_result(report) do
+    case Jason.encode(report, pretty: true) do
+      {:ok, json} -> text_result("PDF comparison", json)
+      {:error, _} -> term_result("PDF comparison · Elixir data (JSON unavailable)", report)
+    end
+  end
+
   @doc "Returns outlines as JSON accepted by the exact outline forms."
   @spec outline_result(String.t(), [map()]) :: binary()
   def outline_result(title, outlines) do
