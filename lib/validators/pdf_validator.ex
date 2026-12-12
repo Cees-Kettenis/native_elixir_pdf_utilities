@@ -583,6 +583,8 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           required(:catalog_ref) => ref() | nil,
           required(:page_tree_ref) => ref(),
           required(:pages) => [page_context()],
+          optional(:comparison_sizes) => %{pos_integer() => map()},
+          optional(:widget_artwork) => %{pos_integer() => {map(), iodata()}},
           optional(:protection) => map(),
           optional(:approval_edit) => :metadata | :outlines | :stamp,
           optional(:approval_fields) => %{optional({:ref, ref()}) => {:ref, ref()}},
@@ -1515,18 +1517,24 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
           {:ok, stream_context()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_decoded_stream(document, value, opts \\ []) do
     with_reference_resolution(opts, fn opts ->
-      with {:ok, stream_context} <- validate_stream(document, value, opts),
-           {:ok, filter_value} <-
-             resolve(document, Map.get(stream_context.dictionary, "Filter"), opts),
-           {:ok, parameter_value} <-
-             resolve(document, Map.get(stream_context.dictionary, "DecodeParms"), opts),
-           {:ok, filters} <- filter_names(filter_value, opts),
-           {:ok, parameters} <-
-             filter_parameters(document, parameter_value, length(filters), opts),
-           {:ok, filters} <- prepare_filters(Enum.zip(filters, parameters), opts) do
-        {:ok, Map.put(stream_context, :filters, filters)}
+      with {:ok, stream_context} <- validate_stream(document, value, opts) do
+        prepare_stream_filters(document, stream_context, opts)
       end
     end)
+  end
+
+  @doc false
+  @spec prepare_stream_filters(document(), stream_context(), [diagnostic_option()]) ::
+          {:ok, stream_context()} | {:error, Diagnostics.detailed_error()}
+  def prepare_stream_filters(document, stream_context, opts) do
+    with {:ok, filter_value} <- resolve(document, stream_context.dictionary["Filter"], opts),
+         {:ok, parameter_value} <-
+           resolve(document, stream_context.dictionary["DecodeParms"], opts),
+         {:ok, filters} <- filter_names(filter_value, opts),
+         {:ok, parameters} <- filter_parameters(document, parameter_value, length(filters), opts),
+         {:ok, filters} <- prepare_filters(Enum.zip(filters, parameters), opts) do
+      {:ok, Map.put(stream_context, :filters, filters)}
+    end
   end
 
   @doc false

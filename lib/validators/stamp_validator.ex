@@ -443,7 +443,10 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     end
   end
 
-  defp prepare_page(document, page, page_number) do
+  @doc false
+  @spec prepare_page(map(), map(), pos_integer()) ::
+          {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_page(document, page, page_number) do
     crop_value = page.crop_box || page.media_box
 
     with {:ok, [media_left, media_bottom, media_right, media_top]} <-
@@ -484,7 +487,10 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
            dictionary: page.dictionary,
            resources: resources,
            contents: contents,
+           media_box: [media_left, media_bottom, media_right, media_top],
            crop_box: crop_box,
+           rotation: rotation,
+           user_unit: user_unit,
            width: width * 1.0,
            height: height * 1.0,
            normalization: normalization,

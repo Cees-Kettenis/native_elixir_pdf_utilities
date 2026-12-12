@@ -29,7 +29,15 @@ defmodule NativeElixirPdfUtilities.Validators.InlineImageValidator do
          {{:op, "EI"}, end_state} <- Tokenizer.next(%{tail | pos: length}) do
       width = Map.get(dictionary, "W", dictionary["Width"])
       height = Map.get(dictionary, "H", dictionary["Height"])
-      image = %{image: "inline", width: width, height: height}
+
+      image = %{
+        image: "inline",
+        width: width,
+        height: height,
+        dictionary: dictionary,
+        stream: binary_part(tail.bin, 0, length)
+      }
+
       {:ok, %{tokenizer | pos: data_start.size - tail.size + end_state.pos}, image, count + 2}
     else
       {:error, _} = error -> error

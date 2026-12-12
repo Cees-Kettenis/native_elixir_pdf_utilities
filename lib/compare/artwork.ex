@@ -1,0 +1,383 @@
+defmodule NativeElixirPdfUtilities.Compare.Artwork do
+  @moduledoc false
+
+  alias NativeElixirPdfUtilities.Compare.Geometry
+  alias NativeElixirPdfUtilities.Diagnostics
+  alias NativeElixirPdfUtilities.Pdf.Reader
+
+  alias NativeElixirPdfUtilities.Validators.{
+    ComparisonArtworkValidator,
+    PdfValidator,
+    TextValidator
+  }
+
+  @identity [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  @path_sizes %{"m" => 2, "l" => 2, "c" => 6, "v" => 4, "y" => 4, "re" => 4}
+  @color_sizes %{"g" => 1, "G" => 1, "rg" => 3, "RG" => 3, "k" => 4, "K" => 4}
+  @fill ~w(f F f* B B* b b*)
+  @stroke ~w(S s B B* b b*)
+  @non_paint ~w(BT ET Tf Tm Td TD T* TL Tc Tw Tz Ts Tj TJ ' " BMC BDC EMC MP DP BX EX)
+
+  @doc false
+  @spec extract(TextValidator.context(), [map()], map()) ::
+          {:ok, [map()]} | {:error, Diagnostics.detailed_error()}
+  def extract(prepared, pages, opts) do
+    PdfValidator.with_reader_budget(fn ->
+      Enum.zip(prepared.pages, pages)
+      |> Enum.reduce_while({:ok, [], %{}}, fn {source, page}, {:ok, results, cache} ->
+        graphics = %{
+          ctm: @identity,
+          fill: [0.0, 0.0, 0.0],
+          stroke: [0.0, 0.0, 0.0],
+          opacity: %{},
+          clip: nil,
+          line: %{"w" => 1.0, "J" => 0.0, "j" => 0.0, "M" => 10.0, "d" => {[], 0.0}},
+          font: nil,
+          mode: 0,
+          resources: source.resources,
+          scope: source.ref,
+          page_ref: source.ref,
+          page: page.number
+        }
+
+        state = %{
+          images: [],
+          vectors: [],
+          paint_index: 0,
+          text_styles: %{},
+          text_paint_indices: %{},
+          warnings: [],
+          cache: cache,
+          graphics: graphics,
+          stack: [],
+          path: []
+        }
+
+        context = %{document: prepared.document, page: page, opts: opts}
+
+        case walk(List.flatten(source.contents), state, context) do
+          {:ok, output} ->
+            result = %{
+              images: Enum.reverse(output.images),
+              vectors: Enum.reverse(output.vectors),
+              text_styles: output.text_styles,
+              text_paint_indices: output.text_paint_indices,
+              warnings: Enum.uniq(output.warnings)
+            }
+
+            {:cont, {:ok, [result | results], output.cache}}
+
+          error ->
+            {:halt, error}
+        end
+      end)
+      |> case do
+        {:ok, results, _cache} -> {:ok, Enum.reverse(results)}
+        error -> error
+      end
+    end)
+  end
+
+  defp walk(instructions, state, context) do
+    Enum.reduce_while(instructions, {:ok, state}, fn instruction, {:ok, state} ->
+      case execute(instruction, state, context) do
+        {:ok, state} -> {:cont, {:ok, state}}
+        error -> {:halt, error}
+      end
+    end)
+  rescue
+    ArithmeticError ->
+      Diagnostics.error(:content, :invalid_pdf_input, "artwork geometry exceeds numeric range",
+        source: "page #{context.page.number}"
+      )
+  end
+
+  defp execute(instruction, state, context) do
+    %{graphics: graphics} = state
+    layout? = context.opts.compare_layout
+    text? = layout? or context.opts[:mode] == :visual
+
+    case instruction do
+      %{operator: "q"} ->
+        {:ok, %{state | stack: [graphics | state.stack]}}
+
+      %{operator: "Q"} ->
+        [saved | rest] = state.stack
+        {:ok, %{state | graphics: saved, stack: rest}}
+
+      %{operator: "cm", operands: matrix} ->
+        transform(matrix, state, "cm")
+
+      %{form: %{instructions: instructions} = form} ->
+        with {:ok, transformed} <- transform(form.matrix, state, "Do"),
+             {:ok, dictionary} <- Reader.dictionary(context.document, form.source_ref) do
+          resources = Map.get(dictionary, "Resources", graphics.resources)
+
+          scope =
+            if Map.has_key?(dictionary, "Resources"), do: form.source_ref, else: graphics.scope
+
+          child = %{transformed.graphics | resources: resources, scope: scope}
+          nested = %{state | graphics: child, stack: [], path: []}
+
+          with {:ok, result} <- walk(instructions, nested, context) do
+            {:ok, %{result | graphics: graphics, stack: state.stack, path: state.path}}
+          end
+        end
+
+      %{form: %{image: _} = image} ->
+        if context.opts.compare_images, do: draw_image(image, state, context), else: {:ok, state}
+
+      %{operator: op} when is_map_key(@color_sizes, op) ->
+        with {:ok, color} <-
+               ComparisonArtworkValidator.numbers(instruction, @color_sizes[op], graphics.page) do
+          property = if op in ~w(g rg k), do: :fill, else: :stroke
+
+          color =
+            case color do
+              [gray] -> [gray, gray, gray]
+              values -> values
+            end
+
+          {:ok, %{state | graphics: Map.put(graphics, property, color)}}
+        end
+
+      %{operator: op} when layout? and op in ~w(w J j M d) ->
+        with {:ok, line} <- ComparisonArtworkValidator.line(instruction, graphics) do
+          {:ok, %{state | graphics: %{graphics | line: line}}}
+        end
+
+      %{operator: op} when is_map_key(@path_sizes, op) ->
+        with {:ok, args} <-
+               ComparisonArtworkValidator.numbers(instruction, @path_sizes[op], graphics.page) do
+          points = points(op, args, graphics.ctm)
+          {:ok, %{state | path: [{op, points} | state.path]}}
+        end
+
+      %{operator: "h"} when layout? ->
+        {:ok, %{state | path: [{"h", []} | state.path]}}
+
+      %{operator: "n"} ->
+        {:ok, %{state | path: []}}
+
+      %{operator: op} when op in ["W", "W*"] ->
+        case state.path do
+          [{"re", [{x, y}, {u, y}, {u, v}, {x, v}] = points}] when graphics.clip == nil ->
+            {:ok, %{state | graphics: %{graphics | clip: bounds(points)}}}
+
+          _ ->
+            {:ok, warn(state, :unsupported_graphics)}
+        end
+
+      %{operator: op} when op in @stroke or op in @fill ->
+        op = if op == "F", do: "f", else: op
+        if layout?, do: {:ok, paint(state, context.page, op)}, else: {:ok, %{state | path: []}}
+
+      %{operator: "Tr", operands: [mode]} ->
+        {:ok, %{state | graphics: %{graphics | mode: mode}}}
+
+      %{operator: "gs", graphics_state: attributes} ->
+        with {:ok, opacity} <-
+               ComparisonArtworkValidator.opacity(context.document, attributes, graphics) do
+          unsupported = Map.drop(attributes, ["Type", "Font", "ca", "CA"]) != %{}
+          state = if unsupported, do: warn(state, :unsupported_graphics), else: state
+          state = %{state | graphics: %{graphics | opacity: opacity}}
+
+          case instruction do
+            %{font: font} -> set_font(font, state, context.document)
+            _ -> {:ok, state}
+          end
+        end
+
+      %{font: font} when text? ->
+        set_font(font, state, context.document)
+
+      %{decoded: decoded} when text? ->
+        {:ok, record_style(state, decoded)}
+
+      %{prepared_values: values} when text? ->
+        result =
+          for {:text, decoded} <- values, reduce: state do
+            state -> record_style(state, decoded)
+          end
+
+        {:ok, result}
+
+      %{operator: op, operands: [{:name, "OC"} | _]} when op in ["BMC", "BDC"] ->
+        {:ok, warn(state, :unsupported_graphics)}
+
+      %{operator: "BDC", actual_text: text} when is_binary(text) ->
+        if context.opts[:mode] == :strict or (context.opts[:mode] == :content and layout?),
+          do: {:ok, warn(state, :actual_text)},
+          else: {:ok, state}
+
+      %{operator: op} when op in @non_paint or op in ~w(w J j M d h) ->
+        {:ok, state}
+
+      _ ->
+        {:ok, warn(state, :unsupported_graphics)}
+    end
+  end
+
+  defp set_font(font, state, document) do
+    with {:ok, base} <- Reader.resolve(document, font.dictionary["BaseFont"]) do
+      name =
+        case base do
+          {:name, name} -> Regex.replace(~r/^[A-Z]{6}\+/, name, "")
+          _ -> nil
+        end
+
+      {:ok, %{state | graphics: %{state.graphics | font: name}}}
+    end
+  end
+
+  defp transform(matrix, state, operator) do
+    graphics = state.graphics
+
+    with {:ok, ctm} <- TextValidator.compose_matrix(matrix, graphics.ctm, graphics.page, operator) do
+      {:ok, %{state | graphics: %{graphics | ctm: ctm}}}
+    end
+  end
+
+  defp record_style(state, decoded) do
+    if decoded.text == "" do
+      state
+    else
+      graphics = state.graphics
+
+      style = %{
+        font: graphics.font,
+        fill: if(graphics.mode in [0, 2, 4, 6], do: graphics.fill),
+        stroke: if(graphics.mode in [1, 2, 5, 6], do: graphics.stroke)
+      }
+
+      style = Map.merge(style, graphics.opacity)
+      state = if graphics.clip, do: warn(state, :unsupported_graphics), else: state
+      index = map_size(state.text_styles)
+
+      %{
+        state
+        | text_styles: Map.put(state.text_styles, index, style),
+          text_paint_indices: Map.put(state.text_paint_indices, index, state.paint_index),
+          paint_index: state.paint_index + 1
+      }
+    end
+  end
+
+  defp draw_image(image, state, context) do
+    graphics = state.graphics
+    ref = Map.get(image, :source_ref)
+    key = {graphics.scope, ref}
+
+    prepared =
+      case Map.fetch(state.cache, key) do
+        {:ok, item} -> {:ok, item}
+        :error -> ComparisonArtworkValidator.image(context.document, graphics, image)
+      end
+
+    with {:ok, item} <- prepared do
+      cache = if ref, do: Map.put(state.cache, key, item), else: state.cache
+      points = points("re", [0, 0, 1, 1], graphics.ctm)
+      box = bounds(points)
+      tint = if item.stencil?, do: graphics.fill
+
+      fingerprint =
+        digest({item.key, tint, graphics.opacity[:fill_opacity], normalize(points, box)})
+
+      image =
+        item
+        |> Map.drop([:stencil?])
+        |> Map.merge(%{
+          rect: Geometry.rect(context.page, box),
+          key: fingerprint,
+          paint_index: state.paint_index
+        })
+
+      state = if item.encoded?, do: warn(state, :encoded_image), else: state
+      state = check_clip(state, box)
+
+      {:ok,
+       %{state | cache: cache, images: [image | state.images], paint_index: state.paint_index + 1}}
+    end
+  end
+
+  defp points(operator, values, [a, b, c, d, e, f]) do
+    values =
+      case {operator, values} do
+        {"re", [x, y, w, h]} -> [x, y, x + w, y, x + w, y + h, x, y + h]
+        _ -> values
+      end
+
+    Enum.map(Enum.chunk_every(values, 2), fn [x, y] -> {a * x + c * y + e, b * x + d * y + f} end)
+  end
+
+  defp paint(state, page, operator) do
+    points = Enum.flat_map(state.path, &elem(&1, 1))
+
+    if points == [] do
+      %{state | path: []}
+    else
+      box = bounds(points)
+      state = check_clip(state, box)
+      path = Enum.map(state.path, fn {op, points} -> {op, normalize(points, box)} end)
+
+      fill =
+        if operator in @fill, do: {state.graphics.fill, state.graphics.opacity[:fill_opacity]}
+
+      stroke =
+        if operator in @stroke do
+          graphics = state.graphics
+          [a, b, c, d, _, _] = graphics.ctm
+          width = graphics.line["w"]
+          # The transformed circular pen is an ellipse. Compare its effective
+          # dimensions independently of rotations of the input coordinate system.
+          pen =
+            {width * :math.sqrt(a * a + c * c), width * :math.sqrt(b * b + d * d),
+             width * width * (a * b + c * d)}
+
+          {graphics.stroke, Map.put(graphics.line, "w", pen), graphics.opacity[:stroke_opacity]}
+        end
+
+      vector = %{
+        key: digest({operator, path, fill, stroke}),
+        rect: Geometry.rect(page, box),
+        paint_index: state.paint_index,
+        paint: operator
+      }
+
+      %{state | path: [], vectors: [vector | state.vectors], paint_index: state.paint_index + 1}
+    end
+  end
+
+  # A rectangular clip enclosing the whole painted object leaves its appearance intact.
+  defp check_clip(state, [left, bottom, right, top]) do
+    case state.graphics.clip do
+      [x0, y0, x1, y1] when left < x0 or bottom < y0 or right > x1 or top > y1 ->
+        warn(state, :unsupported_graphics)
+
+      _ ->
+        state
+    end
+  end
+
+  defp bounds([{x, y} | rest]) do
+    Enum.reduce(rest, [x, y, x, y], fn {u, v}, [x0, y0, x1, y1] ->
+      [min(x0, u), min(y0, v), max(x1, u), max(y1, v)]
+    end)
+  end
+
+  # Compare the path shape independently of translation or a change in extent.
+  defp normalize(points, [x0, y0, x1, y1]) do
+    width = if x0 == x1, do: 1, else: x1 - x0
+    height = if y0 == y1, do: 1, else: y1 - y0
+
+    Enum.map(points, fn {x, y} ->
+      {Float.round((x - x0) / width, 8), Float.round((y - y0) / height, 8)}
+    end)
+  end
+
+  defp digest(term), do: :crypto.hash(:sha256, :erlang.term_to_binary(term, [:deterministic]))
+
+  defp warn(state, warning) do
+    %{state | warnings: [warning | state.warnings]}
+  end
+end

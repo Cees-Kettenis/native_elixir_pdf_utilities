@@ -117,7 +117,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
         end
 
       %{operator: "gs", operands: [{:name, name}]} ->
-        with {:ok, font_state, preparation} <-
+        with {:ok, ext_state, font_state, preparation} <-
                prepare_ext_graphics_state(
                  document,
                  resources,
@@ -125,6 +125,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
                  page,
                  state.preparation
                ) do
+          instruction = Map.put(instruction, :graphics_state, ext_state)
+
           case font_state do
             nil ->
               {:ok, instruction, %{state | preparation: preparation}}
@@ -300,7 +302,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
               if name?(subtype, "Image") do
                 with {:ok, width} <- Reader.resolve(document, Map.get(xobject, "Width")),
                      {:ok, height} <- Reader.resolve(document, Map.get(xobject, "Height")) do
-                  {:ok, %{image: name, width: width, height: height}, preparation_context}
+                  {:ok, %{image: name, width: width, height: height, source_ref: xobject_ref},
+                   preparation_context}
                 end
               else
                 {:ok, nil, preparation_context}
@@ -332,7 +335,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
          {:ok, ext_graphics_state} <- Reader.dictionary(document, ext_graphics_state_ref) do
       case Map.get(ext_graphics_state, "Font") do
         nil ->
-          {:ok, nil, preparation_context}
+          {:ok, ext_graphics_state, nil, preparation_context}
 
         font_value ->
           case Reader.resolve(document, font_value) do
@@ -348,7 +351,8 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
                        page,
                        preparation_context
                      ) do
-                {:ok, %{font: font, font_size: size * 1.0}, preparation_context}
+                {:ok, ext_graphics_state, %{font: font, font_size: size * 1.0},
+                 preparation_context}
               else
                 false ->
                   error(

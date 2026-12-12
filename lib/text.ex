@@ -167,7 +167,7 @@ defmodule NativeElixirPdfUtilities.Text do
            {:ok, pdf_context} <- Reader.read_context(request.pdf, Map.get(request, :password)),
            :ok <- ProtectionValidator.require_permission(pdf_context, :extract),
            {:ok, text_context} <- TextValidator.prepare(pdf_context),
-           {:ok, pages} <- extract_pages(text_context, true) do
+           {:ok, pages} <- extract_pages(text_context, %{actual_text: true}) do
         visible_pages =
           pages
           |> Enum.map(fn page ->
@@ -228,8 +228,16 @@ defmodule NativeElixirPdfUtilities.Text do
   @spec extract_context_spans(NativeElixirPdfUtilities.Validators.PdfValidator.context(), map()) ::
           {:ok, text_document()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def extract_context_spans(pdf_context, options) do
-    with {:ok, text_context} <- TextValidator.prepare(pdf_context),
-         {:ok, pages} <- extract_pages(text_context, options.actual_text) do
+    with {:ok, text_context} <- TextValidator.prepare(pdf_context) do
+      extract_prepared_spans(text_context, options)
+    end
+  end
+
+  @doc false
+  @spec extract_prepared_spans(TextValidator.context(), map()) ::
+          {:ok, text_document()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def extract_prepared_spans(text_context, options) do
+    with {:ok, pages} <- extract_pages(text_context, options) do
       pages =
         Enum.map(pages, fn page ->
           spans =
@@ -306,10 +314,10 @@ defmodule NativeElixirPdfUtilities.Text do
     end
   end
 
-  defp extract_pages(text_context, actual_text) do
+  defp extract_pages(text_context, options) do
     text_context.pages
     |> Enum.reduce_while({:ok, []}, fn page, {:ok, pages} ->
-      case extract_page(page, actual_text) do
+      case extract_page(page, options) do
         {:ok, page} -> {:cont, {:ok, [page | pages]}}
         {:error, _} = extraction_error -> {:halt, extraction_error}
       end
@@ -320,8 +328,8 @@ defmodule NativeElixirPdfUtilities.Text do
     end
   end
 
-  defp extract_page(page, actual_text) do
-    initial_state = text_state(page, actual_text)
+  defp extract_page(page, options) do
+    initial_state = text_state(page, options)
 
     Enum.reduce_while(page.contents, {:ok, initial_state, []}, fn operations,
                                                                   {:ok, state, spans} ->
@@ -402,6 +410,13 @@ defmodule NativeElixirPdfUtilities.Text do
                 follows_replacement?: replacement.follows_replacement?,
                 joins_previous?: first.joins_previous? or replacement.follows_replacement?
               })
+
+            span =
+              if state.span_parts do
+                Map.put(span, :parts, state.span_parts.(state, %{text: text}))
+              else
+                span
+              end
 
             {:ok,
              %{
@@ -614,6 +629,13 @@ defmodule NativeElixirPdfUtilities.Text do
         }
 
         span = if state.font.vertical, do: Map.put(span, :writing_mode, 1), else: span
+
+        span =
+          if state.span_parts && is_nil(state.replacement) do
+            Map.put(span, :parts, state.span_parts.(state, decoded))
+          else
+            span
+          end
 
         case state.replacement do
           nil ->
@@ -957,7 +979,7 @@ defmodule NativeElixirPdfUtilities.Text do
     end
   end
 
-  defp text_state(page, actual_text) do
+  defp text_state(page, options) do
     %{
       ctm: identity(),
       text_matrix: identity(),
@@ -976,7 +998,8 @@ defmodule NativeElixirPdfUtilities.Text do
       next_source_index: 0,
       shown_span_count: 0,
       marked_content: [],
-      actual_text?: actual_text,
+      actual_text?: options.actual_text,
+      span_parts: options[:span_parts],
       replacement: nil,
       previous_replacement?: false,
       rotation: page.rotation,

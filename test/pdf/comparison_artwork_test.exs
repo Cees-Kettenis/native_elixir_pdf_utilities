@@ -1,0 +1,275 @@
+defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
+  use ExUnit.Case, async: true
+
+  alias NativeElixirPdfUtilities.Compare.{Artwork, Geometry}
+  alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
+  alias NativeElixirPdfUtilities.TestSupport.Paths
+  alias NativeElixirPdfUtilities.Validators.TextValidator
+
+  @options %{compare_layout: true, compare_images: true}
+  @image %{
+    "Subtype" => {:name, "Image"},
+    "Width" => 1,
+    "Height" => 1,
+    "BitsPerComponent" => 8,
+    "ColorSpace" => {:name, "DeviceRGB"}
+  }
+
+  test "an inline image and a shared nested XObject match across encoding, translation and scale" do
+    content = """
+    1 2 3 4 re f
+    q 10 0 0 20 10 30 cm /Group Do Q
+    q 30 0 0 60 5 10 cm /Group Do Q
+    BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 010203> EI
+    BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 010204> EI
+    """
+
+    group = %{
+      "Subtype" => {:name, "Form"},
+      "BBox" => [0, 0, 1, 1],
+      "Resources" => %{
+        "XObject" => %{"Logo" => ref(6)},
+        "ColorSpace" => %{"LogoSpace" => {:name, "DeviceRGB"}}
+      }
+    }
+
+    image =
+      Map.merge(@image, %{
+        "Filter" => {:name, "FlateDecode"},
+        "ColorSpace" => {:name, "LogoSpace"}
+      })
+
+    pdf =
+      document(content, %{"XObject" => %{"Group" => ref(5)}}, [
+        {5, 0, {:stream, group, "/Logo Do"}},
+        {6, 0, {:stream, image, :zlib.compress(<<1, 2, 3>>)}}
+      ])
+
+    assert {:ok, [page]} = extract(pdf)
+    assert page.warnings == []
+    assert [first, second, inline, replaced] = page.images
+    assert first.rect == [10, 50, 20, 70]
+    assert second.rect == [5, 30, 35, 90]
+    assert first.paint_index == 1
+    assert second.paint_index == 2
+    assert first.key == second.key
+    assert inline.key == first.key
+    assert inline.key != replaced.key
+    refute inline.encoded?
+
+    assert {:ok, [%{images: [], vectors: [_]}]} =
+             extract(pdf, %{@options | compare_images: false})
+
+    assert {:ok, [%{vectors: [], images: [_, _, _, _]}]} =
+             extract(pdf, %{@options | compare_layout: false})
+  end
+
+  test "stencil color, image reflection and mask samples affect the fingerprint" do
+    content = """
+    /Logo Do
+    1 0 0 rg /Logo Do
+    -1 0 0 1 1 0 cm /Logo Do
+    """
+
+    mask =
+      @image
+      |> Map.delete("ColorSpace")
+      |> Map.merge(%{"BitsPerComponent" => 1, "ImageMask" => true})
+
+    images =
+      for bytes <- [<<0>>, <<128>>] do
+        pdf =
+          document(content, %{"XObject" => %{"Logo" => ref(5)}}, [{5, 0, {:stream, mask, bytes}}])
+
+        assert {:ok, [page]} = extract(pdf)
+        assert Enum.uniq_by(page.images, & &1.rect) == [hd(page.images)]
+        page.images
+      end
+
+    assert images |> List.flatten() |> Enum.uniq_by(& &1.key) |> length() == 6
+  end
+
+  test "vectors retain their shape and color independently of placement" do
+    content = """
+    S 10 20 m 10 50 l S
+    q 2 w 0 G 10 20 m 10 50 l S Q
+    10 20 30 40 re f
+    0 g 30 20 50 40 re f
+    1 0 0 rg 30 20 50 40 re f
+    0 0 m 1 2 3 4 5 6 c 0 1 l h B
+    """
+
+    assert {:ok, [%{vectors: [vertical, heavy, a, b, red, curve]}]} = extract(document(content))
+    assert vertical.rect == [10, 50, 10, 80]
+    assert vertical.key != heavy.key
+    assert a.key == b.key
+    assert a.key != red.key
+    assert curve.rect == [0, 94, 5, 100]
+    assert curve.paint == "B"
+  end
+
+  test "equivalent fill aliases and line settings compare by effective stroke width" do
+    content = """
+    0 0 1 1 re f 0 0 1 1 re F
+    20 10 m 30 40 l S
+    1 w [] 0 d 20 10 m 30 40 l S
+    1.0 w 20 10 m 30 40 l S
+    2 0 0 2 0 0 cm 10 5 m 15 20 l S
+    """
+
+    assert {:ok, [%{vectors: [a, b, c, d, e, f]}]} = extract(document(content))
+    assert a.key == b.key
+    assert c.key == d.key and d.key == e.key
+    assert e.rect == f.rect and e.key != f.key
+    assert {:error, {:invalid_pdf_input, _}} = extract(document("[1 /X] 0 d"))
+  end
+
+  test "text styles follow non-empty physical operands and graphics scopes" do
+    resources = %{
+      "Font" => %{
+        "F" => %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "ABCDEZ+Helvetica"}},
+        "G" => %{"Subtype" => {:name, "TrueType"}, "Encoding" => {:name, "WinAnsiEncoding"}}
+      }
+    }
+
+    content = """
+    BT /F 12 Tf 0 1 0 rg [(x) () -120 (y)] TJ ET
+    q 1 0 0 RG BT /G 14 Tf 1 Tr (z) Tj ET Q
+    BT (a) Tj ET
+    """
+
+    assert {:ok, [%{text_styles: styles}]} = extract(document(content, resources))
+    assert map_size(styles) == 4
+    assert styles[0] == %{font: "Helvetica", fill: [0, 1, 0], stroke: nil}
+    assert styles[0] == styles[1]
+    assert styles[2] == %{font: nil, fill: nil, stroke: [1, 0, 0]}
+    assert styles[3] == styles[0]
+  end
+
+  test "paint order includes text operands, and strict comparison flags semantic overrides" do
+    content = """
+    /Span << /ActualText (replacement) >> BDC
+    BT /F 10 Tf (a) Tj ET
+    0 0 1 1 re f
+    BT /F 10 Tf (b) Tj ET
+    EMC
+    """
+
+    font = %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}
+    pdf = document(content, %{"Font" => %{"F" => font}})
+    assert {:ok, [page]} = extract(pdf, Map.put(@options, :mode, :strict))
+    assert page.warnings == [:actual_text]
+    assert page.text_paint_indices == %{0 => 0, 1 => 2}
+    assert hd(page.vectors).paint_index == 1
+    assert {:ok, [%{warnings: [:actual_text]}]} = extract(pdf, Map.put(@options, :mode, :content))
+    assert {:ok, [%{warnings: []}]} = extract(pdf, Map.put(@options, :mode, :visual))
+  end
+
+  test "opaque image filters, optional content and clipping indicate uncertain appearance" do
+    pdf = File.read!(Paths.fixture("pdf_page_content/encoded-scans-and-colour.pdf"))
+    assert {:ok, [page]} = extract(pdf)
+    assert :encoded_image in page.warnings
+    assert Enum.any?(page.images, & &1.encoded?)
+
+    assert {:ok, [%{warnings: [:unsupported_graphics]}]} =
+             extract(document("/OC BMC 0 0 10 10 re W n EMC"))
+
+    for content <- [
+          "0 0 m 2 2 l W n",
+          "0 0 1 1 re W n 0 0 2 2 re f",
+          "/Gradient sh"
+        ] do
+      assert {:ok, [%{warnings: [:unsupported_graphics]}]} = extract(document(content))
+    end
+  end
+
+  test "graphics state opacity affects text and vector marks under rectangular clips" do
+    resources = %{
+      "ExtGState" => %{
+        "A" => %{"ca" => 0.5, "CA" => 0.25, "Font" => [ref(5), 12]},
+        "B" => %{"ca" => 1},
+        "Bad" => %{"ca" => 10}
+      }
+    }
+
+    font = {5, 0, {:value, %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}}}
+
+    pdf =
+      document(
+        """
+        1 1 5 5 re f
+        /A gs BT (a) Tj ET
+        1 1 5 5 re f
+        /B gs 0 0 10 10 re W n 1 1 5 5 re f
+        """,
+        resources,
+        [font]
+      )
+
+    assert {:ok, [%{warnings: [], vectors: [a, b, c], text_styles: styles}]} = extract(pdf)
+    assert a.key == c.key
+    assert a.key != b.key
+    assert styles[0].fill_opacity == 0.5
+    assert styles[0].stroke_opacity == 0.25
+    assert {:error, {:invalid_pdf_input, _}} = extract(document("/Bad gs", resources, [font]))
+  end
+
+  test "rejected operands, transforms and image attributes give diagnostics" do
+    huge = String.duplicate("1000000000 0 0 1000000000 0 0 cm ", 34)
+
+    for {content, message} <- [
+          {"10 m", "numeric operands"},
+          {huge <> "1000 1000 m", "numeric range"}
+        ] do
+      assert {:error, {:invalid_pdf_input, diagnostic}} = extract(document(content))
+      assert diagnostic.message =~ message
+      assert diagnostic.source == "page 1"
+    end
+
+    for attributes <- [
+          %{"Width" => 0},
+          %{"Filter" => 1},
+          %{"Mask" => ref(5)},
+          %{"ColorSpace" => {:name, "Missing"}}
+        ] do
+      pdf =
+        document("/Im Do", %{"XObject" => %{"Im" => ref(5)}}, [
+          {5, 0, {:stream, Map.merge(@image, attributes), <<1, 2, 3>>}}
+        ])
+
+      assert {:error, {:invalid_pdf_input, _}} = extract(pdf)
+    end
+  end
+
+  defp extract(pdf, opts \\ @options) do
+    assert {:ok, context} = Reader.read_validated(pdf)
+    assert {:ok, pages} = Geometry.pages(context)
+    assert {:ok, prepared} = TextValidator.prepare(context)
+    Artwork.extract(prepared, pages, opts)
+  end
+
+  defp document(content, resources \\ %{}, objects \\ []) do
+    page = %{
+      "Type" => {:name, "Page"},
+      "Parent" => ref(2),
+      "MediaBox" => [0, 0, 100, 100],
+      "Contents" => ref(4),
+      "Resources" => resources
+    }
+
+    objects = [
+      {1, 0, {:value, %{"Type" => {:name, "Catalog"}, "Pages" => ref(2)}}},
+      {2, 0, {:value, %{"Type" => {:name, "Pages"}, "Kids" => [ref(3)], "Count" => 1}}},
+      {3, 0, {:value, page}},
+      {4, 0, {:stream, %{}, content}}
+      | objects
+    ]
+
+    assert {:ok, pdf} =
+             IncrementalWriter.write_document("%PDF-1.7\n", %{"Root" => ref(1)}, objects)
+
+    pdf
+  end
+
+  defp ref(number), do: {:ref, {number, 0}}
+end

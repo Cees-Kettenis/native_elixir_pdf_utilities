@@ -30,6 +30,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
           required(:ref) => PdfValidator.ref(),
           required(:media_box) => [number()],
           required(:rotation) => integer(),
+          required(:resources) => PdfValidator.value(),
           required(:contents) => [[instruction()]]
         }
 
@@ -779,6 +780,19 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
   end
 
   defp advance_text(state, decoded) do
+    distance = text_advance(state, decoded)
+
+    text_matrix =
+      if state.font.vertical,
+        do: translate(state.text_matrix, 0.0, distance),
+        else: translate(state.text_matrix, distance, 0.0)
+
+    %{state | text_matrix: text_matrix}
+  end
+
+  @doc false
+  @spec text_advance(map(), map()) :: float()
+  def text_advance(state, decoded) do
     width_codes = Map.get(decoded, :width_codes, decoded.codes)
 
     spacing =
@@ -794,22 +808,18 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
         state.char_spacing * length(decoded.codes) + state.word_spacing * spaces
       end
 
-    text_matrix =
-      if state.font.vertical do
-        advance =
-          Enum.reduce(width_codes, 0, fn cid, advance ->
-            {displacement, _, _} = vertical_metric(state.font, cid)
-            advance + displacement
-          end)
+    if state.font.vertical do
+      advance =
+        Enum.reduce(width_codes, 0, fn cid, advance ->
+          {displacement, _, _} = vertical_metric(state.font, cid)
+          advance + displacement
+        end)
 
-        translate(state.text_matrix, 0.0, advance / 1000.0 * state.font_size + spacing)
-      else
-        width = Enum.reduce(width_codes, 0, &(font_width(state.font, &1) + &2))
-        advance = (width / 1000.0 * state.font_size + spacing) * state.horizontal_scale / 100.0
-        translate(state.text_matrix, advance, 0.0)
-      end
-
-    %{state | text_matrix: text_matrix}
+      advance / 1000.0 * state.font_size + spacing
+    else
+      width = Enum.reduce(width_codes, 0, &(font_width(state.font, &1) + &2))
+      (width / 1000.0 * state.font_size + spacing) * state.horizontal_scale / 100.0
+    end
   end
 
   defp glyph_origin_offset(state, decoded) do
@@ -969,6 +979,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
          ref: page.ref,
          media_box: media_box,
          rotation: rotation,
+         resources: page.resources,
          contents: contents
        }, preparation_context}
     end
