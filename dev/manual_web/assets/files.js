@@ -113,3 +113,59 @@ export function filePicker(input, group, notify) {
   }
   return refresh;
 }
+
+// Read only when the selected file changes. Keep edits made while the upload is in flight.
+export function metadataEditor(form) {
+  const pdf = form.elements.pdf;
+  const fields = form.querySelectorAll(".metadata input[type=text]");
+  const hint = form.closest("section").querySelector("p");
+  const initial = hint.textContent;
+  const edited = new Set();
+  let request;
+
+  function clear() {
+    request?.abort();
+    edited.clear();
+    hint.textContent = initial;
+    for (const field of fields) {
+      field.value = "";
+      form.elements["remove_" + field.name].checked = false;
+    }
+  }
+
+  form.addEventListener("reset", clear);
+  form.addEventListener("input", event => {
+    if (event.target.type === "text") edited.add(event.target);
+  });
+  form.addEventListener("formdata", event => {
+    // Leave untouched fields out of the patch, including dates with timezone offsets.
+    for (const field of fields) {
+      if (!edited.has(field)) event.formData.delete(field.name);
+    }
+  });
+
+  pdf.oninput = async () => {
+    clear();
+    const file = pdf.files[0];
+    if (!file) return;
+    request = new AbortController();
+    const { signal } = request;
+    const body = new FormData();
+    body.set("pdf", file);
+    hint.textContent = "Reading metadata…";
+    try {
+      const response = await fetch("/info", {
+        method: "POST", headers: { Accept: "application/json" }, body, signal,
+      });
+      if (!response.ok) throw new Error();
+      const metadata = await response.json();
+      if (signal.aborted) return;
+      for (const field of fields) {
+        if (!edited.has(field)) field.value = metadata[field.name] ?? "";
+      }
+      hint.textContent = "Empty fields keep their current value. Select Remove to delete a field. Dates accept ISO 8601 or PDF date syntax.";
+    } catch {
+      if (!signal.aborted) hint.textContent = "Could not read metadata. You can still enter changes manually.";
+    }
+  };
+}

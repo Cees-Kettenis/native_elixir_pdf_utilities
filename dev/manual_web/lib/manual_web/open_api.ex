@@ -3,6 +3,8 @@ defmodule ManualWeb.OpenApi do
   OpenAPI description for the local manual-check endpoints.
   """
 
+  @metadata_fields ~w(title author subject keywords producer creation_date modification_date)
+
   @doc "Returns the OpenAPI 3.1 document for the manual app."
   @spec document() :: map()
   def document do
@@ -395,6 +397,17 @@ defmodule ManualWeb.OpenApi do
               ["pdf"],
               "text/html"
             )
+            |> Map.put("description", "Send Accept: application/json for editable metadata only.")
+            |> put_in(["responses", "200", "content", "application/json"], %{
+              "schema" => %{
+                "type" => "object",
+                "properties" => Map.new(@metadata_fields, &{&1, %{"type" => ["string", "null"]}})
+              }
+            })
+            |> put_in(["responses", "422"], %{
+              "description" => "Invalid upload or unreadable PDF information",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
         },
         "/info/update" => %{
           "post" =>
@@ -485,13 +498,13 @@ defmodule ManualWeb.OpenApi do
 
   defp info_update_properties do
     text_fields =
-      for field <- ~w(title author subject keywords producer creation_date modification_date),
+      for field <- @metadata_fields,
           into: %{} do
         {field, %{"type" => "string"}}
       end
 
     removal_fields =
-      for field <- ~w(title author subject keywords producer creation_date modification_date),
+      for field <- @metadata_fields,
           into: %{} do
         {"remove_#{field}", %{"type" => "string", "enum" => ["on"]}}
       end

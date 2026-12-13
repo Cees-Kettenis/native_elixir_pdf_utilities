@@ -6,7 +6,7 @@ import {
   Maximize, Minimize, ChevronLeft, ChevronRight, ExternalLink, FileText, Settings2,
 } from "lucide";
 import { examples, createEditor } from "./editor.js";
-import { filePicker, sampleQuotes } from "./files.js";
+import { filePicker, sampleQuotes, metadataEditor } from "./files.js";
 import { clearPreview, preview, placeholder, message, status } from "./preview.js";
 
 const icons = { Menu, X, Moon, BookOpen, ArrowUpRight, CodeXml, Image, Combine, Scissors,
@@ -322,6 +322,7 @@ function route() {
   activate(tool.querySelector("form:not([hidden])"));
 }
 
+metadataEditor($("#metadata form"));
 document.body.classList.add("ready");
 window.addEventListener("hashchange", route);
 route();

@@ -347,8 +347,16 @@ defmodule ManualWeb.Router do
 
   post "/info" do
     with {:ok, pdf} <- Validator.read_pdf(conn.params["pdf"], :get_info),
-         {:ok, inspection} <- inspect_pdf(pdf) do
-      send_html(conn, 200, Page.term_result("PDF information", inspection))
+         json? = get_req_header(conn, "accept") == ["application/json"],
+         {:ok, result} <- if(json?, do: Info.get(pdf), else: inspect_pdf(pdf)) do
+      if json? do
+        conn
+        |> security_headers()
+        |> put_resp_content_type("application/json")
+        |> send_resp(200, Jason.encode_to_iodata!(result))
+      else
+        send_html(conn, 200, Page.term_result("PDF information", result))
+      end
     else
       {:error, _} = operation_error -> send_error(conn, operation_error)
     end

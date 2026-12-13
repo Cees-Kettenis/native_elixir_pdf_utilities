@@ -662,6 +662,40 @@ defmodule ManualWeb.RouterTest do
             }} = Info.get(update.resp_body)
   end
 
+  test "the metadata editor reads back saved values on both PDF versions" do
+    for version <- [1, 2] do
+      {:ok, original} = HtmlToPdf.render("<p>Minutes</p>", pdf_version: version)
+
+      update =
+        post("/info/update", %{
+          "pdf" => upload(original, "original.pdf"),
+          "title" => "Meeting Minutes",
+          "author" => "Cees",
+          "creation_date" => "2024-12-24T11:50:34"
+        })
+
+      assert update.status == 200
+      response = read_metadata(update.resp_body)
+      assert response.status == 200
+      assert ["application/json" <> _] = get_resp_header(response, "content-type")
+
+      assert %{
+               "title" => "Meeting Minutes",
+               "author" => "Cees",
+               "subject" => nil,
+               "creation_date" => "2024-12-24T11:50:34"
+             } = Jason.decode!(response.resp_body)
+    end
+
+    assert read_metadata("invalid").status == 422
+  end
+
+  defp read_metadata(pdf) do
+    conn(:post, "/info", %{"pdf" => upload(pdf, "updated-info.pdf")})
+    |> put_req_header("accept", "application/json")
+    |> Router.call(@router_options)
+  end
+
   test "multipart merge uses the published field name and preserves upload order" do
     operation = ManualWeb.OpenApi.document()["paths"]["/merge"]["post"]
     schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]

@@ -16,20 +16,20 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
           1 -> interlace_pixels(passes, parsed)
         end
 
-      color_bytes = parsed.colors * div(parsed.output_depth, 8)
-      alpha_bytes = div(parsed.output_depth, 8)
-
       {data, alpha} =
         if parsed.alpha? do
+          color_bits = parsed.colors * parsed.output_depth
+          alpha_bits = parsed.output_depth
+
           color =
-            for <<color::binary-size(^color_bytes), _::binary-size(^alpha_bytes) <- pixels>>,
+            for <<value::size(^color_bits), _::size(^alpha_bits) <- pixels>>,
               into: <<>>,
-              do: color
+              do: <<value::size(color_bits)>>
 
           mask =
-            for <<_::binary-size(^color_bytes), alpha::binary-size(^alpha_bytes) <- pixels>>,
+            for <<_::size(^color_bits), value::size(^alpha_bits) <- pixels>>,
               into: <<>>,
-              do: alpha
+              do: <<value::size(alpha_bits)>>
 
           mask = if mask == :binary.copy(<<255>>, byte_size(mask)), do: nil, else: mask
           {color, mask}
@@ -172,17 +172,47 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
             previous -> previous
           end
 
-        # The tuple retains one decoded byte per pixel-byte position. The
-        # previous row already holds every upper-left byte, without a queue copy.
-        unfilter_bytes(
+        if bytes_per_pixel == 4 do
+          zero = {0, 0, 0, 0}
+          unfilter_pixel(filter, row, previous, zero, zero, <<>>)
+        else
+          unfilter_bytes(
+            filter,
+            row,
+            previous,
+            bytes_per_pixel,
+            0,
+            :erlang.make_tuple(bytes_per_pixel, 0),
+            previous,
+            []
+          )
+        end
+    end
+  end
+
+  # SVG rasters use four bytes per pixel. Decode a whole pixel at a time so
+  # the left and upper-left predictors only advance once per pixel.
+  defp unfilter_pixel(filter, row, previous, left, corner, acc) do
+    case row do
+      "" ->
+        acc
+
+      <<a, b, c, d, rest::binary>> ->
+        <<u1, u2, u3, u4, above::binary>> = previous
+        {l1, l2, l3, l4} = left
+        {c1, c2, c3, c4} = corner
+        a = unfilter_byte(filter, a, l1, u1, c1)
+        b = unfilter_byte(filter, b, l2, u2, c2)
+        c = unfilter_byte(filter, c, l3, u3, c3)
+        d = unfilter_byte(filter, d, l4, u4, c4)
+
+        unfilter_pixel(
           filter,
-          row,
-          previous,
-          bytes_per_pixel,
-          0,
-          :erlang.make_tuple(bytes_per_pixel, 0),
-          previous,
-          []
+          rest,
+          above,
+          {a, b, c, d},
+          {u1, u2, u3, u4},
+          <<acc::binary, a, b, c, d>>
         )
     end
   end
@@ -212,15 +242,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
             do: :binary.at(previous_row, index - bytes_per_pixel),
             else: 0
 
-        predictor =
-          case filter do
-            1 -> left
-            2 -> up
-            3 -> div(left + up, 2)
-            4 -> paeth(left, up, up_left)
-          end
-
-        decoded = rem(byte + predictor, 256)
+        decoded = unfilter_byte(filter, byte, left, up, up_left)
 
         unfilter_bytes(
           filter,
@@ -233,6 +255,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
           [decoded | acc]
         )
     end
+  end
+
+  @compile {:inline, unfilter_byte: 5}
+  defp unfilter_byte(filter, byte, left, up, up_left) do
+    predictor =
+      case filter do
+        1 -> left
+        2 -> up
+        3 -> div(left + up, 2)
+        4 -> paeth(left, up, up_left)
+      end
+
+    rem(byte + predictor, 256)
   end
 
   defp paeth(left, up, up_left) do

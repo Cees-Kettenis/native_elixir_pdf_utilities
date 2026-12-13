@@ -421,7 +421,7 @@
         </section>
       <section id="metadata">
         <h2>Update PDF information</h2>
-        <p>Empty fields keep their current value. Remove deletes a field. Dates accept ISO 8601 or PDF date syntax.</p>
+        <p role="status">Choose a PDF to upload and read its metadata. Empty fields keep their current value. Select Remove to delete a field.</p>
         <form action="/info/update" method="post" enctype="multipart/form-data" target="_blank">
           <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
           <div class="metadata">
