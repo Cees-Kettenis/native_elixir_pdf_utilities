@@ -199,7 +199,7 @@ defmodule NativeElixirPdfUtilities.Compare do
                do: %{source: side, page: page.number, reason: reason}
 
          page
-         |> Map.drop([:text_styles, :text_paint_indices])
+         |> Map.drop([:text_styles, :text_paint_indices, :applied_clip])
          |> Map.merge(%{tokens: words, warnings: warnings})
        end)}
     else

@@ -100,7 +100,10 @@ defmodule NativeElixirPdfUtilities.Compare.Tokens do
 
     {pieces, _} =
       spans
-      |> Enum.filter(&(opts.mode != :visual or painted?(&1, page)))
+      |> Enum.filter(fn span ->
+        opts.mode != :visual or painted?(span, page) or
+          (span.adds_to_clip_path? and MapSet.member?(page.applied_clip, span.source_index))
+      end)
       |> Enum.flat_map_reduce(nil, fn span, previous ->
         pieces = positions(page, span, origin_x, origin_y)
         first = hd(pieces)

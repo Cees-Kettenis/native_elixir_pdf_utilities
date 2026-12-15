@@ -32,6 +32,7 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
           opacity: %{},
           clip: nil,
           form_clip: nil,
+          text_clip: [],
           line: %{"w" => 1.0, "J" => 0.0, "j" => 0.0, "M" => 10.0, "d" => {[], 0.0}},
           font: nil,
           mode: 0,
@@ -46,6 +47,8 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
           vectors: [],
           paint_index: 0,
           text_styles: %{},
+          pending_clip: [],
+          applied_clip: MapSet.new(),
           text_paint_indices: %{},
           warnings: [],
           cache: cache,
@@ -62,6 +65,7 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
               images: Enum.reverse(output.images),
               vectors: Enum.reverse(output.vectors),
               text_styles: output.text_styles,
+              applied_clip: output.applied_clip,
               text_paint_indices: output.text_paint_indices,
               warnings: Enum.uniq(output.warnings)
             }
@@ -189,6 +193,10 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
         op = if op == "F", do: "f", else: op
         if layout?, do: {:ok, paint(state, context.page, op)}, else: {:ok, %{state | path: []}}
 
+      %{operator: "ET"} when state.pending_clip != [] ->
+        clip = Enum.reverse(state.pending_clip, graphics.text_clip)
+        {:ok, %{state | graphics: %{graphics | text_clip: clip}, pending_clip: []}}
+
       %{operator: "Tr", operands: [mode]} ->
         {:ok, %{state | graphics: %{graphics | mode: mode}}}
 
@@ -274,9 +282,19 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
       state = if graphics.form_clip, do: warn(state, :form_clip), else: state
       index = map_size(state.text_styles)
 
+      painted =
+        (style.fill != nil and style[:fill_opacity] != 0) or
+          (style.stroke != nil and style[:stroke_opacity] != 0)
+
+      state = if painted, do: apply_text_clip(state), else: state
+
+      pending =
+        if graphics.mode in 4..7, do: [index | state.pending_clip], else: state.pending_clip
+
       %{
         state
         | text_styles: Map.put(state.text_styles, index, style),
+          pending_clip: pending,
           text_paint_indices: Map.put(state.text_paint_indices, index, state.paint_index),
           paint_index: state.paint_index + 1
       }
@@ -313,7 +331,7 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
         })
 
       state = if item.encoded?, do: warn(state, :encoded_image), else: state
-      state = check_clip(state, box)
+      state = if graphics.opacity[:fill_opacity] == 0, do: state, else: check_clip(state, box)
 
       {:ok,
        %{state | cache: cache, images: [image | state.images], paint_index: state.paint_index + 1}}
@@ -354,7 +372,6 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
   end
 
   defp vector(state, page, operator, box, path_box) do
-    state = check_clip(state, box)
     path = Enum.map(state.path, fn {op, points} -> {op, normalize(points, path_box)} end)
 
     fill =
@@ -374,6 +391,9 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
         {graphics.stroke, Map.put(graphics.line, "w", pen), graphics.opacity[:stroke_opacity]}
       end
 
+    visible = (fill != nil and elem(fill, 1) != 0) or (stroke != nil and elem(stroke, 2) != 0)
+    state = if visible, do: check_clip(state, box), else: state
+
     vector = %{
       key: digest({operator, path, fill, stroke}),
       rect: Geometry.rect(page, box),
@@ -391,8 +411,30 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
     end
   end
 
+  # Text clipping takes effect at ET. Record the contributing glyphs only
+  # when a later mark uses the clip, including across saved graphics states.
+  defp apply_text_clip(state) do
+    case state.graphics.text_clip do
+      [] ->
+        state
+
+      indices ->
+        applied =
+          Enum.reduce_while(indices, state.applied_clip, fn index, used ->
+            # The already visited tail is shared by all descendants of this clip.
+            if MapSet.member?(used, index),
+              do: {:halt, used},
+              else: {:cont, MapSet.put(used, index)}
+          end)
+
+        warn(%{state | applied_clip: applied}, :text_clip)
+    end
+  end
+
   # A rectangular clip enclosing the whole painted object leaves its appearance intact.
   defp check_clip(state, [left, bottom, right, top]) do
+    state = apply_text_clip(state)
+
     state =
       case state.graphics.form_clip do
         nil -> state

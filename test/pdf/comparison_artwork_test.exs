@@ -196,6 +196,70 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     assert {:error, {:invalid_pdf_input, _}} = extract(document("[1 /X] 0 d"))
   end
 
+  test "fully transparent paint does not activate a glyph mask" do
+    resources = %{
+      "Font" => %{"F" => %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}},
+      "ExtGState" => %{"Zero" => %{"ca" => 0, "CA" => 0}}
+    }
+
+    for paint <- [
+          "BT /F 28 Tf 2 Tr (A) Tj ET",
+          "10 10 20 20 re f",
+          "BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 010203> EI"
+        ] do
+      draw = fn word ->
+        document("BT /F 28 Tf 7 Tr (#{word}) Tj ET /Zero gs #{paint}", resources)
+      end
+
+      assert {:ok, %{complete?: true, changed?: false}} =
+               Compare.compare(draw.("USD"), draw.("EUR"), mode: :visual)
+    end
+  end
+
+  test "visual comparison retains glyph masks only when later artwork uses them" do
+    font = %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}
+
+    draw = fn mode, word, tail ->
+      document(
+        "q BT /F 28 Tf #{mode} Tr 10 35 Td (#{word}) Tj ET #{tail}",
+        %{"Font" => %{"F" => font}}
+      )
+    end
+
+    for mode <- 4..7,
+        paint <- [
+          "0 0 100 100 re f",
+          "BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 010203> EI",
+          "BT /F 20 Tf 0 Tr (A) Tj ET"
+        ] do
+      tail = paint <> " 1 1 2 2 re f Q"
+      a = draw.(mode, "USD", tail)
+      b = draw.(mode, "EUR", tail)
+
+      for comparison <- [:strict, :visual] do
+        assert {:ok,
+                %{
+                  changed?: true,
+                  complete?: false,
+                  warnings: warnings,
+                  changes: [%{type: :text, revised: %{page: 1, text: "EUR"}}]
+                }} = Compare.compare(a, b, mode: comparison)
+
+        assert [
+                 %{source: :original, page: 1, reason: :text_clip},
+                 %{source: :revised, page: 1, reason: :text_clip}
+               ] = warnings
+      end
+    end
+
+    for {mode, tail} <- [{3, "0 0 100 100 re f Q"}, {7, "Q 0 0 100 100 re f"}] do
+      a = draw.(mode, "USD", tail)
+      b = draw.(mode, "EUR", tail)
+      assert {:ok, %{changed?: false, complete?: true}} = Compare.compare(a, b, mode: :visual)
+      assert {:ok, %{changed?: true}} = Compare.compare(a, b)
+    end
+  end
+
   test "text styles follow non-empty physical operands and graphics scopes" do
     resources = %{
       "Font" => %{
