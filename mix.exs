@@ -91,6 +91,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "docs/pdf-information.md",
         "docs/pdf-validation.md",
         "docs/text-extraction.md",
+        "docs/pdf-comparison.md",
         "docs/pdf-merging.md",
         "docs/pdf-page-transforms.md",
         "docs/pdf-outlines.md",
@@ -119,6 +120,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           "docs/pdf-information.md",
           "docs/pdf-validation.md",
           "docs/text-extraction.md",
+          "docs/pdf-comparison.md",
           "docs/pdf-merging.md",
           "docs/pdf-page-transforms.md",
           "docs/pdf-outlines.md",
@@ -136,6 +138,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "Public APIs": [
           NativeElixirPdfUtilities.Annotations,
           NativeElixirPdfUtilities.Attachments,
+          NativeElixirPdfUtilities.Compare,
           NativeElixirPdfUtilities.Forms,
           NativeElixirPdfUtilities.HtmlToPdf,
           NativeElixirPdfUtilities.Info,

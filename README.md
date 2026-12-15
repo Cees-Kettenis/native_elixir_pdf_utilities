@@ -45,6 +45,7 @@ the [scheduler, memory and cancellation limits](docs/resource-limits.md#operatio
 9. [PDF forms](docs/pdf-forms.md) - generates named AcroForm fields from HTML by default, inspects and fills existing fields, and flattens selected fields.
 10. [Annotations](docs/pdf-annotations.md) - lists and edits PDF notes, replies, text markup and named stamps.
 11. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
+12. [PDF comparison](docs/pdf-comparison.md) - finds changes between revisions and creates a review PDF.
 
 HTML rendering includes native [MathML equations](docs/html-to-pdf-compatibility.md#mathml-in-html),
 with the bundled STIX Two Math font, matrices and equation fragment links.

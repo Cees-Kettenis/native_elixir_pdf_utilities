@@ -79,6 +79,7 @@ Use these modules for application work and untrusted input:
 | --- | --- |
 | Render HTML | `HtmlToPdf` |
 | Inspect PDFs | `Info`, `Text` |
+| [Compare revisions](pdf-comparison.md) | `Compare` |
 | Edit PDFs | `Merge`, `Transform`, `Split`, `Stamp`, `Outlines`, `Forms`, `Attachments` |
 | Check resource policy | `Limits.defaults/0`, `Limits.effective/0`, `Limits.fetch/1`, `Limits.fetch/2` |
 
