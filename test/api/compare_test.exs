@@ -125,6 +125,30 @@ defmodule NativeElixirPdfUtilities.CompareTest do
     assert {:ok, %{changes: []}} = Compare.compare(original, revised, compare_forms: false)
   end
 
+  test "empty page selections keep a status page in standalone and embedded reviews" do
+    original = render("First")
+    assert {:ok, metadata} = Info.put(original, title: "Revision")
+    opts = [pages: :changed, summary: false, ignore_metadata: false]
+
+    for {revised, title, count} <- [
+          {original, "Document comparison", "0 changes"},
+          {metadata, "Document comparison", "1 change"},
+          {render("Second"), "Side by side", "1 change"}
+        ] do
+      assert {:ok, standalone} = Compare.visual(original, revised, opts)
+
+      assert {:ok, %{pdf: embedded}} =
+               Compare.compare(original, revised, [include_pdf: true] ++ opts)
+
+      for pdf <- [standalone, embedded] do
+        assert {:ok, 1} = Info.page_count(pdf)
+        assert {:ok, text} = Text.extract(pdf)
+        assert text =~ title
+        assert text =~ count
+      end
+    end
+  end
+
   test "visual presentations retain selectable source text" do
     original = render("Original text")
     revised = render("Updated text")

@@ -73,7 +73,8 @@ defmodule NativeElixirPdfUtilities.Compare do
   do not rasterize pages. Set `ignore_metadata: false` to include metadata.
   The default position tolerance is 0.5 points.
 
-  Pass `include_pdf: true` to include the review PDF under `:pdf`.
+  Pass `include_pdf: true` to include the review PDF under `:pdf`. The page
+  selection and summary rules in `visual/3` also apply to embedded reviews.
   """
   @spec compare(binary(), binary(), [option()]) :: result(report())
   def compare(original, revised, opts \\ []), do: run(:compare, original, revised, opts)
@@ -85,8 +86,10 @@ defmodule NativeElixirPdfUtilities.Compare do
 
   @doc """
   Returns a review PDF. Choose `presentation: :side_by_side` (default),
-  `:tracked_changes` or `:overlay`. Use `pages: :changed` to limit review pages
-  and `summary: false` to omit the summary.
+  `:tracked_changes` or `:overlay`. Use `pages: :changed` to keep changed pages
+  and pages with warnings. Set `summary: false` to omit the summary when there
+  are review pages. If no pages qualify, the PDF still contains a status page,
+  for example when the documents match or only metadata changed.
   """
   @spec visual(binary(), binary(), [option()]) :: result(binary())
   def visual(original, revised, opts \\ []), do: run(:visual, original, revised, opts)
