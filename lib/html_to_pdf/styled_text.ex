@@ -16,6 +16,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
     end
   end
 
+  @doc false
   @spec heading_anchor(map()) :: map() | nil
   def heading_anchor(block) do
     if level = heading_level(block) do
@@ -67,6 +68,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.StyledText do
     end)
   end
 
+  @doc false
   @spec descendant_text([map()], :baseline | :bookmark | :label | :link) :: String.t()
   def descendant_text(children, purpose) do
     Enum.map_join(children, "", fn child ->
