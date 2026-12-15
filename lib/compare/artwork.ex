@@ -31,6 +31,7 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
           stroke: [0.0, 0.0, 0.0],
           opacity: %{},
           clip: nil,
+          form_clip: nil,
           line: %{"w" => 1.0, "J" => 0.0, "j" => 0.0, "M" => 10.0, "d" => {[], 0.0}},
           font: nil,
           mode: 0,
@@ -110,13 +111,29 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
 
       %{form: %{instructions: instructions} = form} ->
         with {:ok, transformed} <- transform(form.matrix, state, "Do"),
-             {:ok, dictionary} <- Reader.dictionary(context.document, form.source_ref) do
+             {:ok, dictionary} <- Reader.dictionary(context.document, form.source_ref),
+             {:ok, [x, y, u, v]} <-
+               PdfValidator.number_array(context.document, dictionary["BBox"], 4) do
           resources = Map.get(dictionary, "Resources", graphics.resources)
 
           scope =
             if Map.has_key?(dictionary, "Resources"), do: form.source_ref, else: graphics.scope
 
-          child = %{transformed.graphics | resources: resources, scope: scope}
+          # A form clips in its own coordinates, even when it inherits resources.
+          matrix = transformed.graphics.ctm
+          box = points("re", [x, y, u - x, v - y], matrix)
+
+          clip =
+            case {matrix, graphics.form_clip} do
+              {[a, b, c, d, _, _], parent}
+              when parent != :oblique and ((a == 0 and d == 0) or (b == 0 and c == 0)) ->
+                intersect(parent, bounds(box))
+
+              _ ->
+                :oblique
+            end
+
+          child = %{transformed.graphics | resources: resources, scope: scope, form_clip: clip}
           nested = %{state | graphics: child, stack: [], path: []}
 
           with {:ok, result} <- walk(instructions, nested, context) do
@@ -252,6 +269,8 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
 
       style = Map.merge(style, graphics.opacity)
       state = if graphics.clip, do: warn(state, :unsupported_graphics), else: state
+      # Text extraction estimates advances, not the ink bounds of individual glyphs.
+      state = if graphics.form_clip, do: warn(state, :form_clip), else: state
       index = map_size(state.text_styles)
 
       %{
@@ -317,39 +336,69 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
       %{state | path: []}
     else
       box = bounds(points)
-      state = check_clip(state, box)
-      path = Enum.map(state.path, fn {op, points} -> {op, normalize(points, box)} end)
+      clip = state.graphics.form_clip
 
-      fill =
-        if operator in @fill, do: {state.graphics.fill, state.graphics.opacity[:fill_opacity]}
+      case {state.path, operator, clip} do
+        {[{"re", [{x, y}, {u, v}, {w, z}, _]}], op, [_ | _]}
+        when op in @fill and op not in @stroke and ((x == u and v == z) or (y == v and u == w)) ->
+          case intersect(clip, box) do
+            [l, b, r, t] when l >= r or b >= t -> %{state | path: []}
+            visible -> vector(state, page, operator, visible, box)
+          end
 
-      stroke =
-        if operator in @stroke do
-          graphics = state.graphics
-          [a, b, c, d, _, _] = graphics.ctm
-          width = graphics.line["w"]
-          # The transformed circular pen is an ellipse. Compare its effective
-          # dimensions independently of rotations of the input coordinate system.
-          pen =
-            {width * :math.sqrt(a * a + c * c), width * :math.sqrt(b * b + d * d),
-             width * width * (a * b + c * d)}
+        _ ->
+          vector(state, page, operator, box, box)
+      end
+    end
+  end
 
-          {graphics.stroke, Map.put(graphics.line, "w", pen), graphics.opacity[:stroke_opacity]}
-        end
+  defp vector(state, page, operator, box, path_box) do
+    state = check_clip(state, box)
+    path = Enum.map(state.path, fn {op, points} -> {op, normalize(points, path_box)} end)
 
-      vector = %{
-        key: digest({operator, path, fill, stroke}),
-        rect: Geometry.rect(page, box),
-        paint_index: state.paint_index,
-        paint: operator
-      }
+    fill =
+      if operator in @fill, do: {state.graphics.fill, state.graphics.opacity[:fill_opacity]}
 
-      %{state | path: [], vectors: [vector | state.vectors], paint_index: state.paint_index + 1}
+    stroke =
+      if operator in @stroke do
+        graphics = state.graphics
+        [a, b, c, d, _, _] = graphics.ctm
+        width = graphics.line["w"]
+        # The transformed circular pen is an ellipse. Compare its effective
+        # dimensions independently of rotations of the input coordinate system.
+        pen =
+          {width * :math.sqrt(a * a + c * c), width * :math.sqrt(b * b + d * d),
+           width * width * (a * b + c * d)}
+
+        {graphics.stroke, Map.put(graphics.line, "w", pen), graphics.opacity[:stroke_opacity]}
+      end
+
+    vector = %{
+      key: digest({operator, path, fill, stroke}),
+      rect: Geometry.rect(page, box),
+      paint_index: state.paint_index,
+      paint: operator
+    }
+
+    %{state | path: [], vectors: [vector | state.vectors], paint_index: state.paint_index + 1}
+  end
+
+  defp intersect(parent, [l, b, r, t] = box) do
+    case parent do
+      nil -> box
+      [x, y, u, v] -> [max(x, l), max(y, b), min(u, r), min(v, t)]
     end
   end
 
   # A rectangular clip enclosing the whole painted object leaves its appearance intact.
   defp check_clip(state, [left, bottom, right, top]) do
+    state =
+      case state.graphics.form_clip do
+        nil -> state
+        [x0, y0, x1, y1] when left >= x0 and bottom >= y0 and right <= x1 and top <= y1 -> state
+        _ -> warn(state, :form_clip)
+      end
+
     case state.graphics.clip do
       [x0, y0, x1, y1] when left < x0 or bottom < y0 or right > x1 or top > y1 ->
         warn(state, :unsupported_graphics)

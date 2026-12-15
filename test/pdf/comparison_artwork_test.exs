@@ -1,6 +1,7 @@
 defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
   use ExUnit.Case, async: true
 
+  alias NativeElixirPdfUtilities.{Compare, Text}
   alias NativeElixirPdfUtilities.Compare.{Artwork, Geometry}
   alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
   alias NativeElixirPdfUtilities.TestSupport.Paths
@@ -14,6 +15,77 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     "BitsPerComponent" => 8,
     "ColorSpace" => {:name, "DeviceRGB"}
   }
+
+  test "nested form boxes clip repeated fills in page space and restore the caller" do
+    render = fn edge ->
+      form = %{
+        "Subtype" => {:name, "Form"},
+        "BBox" => [0, 0, edge, 100],
+        "Resources" => %{"XObject" => %{"Child" => ref(6)}}
+      }
+
+      child = %{"Subtype" => {:name, "Form"}, "BBox" => [0, 0, 100, 100]}
+
+      document(
+        "/Fm Do q 0 1 -1 0 100 0 cm /Fm Do Q 95 95 4 4 re f",
+        %{"XObject" => %{"Fm" => ref(5)}},
+        [
+          {5, 0, {:stream, form, "/Child Do"}},
+          {6, 0, {:stream, child, "25 25 60 50 re f"}}
+        ]
+      )
+    end
+
+    full = render.(100)
+
+    for mode <- [:strict, :visual] do
+      assert {:ok, %{changed?: false, complete?: true}} =
+               Compare.compare(full, render.(90), mode: mode)
+
+      assert {:ok, %{changes: [%{action: :removed}, %{action: :removed}], complete?: true}} =
+               Compare.compare(full, render.(20), mode: mode)
+
+      assert {:ok, %{changed?: true, complete?: true}} =
+               Compare.compare(full, render.(50), mode: mode)
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(full, render.(20), mode: :content)
+  end
+
+  test "unresolved form clips retain the affected page in a changed-only review" do
+    form = %{"Subtype" => {:name, "Form"}, "BBox" => [0, 0, 5, 5]}
+
+    draw = fn matrix, content ->
+      resources = %{
+        "XObject" => %{"Fm" => ref(5), "Image" => ref(6)},
+        "Font" => %{"F" => %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}}
+      }
+
+      document("/Fm Do", resources, [
+        {5, 0, {:stream, Map.put(form, "Matrix", matrix), content}},
+        {6, 0, {:stream, @image, <<1, 2, 3>>}}
+      ])
+    end
+
+    for content <- ["10 0 0 10 0 0 cm /Image Do", "BT /F 12 Tf (A) Tj ET", "0 0 m 10 10 l S"] do
+      assert {:ok, [%{warnings: [:form_clip]}]} = extract(draw.([1, 0, 0, 1, 0, 0], content))
+    end
+
+    a = draw.([1, 1, 0, 1, 0, 0], "1 1 1 1 re f")
+    b = draw.([1, 1, 0, 1, 0, 0], "1 1 1 1 re F")
+
+    assert {:ok, %{complete?: false, changed?: false, warnings: warnings, pdf: pdf}} =
+             Compare.compare(a, b, include_pdf: true, pages: :changed, summary: false)
+
+    assert [
+             %{source: :original, page: 1, reason: :form_clip},
+             %{source: :revised, page: 1, reason: :form_clip}
+           ] = warnings
+
+    assert {:ok, text} = Text.extract(pdf)
+    assert text =~ "Side by side"
+    assert text =~ "Partial comparison"
+  end
 
   test "an inline image and a shared nested XObject match across encoding, translation and scale" do
     content = """

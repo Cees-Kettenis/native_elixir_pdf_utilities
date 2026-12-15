@@ -21,6 +21,12 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
   def write(original, revised, report, options) do
     changes = Enum.with_index(report.changes, 1)
     by_page = change_index(changes)
+
+    uncertain =
+      for %{source: side, page: page} <- report[:warnings] || [],
+          into: MapSet.new(),
+          do: {side, page}
+
     sizes = %{original: original.comparison_sizes, revised: revised.comparison_sizes}
 
     version =
@@ -31,7 +37,9 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
       reviews =
         for pair <- report.pages,
             edits = page_edits(pair, by_page),
-            options.pages == :all or edits != [] or pair.action != :matched do
+            options.pages == :all or edits != [] or pair.action != :matched or
+              MapSet.member?(uncertain, {:original, pair.original}) or
+              MapSet.member?(uncertain, {:revised, pair.revised}) do
           sheet(pair, edits, sizes, options.presentation, report.complete?, font)
         end
 
