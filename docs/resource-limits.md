@@ -42,11 +42,10 @@ already exists. A failed installation reports the path and filesystem reason.
 | Unexpected worker exit, including a GC heap kill | `:operation_worker_failed` |
 | Short-lived or native allocations | Memory sampling can miss peaks and excludes native allocations, persistent caches and helper processes. Native calls can finish after a timeout. |
 
-On x86-64 GNU/Linux, Resvg 0.6.0 occupies an ordinary BEAM scheduler during
-SVG conversion, bounds queries and font database setup. Cap concurrent
-conversions to reduce delays for unrelated requests. For hard CPU, memory or
-cancellation limits on native work, run the renderer in a separate OS process
-with OS-level limits.
+ElixirResvg runs SVG conversion, bounds queries and font database setup on
+BEAM dirty CPU schedulers. Limit concurrent conversions to avoid queuing
+other CPU-intensive native work. For hard CPU, memory or cancellation limits,
+run the renderer in a separate OS process with OS-level limits.
 
 Resolvers and font-cache loaders run in the operation worker. Cancelling a
 worker stops its font-cache loader without blocking unrelated misses.
@@ -104,7 +103,8 @@ and fixed format limits also apply, including the 65,535 PDF CID maximum,
 Raster checks include estimated working buffers. A 16-bit RGBA image needs
 eight decoded bytes per pixel before additional PNG buffers. Each SVG use
 charges for parsing, geometry and drawing surfaces. A cached PNG skips
-those conversion charges.
+those conversion charges. The SVG renderer accepts at most 32,768 pixels
+per axis and a parser depth of 1,024, even if you raise the shared limits.
 
 SVG transforms, filters and embedded content count in the estimates.
 Patterns, markers, masks and filter images can produce intermediate regions

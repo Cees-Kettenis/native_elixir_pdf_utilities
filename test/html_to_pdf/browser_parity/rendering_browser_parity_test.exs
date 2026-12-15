@@ -1007,14 +1007,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
     # Both engines can conform while producing different glyph pixels:
     # https://www.w3.org/TR/SVG2/painting.html#TextRenderingProperty
     # User-approved 2% changed-pixel allowance; retain the 1% mean-delta limit.
-    # A separate Resvg fractional-pattern spacing defect is still unresolved.
     # Evidence: tmp/paint-server-root-cause/root-cause.json; original strict result 1.6713%.
     {"inline_svg_text_paint_servers.html", [max_changed_ratio: 0.02, max_average_delta: 0.01]},
     {"inline_svg_patterns_markers.html", [max_changed_ratio: 0.01, max_average_delta: 0.01]},
     {"inline_svg_filters.html", [max_changed_ratio: 0.01, max_average_delta: 0.01]},
-    # awaiting upstream fixes for resvg
-    # https://github.com/linebender/resvg/pull/1164 is awaiting a wrapper release.
-    {"inline_svg_filter_images.html", [max_changed_ratio: 0.05, max_average_delta: 0.015]},
+    {"inline_svg_filter_images.html", [max_changed_ratio: 0.01, max_average_delta: 0.01]},
     # this is a known chrome bug: local feImage text triggers viewport scaling.
     # Chromium svg_fe_image.cc: ComputeViewportAdjustmentScale, crbug/260709.
     # This case also exposes Chrome's different SourceGraphic input clipping.
@@ -2180,8 +2177,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
         case fixture do
           "inline_svg_filter_offsets.html" -> 0.10
           "inline_svg_filter_text_inputs.html" -> 0.03
-          # awaiting upstream fixes for resvg
-          "inline_svg_filter_images.html" -> 0.05
           "inline_svg_text_paint_servers.html" -> 0.02
           "inline_svg_text_font_attributes.html" -> 0.02
           "mathml_token_fraction_stix_text.html" -> 0.012
@@ -2195,13 +2190,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
         "inline_svg_filter_offsets.html" ->
           assert Keyword.fetch!(thresholds, :max_average_delta) == 0.03
 
-        # awaiting upstream fixes for resvg
-        "inline_svg_filter_images.html" ->
-          assert Keyword.fetch!(thresholds, :max_average_delta) == 0.015
-
         fixture
         when fixture in [
                "inline_svg_filter_text_inputs.html",
+               "inline_svg_filter_images.html",
                "inline_svg_text_paint_servers.html",
                "inline_svg_text_font_attributes.html",
                "mathml_token_fraction_stix_text.html"
@@ -5493,9 +5485,7 @@ for group <- 0..7 do
             {name, List.to_tuple(bounds)}
           end)
 
-        # awaiting upstream fixes for resvg
-        # https://github.com/linebender/resvg/pull/1166
-        # Only the text-path sample receives this allowance.
+        # Text along a path still differs from Chromium at about 1.02% of this region.
         region_thresholds =
           if @fixture_sheet["name"] == "svg_text_filters_masks_sheet.html" do
             %{"inline_svg_text_paths.html" => %{max_changed_ratio: 0.011}}

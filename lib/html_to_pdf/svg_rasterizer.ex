@@ -1,6 +1,7 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
   @moduledoc false
-  alias NativeElixirPdfUtilities.HtmlToPdf.{RenderCache, ResourceContext, PngDecoder}
+  alias NativeElixirPdfUtilities.HtmlToPdf.{RenderCache, ResourceContext, PngDecoder, SvgStaging}
+  alias NativeElixirPdfUtilities.Limits
 
   alias NativeElixirPdfUtilities.Validators.{
     HtmlValidator,
@@ -18,7 +19,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
     rasterize(svg, options, budget, fonts, %{mode: :image})
   end
 
-  @doc "Converts self-contained approved SVG through the existing resvg dependency."
+  @doc "Converts self-contained approved SVG with ElixirResvg."
   @spec rasterize(term(), term(), HtmlValidator.image_budget() | nil, term(), term()) ::
           {:ok, binary()} | {:error, {atom(), map()}}
   def rasterize(svg, options, budget, fonts, context) do
@@ -149,49 +150,62 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
           {:ok, tuple() | nil} | {:error, {atom(), map()}}
   def measure_bounds(source, id, context \\ %{mode: :image}) do
     with {:ok, request} <- SvgConverterValidator.prepare_bounds(source, id, context) do
-      with_staging(fn directory ->
-        path = Path.join(directory, "bounds.svg")
+      request.source
+      |> ElixirResvg.bounds(request.id,
+        fonts: :none,
+        max_depth: native_depth()
+      )
+      |> SvgConverterValidator.bounds_result(id)
+    end
+  end
 
-        with :ok <- File.write(path, request.source, [:binary, :exclusive]) do
-          Resvg.query_all(path, skip_system_fonts: true, resources_dir: directory)
-          |> SvgConverterValidator.bounds_result(id)
+  # ElixirResvg accepts a parser depth up to 1,024 for both queries and rendering.
+  defp native_depth, do: min(Limits.get(:max_depth), 1024)
+
+  defp convert(request) do
+    if request.fonts == [] do
+      render(request, :none)
+    else
+      # Only the file-based font builder supports the approved generic family mappings.
+      # Snapshot validated bytes without reopening any caller-provided path.
+      SvgStaging.with_directory(fn directory ->
+        with {:ok, files} <-
+               Enum.reduce_while(request.fonts, {:ok, []}, fn bytes, {:ok, files} ->
+                 path = Path.join(directory, Integer.to_string(length(files)) <> ".ttf")
+
+                 case File.write(path, bytes, [:binary, :exclusive]) do
+                   :ok -> {:cont, {:ok, [path | files]}}
+                   error -> {:halt, error}
+                 end
+               end),
+             {:ok, fontdb} <-
+               ElixirResvg.init_fontdb(
+                 request.options ++ [font_files: Enum.reverse(files), skip_system_fonts: true]
+               ) do
+          render(request, fontdb)
         end
       end)
     end
-  end
+    |> case do
+      {:error, reason} when is_atom(reason) or is_binary(reason) ->
+        SvgConverterValidator.staging_error(reason)
 
-  # The converter accepts font files, so snapshot only bytes already authorized
-  # by the canonical font validator. No caller path is read here.
-  defp convert(request) do
-    with_staging(fn directory ->
-      with {:ok, files} <-
-             Enum.reduce_while(request.fonts, {:ok, []}, fn bytes, {:ok, files} ->
-               path = Path.join(directory, Integer.to_string(length(files)) <> ".ttf")
-
-               case File.write(path, bytes, [:binary, :exclusive]) do
-                 :ok -> {:cont, {:ok, [path | files]}}
-                 error -> {:halt, error}
-               end
-             end),
-           {:ok, fontdb} <-
-             Resvg.init_fontdb(
-               request.options ++ [font_files: Enum.reverse(files), skip_system_fonts: true]
-             ),
-           result <-
-             Resvg.svg_string_to_png_binary(
-               request.source,
-               request.options ++
-                 [resources_dir: directory, skip_system_fonts: true, fontdb: fontdb]
-             ) do
-        SvgValidator.conversion_result(result)
-      end
-    end)
-  end
-
-  defp with_staging(operation) do
-    case NativeElixirPdfUtilities.HtmlToPdf.SvgStaging.with_directory(operation) do
-      {:error, reason} when is_atom(reason) -> SvgConverterValidator.staging_error(reason)
-      result -> result
+      result ->
+        result
     end
+  end
+
+  defp render(request, fonts) do
+    # The legacy sizing API can round a fitted dimension past the admitted canvas.
+    request.source
+    |> ElixirResvg.render(
+      request.options ++
+        [
+          fonts: fonts,
+          max_pixels: request.options[:width] * request.options[:height],
+          max_depth: native_depth()
+        ]
+    )
+    |> SvgValidator.conversion_result()
   end
 end

@@ -22,7 +22,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage do
     SvgDocumentImageValidator.prepare(source, budget, origin, host, fonts, opts)
   end
 
-  @doc "Extracts the issued SVG at its used root and converts it to PNG with the established Resvg converter."
+  @doc "Extracts the issued SVG at its used root and converts it to PNG with ElixirResvg."
   @spec compose(term(), term(), term(), term()) ::
           {:ok, map() | :skipped} | {:error, {atom(), map()}}
   def compose(descriptor, width, height, layout_context \\ nil) do

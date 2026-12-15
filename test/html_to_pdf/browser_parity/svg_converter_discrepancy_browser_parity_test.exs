@@ -17,23 +17,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterDiscrepancyBrowserParit
   end
 
   for {name, width, height, scale, mismatch, changed_ratio, average_delta} <- [
-        # awaiting upstream fixes for resvg
-        # https://github.com/linebender/resvg/pull/1171
-        {"fractional_pattern", 160, 48, 2, false, 0.26, 0.15},
-        # awaiting upstream fixes for resvg
-        # https://github.com/linebender/resvg/pull/1172
-        {"linear_gradient", 80, 40, 2, false, 0.92, 0.20},
-        # awaiting upstream fixes for resvg
-        # Every pixel differs in this mask; average color error remains bounded.
-        # https://github.com/linebender/resvg/pull/1172
-        {"linear_mask", 80, 40, 2, false, 1.0, 0.20},
+        # The 13 fractional stripe edges differ by one sample column each at 2x.
+        {"fractional_pattern", 160, 48, 2, false, 0.045, 0.005},
+        {"linear_gradient", 80, 40, 2, false, 0.01, 0.01},
+        {"linear_mask", 80, 40, 2, false, 0.01, 0.01},
         {"filter_input_region", 80, 40, 2, true, 0.01, 0.01},
-        # awaiting upstream fixes for resvg
-        # https://github.com/linebender/resvg/pull/1173
-        {"marker_degenerate_tangent", 60, 60, 2, false, 0.05, 0.03},
-        # awaiting upstream fixes for resvg
-        # https://github.com/linebender/resvg/pull/1173
-        {"marker_closed_join", 70, 70, 2, false, 0.05, 0.025},
+        {"marker_degenerate_tangent", 60, 60, 2, false, 0.01, 0.01},
+        {"marker_closed_join", 70, 70, 2, false, 0.01, 0.01},
         {"marker_child_percentages", 60, 40, 2, false, 0.01, 0.01},
         # awaiting upstream fixes for resvg
         # https://github.com/linebender/resvg/pull/1174
@@ -57,9 +47,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterDiscrepancyBrowserParit
       assert {:ok, actual} = SvgRasterizer.rasterize(source, options, nil)
 
       assert {:ok, standalone} =
-               Resvg.svg_string_to_png_binary(
+               ElixirResvg.render(
                  source,
-                 options ++ [skip_system_fonts: true, resources_dir: System.tmp_dir!()]
+                 options ++ [skip_system_fonts: true]
                )
 
       assert actual == standalone

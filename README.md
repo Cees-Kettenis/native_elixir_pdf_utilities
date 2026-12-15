@@ -62,14 +62,18 @@ end
 ```
 
 Install the OTP `xmerl` application if your distribution packages it separately.
-SVG rendering (`resvg`) and system font discovery (`elixir_font_discovery`)
-both have precompiled binaries for x86-64 and ARM64 on macOS and glibc Linux,
-and for x86-64 on Windows (GNU and MSVC). When compiling dependencies, allow
-access to both projects’ GitHub release assets or prepopulate the
-RustlerPrecompiled cache for the target platform.
+Mix downloads and verifies precompiled binaries for SVG rendering
+([`elixir_resvg`](https://hex.pm/packages/elixir_resvg)) and system font discovery
+([`elixir_font_discovery`](https://hex.pm/packages/elixir_font_discovery))
+during compilation. Both packages provide x86-64 builds for Linux with
+glibc 2.35 or newer, Intel macOS and Windows with MSVC. No Rust toolchain
+is needed on these targets.
 
-On GNU/Linux, install the Fontconfig runtime library. For a musl deployment,
-provide a compatible build of `elixir_font_discovery` or use a glibc runtime image.
+Allow access to both projects' GitHub release assets at build time or
+prepopulate the RustlerPrecompiled cache. On Linux, install the Fontconfig
+runtime library. ARM64 and Windows GNU deployments need a compatible
+[ElixirResvg build](https://hexdocs.pm/elixir_resvg/guides.html#installation).
+On musl Linux, provide compatible builds of both dependencies or use a glibc image.
 
 ## License
 

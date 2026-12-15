@@ -44,8 +44,9 @@ Morphology and convolution filters have a configurable
 combinations whose work cannot be bounded return `:resource_limit_exceeded`
 before conversion. Reduce raster dimensions, filter radius, kernel size or reuse.
 
-SVG conversion uses Resvg and can differ from browser rendering, particularly
-for gradients, filters, masks, markers and text paths. Check complex artwork
-against the output you need. See [diagnostics](diagnostics.md) for conversion
+SVG conversion uses [ElixirResvg](https://hexdocs.pm/elixir_resvg/).
+Fractional pattern edges and clipped filter inputs can differ from Chromium.
+Strokes can disappear on canvases only one or two pixels high. Check small
+artwork at its final size. See [diagnostics](diagnostics.md) for conversion
 failures and [HTML and CSS support](html-to-pdf-compatibility.md#images-and-backgrounds)
 for image sizing and styling.

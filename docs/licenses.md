@@ -328,15 +328,15 @@ are not included in this library's Hex package. When redistributing a built
 application, retain the notices and provide the source access required by the
 licenses of the dependencies you ship.
 
-SVG conversion uses the published [Resvg Hex package](https://hex.pm/packages/resvg).
-The Elixir binding retains its [MIT license](https://github.com/mrdotb/resvg_nif/blob/v0.6.0/LICENSE.md).
-Its Rust `resvg` and `usvg` 0.47.0 crates declare `Apache-2.0 OR MIT`, and
+SVG conversion uses the published [ElixirResvg Hex package](https://hex.pm/packages/elixir_resvg).
+The Elixir binding retains its [MIT license](https://github.com/Cees-Kettenis/elixir_resvg/blob/v0.51.0/LICENSE).
+Its Rust `resvg` and `usvg` 0.51.0 crates declare `Apache-2.0 OR MIT`, and
 `tiny-skia` 0.12.0 declares `BSD-3-Clause`. Other transitive crates retain their
 own notices and license terms.
 
-The dependency's [native loader](https://github.com/mrdotb/resvg_nif/blob/v0.6.0/lib/resvg/native.ex)
+The dependency's [native loader](https://github.com/Cees-Kettenis/elixir_resvg/blob/v0.51.0/lib/elixir_resvg/native.ex)
 selects a platform-specific archive from the upstream GitHub release.
-Its [checksum manifest](https://github.com/mrdotb/resvg_nif/blob/v0.6.0/checksum-Elixir.Resvg.Native.exs)
+Its [checksum manifest](https://github.com/Cees-Kettenis/elixir_resvg/blob/v0.51.0/checksum-Elixir.ElixirResvg.Native.exs)
 records the archive names, NIF ABI versions, platform targets and SHA-256 hashes.
 RustlerPrecompiled verifies the downloaded archive against that manifest.
 These hashes identify the expected downloads. Verifying the Rust dependencies
