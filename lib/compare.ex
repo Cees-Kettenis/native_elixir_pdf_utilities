@@ -171,13 +171,13 @@ defmodule NativeElixirPdfUtilities.Compare do
       with {:ok, originals} <- extract(left, :original, options),
            {:ok, revisions} <- extract(right, :revised, options),
            pairs = Pages.match(originals, revisions, options),
-           {:ok, fields} <- Fields.changes(left, right, pairs, options) do
+           {:ok, fields, form_warnings} <- Fields.changes(left, right, pairs, options) do
         changes =
           Pages.changes(originals, revisions, pairs, options) ++
             Text.changes(originals, revisions, pairs, options) ++
             Graphics.changes(originals, revisions, pairs, options) ++ fields
 
-        warnings = Enum.flat_map(originals ++ revisions, & &1.warnings)
+        warnings = Enum.flat_map(originals ++ revisions, & &1.warnings) ++ form_warnings
         {:ok, report(options.mode, pairs, changes, warnings)}
       end
     end

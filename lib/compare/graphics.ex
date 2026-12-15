@@ -103,7 +103,9 @@ defmodule NativeElixirPdfUtilities.Compare.Graphics do
 
   # Reordering disjoint drawings has no effect. Only inspect pairs whose
   # relative paint order changed, stopping at the first overlapping region.
-  defp paint_order(matches, pair) do
+  @doc false
+  @spec paint_order([{map(), map()}], map()) :: [map()]
+  def paint_order(matches, pair) do
     if Enum.all?(matches, fn {a, b} -> a.paint_index == b.paint_index end) do
       []
     else

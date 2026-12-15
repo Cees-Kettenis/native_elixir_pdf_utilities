@@ -268,7 +268,8 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
       }
 
       style = Map.merge(style, graphics.opacity)
-      state = if graphics.clip, do: warn(state, :unsupported_graphics), else: state
+      style = if graphics.clip, do: Map.put(style, :clip, graphics.clip), else: style
+      state = if graphics.clip, do: warn(state, :clipped_text), else: state
       # Text extraction estimates advances, not the ink bounds of individual glyphs.
       state = if graphics.form_clip, do: warn(state, :form_clip), else: state
       index = map_size(state.text_styles)

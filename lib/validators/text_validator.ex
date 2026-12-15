@@ -1158,7 +1158,9 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     end
   end
 
-  defp preparation_stats(preparation_context) do
+  @doc false
+  @spec preparation_stats(preparation_context()) :: preparation_stats()
+  def preparation_stats(preparation_context) do
     %{
       unique_streams: map_size(preparation_context.decoded_streams),
       decoded_bytes: preparation_context.decoded_bytes,

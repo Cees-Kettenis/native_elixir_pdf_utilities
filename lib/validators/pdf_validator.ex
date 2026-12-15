@@ -1067,6 +1067,7 @@ defmodule NativeElixirPdfUtilities.Validators.PdfValidator do
                      Map.delete(object.value, "Length"),
                      seen
                    ) do
+              charge_stream_work(byte_size(object.stream), ref)
               {:ok, {:stream, signature, :crypto.hash(:sha256, object.stream)}}
             end
           else

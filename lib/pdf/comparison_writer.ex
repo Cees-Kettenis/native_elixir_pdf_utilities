@@ -61,10 +61,12 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
   end
 
   defp change_index(changes) do
-    for {change, _} = edit <- changes,
+    for {change, id} <- changes,
         side <- [:original, :revised],
-        number = get_in(change, [side, :page]) do
-      {{side, number}, edit}
+        item = change[side],
+        location <- Map.get(item, :widgets, [item]),
+        number = location[:page] do
+      {{side, number}, {change, id, side, location}}
     end
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
   end
@@ -72,8 +74,12 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
   defp page_edits(pair, index) do
     (Map.get(index, {:original, pair.original}, []) ++
        Map.get(index, {:revised, pair.revised}, []))
-    |> Enum.uniq_by(&elem(&1, 1))
-    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.group_by(&elem(&1, 1))
+    |> Enum.sort()
+    |> Enum.map(fn {id, [{change, _, _, _} | _] = entries} ->
+      regions = Enum.map(entries, fn {_, _, side, item} -> {side, item} end)
+      {Map.put(change, :regions, regions), id}
+    end)
   end
 
   defp summaries(changes, report, font) do
@@ -201,8 +207,7 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
     # A deletion has no revised region. On the tracked sheet mark its former
     # location, even though only the revised artwork is shown.
     for {change, id} <- edits,
-        side <- [:original, :revised],
-        item = change[side],
+        {side, item} <- change.regions,
         item[:page] == pair[side],
         [l, t, r, b] <- [item[:rect]],
         frame =
@@ -408,7 +413,19 @@ defmodule NativeElixirPdfUtilities.Pdf.ComparisonWriter do
   defp widget_artwork(source, include?) do
     if include? and Map.has_key?(source.catalog, "AcroForm") do
       with {:ok, form} <- FormValidator.inspect_document(source),
-           {:ok, placements} <- FormValidator.prepare_flatten(source, form.fields) do
+           fields =
+             Enum.map(form.fields, fn field ->
+               widgets =
+                 Enum.map(field.widgets, fn widget ->
+                   %{
+                     widget
+                     | hidden: widget.hidden or is_nil(FormValidator.normal_appearance(widget))
+                   }
+                 end)
+
+               %{field | widgets: widgets}
+             end),
+           {:ok, placements} <- FormValidator.prepare_flatten(source, fields) do
         artwork =
           placements
           |> Enum.group_by(& &1.widget.page)
