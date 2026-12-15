@@ -126,8 +126,7 @@ defmodule NativeElixirPdfUtilities.Compare.Tokens do
     |> Enum.reject(&(opts.ignore_whitespace and hd(&1).space?))
     |> Enum.map(fn [first | _] = group ->
       text = Enum.map_join(group, & &1.text)
-      styles = group |> Enum.map(& &1.style) |> Enum.dedup()
-      style = if length(styles) == 1, do: first.style, else: Map.put(first.style, :runs, styles)
+      style = word_style(group, opts)
 
       rect =
         Enum.reduce(group, first.rect, fn %{rect: [l, t, r, b]}, [x0, y0, x1, y1] ->
@@ -142,6 +141,24 @@ defmodule NativeElixirPdfUtilities.Compare.Tokens do
         paint_index: first.paint_index
       }
     end)
+  end
+
+  # Join equal adjacent operands before normalization. Run offsets count UTF-8
+  # bytes in the normalized text so composed and decomposed words compare alike.
+  defp word_style([first | rest] = group, opts) do
+    if Enum.all?(rest, &(&1.style == first.style)) do
+      first.style
+    else
+      {runs, _} =
+        group
+        |> Enum.chunk_by(& &1.style)
+        |> Enum.map_reduce(0, fn [start | _] = run, offset ->
+          normalized = run |> Enum.map_join(& &1.text) |> key(opts)
+          {Map.put(start.style, :offset, offset), offset + byte_size(normalized)}
+        end)
+
+      Map.put(first.style, :runs, runs)
+    end
   end
 
   defp painted?(span, page) do

@@ -1,7 +1,7 @@
 defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
   use ExUnit.Case, async: true
 
-  alias NativeElixirPdfUtilities.{Compare, Text}
+  alias NativeElixirPdfUtilities.{Compare, HtmlToPdf, Text}
   alias NativeElixirPdfUtilities.Compare.{Artwork, Geometry}
   alias NativeElixirPdfUtilities.Pdf.{IncrementalWriter, Reader}
   alias NativeElixirPdfUtilities.TestSupport.Paths
@@ -257,6 +257,38 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
       b = draw.(mode, "EUR", tail)
       assert {:ok, %{changed?: false, complete?: true}} = Compare.compare(a, b, mode: :visual)
       assert {:ok, %{changed?: true}} = Compare.compare(a, b)
+    end
+  end
+
+  test "style changes keep their position within a word across operand boundaries" do
+    assert {:ok, a} = HtmlToPdf.render("<span style='color:red'>1</span>234")
+    assert {:ok, b} = HtmlToPdf.render("<span style='color:red'>123</span>4")
+
+    for mode <- [:strict, :visual], ignore <- [true, false] do
+      assert {:ok, %{changes: [%{action: :restyled, original: original, revised: revised}]}} =
+               Compare.compare(a, b, mode: mode, ignore_whitespace: ignore)
+
+      assert original.text == "1234" and revised.text == "1234"
+      assert [%{offset: 0}, %{offset: 1}] = original.style.runs
+      assert [%{offset: 0}, %{offset: 3}] = revised.style.runs
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(a, b, mode: :content)
+    font = %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}
+
+    draw = fn operand ->
+      document("BT /F 12 Tf 1 0 0 rg #{operand} 0 g (4) Tj ET", %{"Font" => %{"F" => font}})
+    end
+
+    assert {:ok, %{changed?: false, complete?: true}} =
+             Compare.compare(draw.("(123) Tj"), draw.("[(1)(2)(3)] TJ"))
+
+    for text <- ["Å", "A\u030A"] do
+      assert {:ok, pdf} = HtmlToPdf.render("<span style='color:red'>#{text}</span>23")
+      assert {:ok, changed} = HtmlToPdf.render("<span style='color:red'>#{text}2</span>3")
+
+      assert {:ok, %{changes: [%{original: %{style: %{runs: [_, %{offset: 2}]}}}]}} =
+               Compare.compare(pdf, changed)
     end
   end
 
