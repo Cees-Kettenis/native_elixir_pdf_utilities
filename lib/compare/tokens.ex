@@ -151,6 +151,19 @@ defmodule NativeElixirPdfUtilities.Compare.Tokens do
       (span.render_mode in [1, 2, 5, 6] and Map.get(paint, :stroke_opacity, 1) > 0)
   end
 
+  # Keep both glyph axes. The bounds alone lose reflection and shear.
+  # Factor out positive scale and translation so placement still uses the caller's tolerance.
+  defp direction(x, y, scale) do
+    length = max(abs(x), abs(y))
+
+    if length == 0 or scale == 0 do
+      [0, 0]
+    else
+      divisor = if scale < 0, do: -length, else: length
+      [Float.round(x / divisor, 8), Float.round(y / divisor, 8)]
+    end
+  end
+
   defp positions(page, span, origin_x, origin_y) do
     unit = page.user_unit
     [a, b, c, d, e, f] = PdfValidator.multiply_matrices(span.ctm, span.text_matrix)
@@ -179,7 +192,9 @@ defmodule NativeElixirPdfUtilities.Compare.Tokens do
     scale = span.font_size * unit
     size = :math.sqrt(x * x + y * y) * abs(scale)
     paint = Map.get(page.text_styles, span.source_index)
-    style = %{size: size, paint: paint, render_mode: span.render_mode}
+    horizontal = Map.get(span, :horizontal_scale, 100)
+    orientation = [direction(a, b, scale * horizontal), direction(c, d, scale)]
+    style = %{size: size, paint: paint, render_mode: span.render_mode, orientation: orientation}
     {left, right} = Enum.min_max([-descent * x * scale, (1 - descent) * x * scale])
     {top, bottom} = Enum.min_max([-descent * y * scale, (1 - descent) * y * scale])
 

@@ -260,6 +260,44 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     end
   end
 
+  test "glyph orientation survives equal bounds and equivalent text and page transforms" do
+    font = %{
+      "Subtype" => {:name, "Type1"},
+      "BaseFont" => {:name, "Helvetica"},
+      "FirstChar" => 65,
+      "LastChar" => 67,
+      "Widths" => [667, 667, 722]
+    }
+
+    draw = fn matrix ->
+      document("BT /F 20 Tf #{matrix} (ABC) Tj ET", %{"Font" => %{"F" => font}})
+    end
+
+    normal = draw.("1 0 0 1 25 50 Tm")
+    mirrored = draw.("-1 0 0 1 66.12 50 Tm")
+
+    for mode <- [:strict, :visual] do
+      assert {:ok, %{changes: [%{action: :restyled, original: a, revised: b}]}} =
+               Compare.compare(normal, mirrored, mode: mode)
+
+      assert Enum.zip(a.rect, b.rect) |> Enum.all?(fn {x, y} -> abs(x - y) < 0.0001 end)
+
+      for transform <- ["0 1 -1 0 50 25 Tm", "1 0 0.2 1 25 50 Tm", "-100 Tz 66.12 50 Td"] do
+        assert {:ok, %{changed?: true}} = Compare.compare(normal, draw.(transform), mode: mode)
+      end
+
+      assert {:ok, %{changed?: false}} =
+               Compare.compare(mirrored, draw.("-100 Tz 66.12 50 Td"), mode: mode)
+
+      assert {:ok, %{changed?: false}} = Compare.compare(normal, draw.("25.5 50 Td"), mode: mode)
+
+      assert {:ok, %{changed?: true}} =
+               Compare.compare(normal, draw.("25.5 50 Td"), mode: mode, position_tolerance: 0.4)
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(normal, mirrored, mode: :content)
+  end
+
   test "dash lengths and phase follow the pen transform only for visible outlines" do
     resources = %{
       "Font" => %{"F" => %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}},

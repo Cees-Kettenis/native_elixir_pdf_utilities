@@ -632,7 +632,9 @@ defmodule NativeElixirPdfUtilities.Text do
 
         span =
           if state.span_parts && is_nil(state.replacement) do
-            Map.put(span, :parts, state.span_parts.(state, decoded))
+            span
+            |> Map.put(:parts, state.span_parts.(state, decoded))
+            |> Map.put(:horizontal_scale, state.horizontal_scale)
           else
             span
           end
