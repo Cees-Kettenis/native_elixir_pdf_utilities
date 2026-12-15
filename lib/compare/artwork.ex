@@ -396,17 +396,121 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
         {graphics.stroke, effective_line(graphics), graphics.opacity[:stroke_opacity]}
       end
 
+    # s, b and b* close the last subpath before stroking, just like h.
+    closed = operator in ~w(s b b*) or match?([{"h", _} | _], state.path)
+    {ink, radius} = stroke_bounds(box, state.path, stroke, closed)
     visible = (fill != nil and elem(fill, 1) != 0) or (stroke != nil and elem(stroke, 2) != 0)
-    state = if visible, do: check_clip(state, box), else: state
+    state = if visible, do: check_clip(state, ink), else: state
 
     vector = %{
       key: digest({operator, path, fill, stroke}),
       rect: Geometry.rect(page, box),
-      paint_index: state.paint_index,
+      ink_rect: Geometry.rect(page, ink),
+      cap_radius: radius * page.user_unit,
+      paint_index: if(visible, do: state.paint_index),
       paint: operator
     }
 
     %{state | path: [], vectors: [vector | state.vectors], paint_index: state.paint_index + 1}
+  end
+
+  # Placement uses the path itself. Paint order and clipping use the area
+  # swept out by the pen, including the end caps of open strokes.
+  defp stroke_bounds(box, path, stroke, closed) do
+    case stroke do
+      {_, %{"w" => {width, height, cross}, "J" => cap, "j" => join, "M" => limit}, alpha}
+      when alpha != 0 ->
+        [left, bottom, right, top] = box
+        straight = match?([{"l", _}, {"m", _}], path)
+
+        {dx, dy} =
+          cond do
+            # A zero-width hairline still paints one device pixel.
+            width == 0 and height == 0 ->
+              {0.5, 0.5}
+
+            straight and cross == 0 and cap == 0 and bottom == top ->
+              {0, height / 2}
+
+            straight and cross == 0 and cap == 0 and left == right ->
+              {width / 2, 0}
+
+            cap == 2 and (cross != 0 or (bottom != top and left != right)) ->
+              {width / :math.sqrt(2), height / :math.sqrt(2)}
+
+            true ->
+              {width / 2, height / 2}
+          end
+
+        ink = [left - dx, bottom - dy, right + dx, top + dy]
+        circular = width == height and cross == 0
+
+        radius =
+          if straight and cap == 1 and circular and (left == right or bottom == top),
+            do: dx,
+            else: 0
+
+        ink =
+          if join == 0 and not straight and length(path) > 1 and limit > 1 do
+            miter_bounds(path, ink, dx, dy, circular, limit, closed)
+          else
+            ink
+          end
+
+        {ink, radius}
+
+      _ ->
+        {box, 0}
+    end
+  end
+
+  # For circular pens, intersect the two offset lines at each corner.
+  # Mixed curves and nonuniform pens use the miter limit as an outer bound.
+  defp miter_bounds(path, [l, b, r, t] = box, dx, dy, circular, limit, closed) do
+    path =
+      case path do
+        [{"h", _} | rest] -> rest
+        _ -> path
+      end
+
+    if circular and match?({"m", _}, List.last(path)) and
+         Enum.all?(Enum.drop(path, -1), &(elem(&1, 0) == "l")) do
+      # Wrap around both end vertices so the closing segment contributes
+      # its joins even when the author started at the sharpest corner.
+      # Zero-length edges have no direction, including a repeated start point.
+      points = path |> Enum.map(fn {_, [point]} -> point end) |> Enum.dedup()
+      points = if closed, do: Enum.dedup(points ++ Enum.take(points, 2)), else: points
+
+      points
+      |> Enum.chunk_every(3, 1, :discard)
+      |> Enum.reduce(box, fn [{a, b}, {x, y}, {c, d}], bounds ->
+        u = x - a
+        v = y - b
+        w = c - x
+        z = d - y
+        first = :math.sqrt(u * u + v * v)
+        second = :math.sqrt(w * w + z * z)
+        denominator = first * second + u * w + v * z
+
+        if denominator > 0 and 2 * first * second <= limit * limit * denominator do
+          offset = dx / denominator
+          x_tip = abs((v * second + z * first) * offset)
+          y_tip = abs((u * second + w * first) * offset)
+          [left, bottom, right, top] = bounds
+
+          [
+            min(left, x - x_tip),
+            min(bottom, y - y_tip),
+            max(right, x + x_tip),
+            max(top, y + y_tip)
+          ]
+        else
+          bounds
+        end
+      end)
+    else
+      [l - dx * (limit - 1), b - dy * (limit - 1), r + dx * (limit - 1), t + dy * (limit - 1)]
+    end
   end
 
   defp effective_line(graphics) do

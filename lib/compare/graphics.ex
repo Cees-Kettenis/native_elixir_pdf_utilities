@@ -117,9 +117,11 @@ defmodule NativeElixirPdfUtilities.Compare.Graphics do
         seen = if text?, do: artwork, else: all
         later = :gb_sets.iterator_from({b.paint_index, nil}, seen)
 
-        case overlap(later, a.rect) do
+        ink = {Map.get(a, :ink_rect, a.rect), Map.get(a, :cap_radius, 0)}
+
+        case overlap(later, ink) do
           nil ->
-            entry = {b.paint_index, a.rect}
+            entry = {b.paint_index, ink}
             artwork = if text?, do: artwork, else: :gb_sets.add(entry, artwork)
             {:cont, {:gb_sets.add(entry, all), artwork}}
 
@@ -143,17 +145,24 @@ defmodule NativeElixirPdfUtilities.Compare.Graphics do
     end
   end
 
-  defp overlap(iterator, [left, top, right, bottom] = rect) do
+  defp overlap(iterator, {[left, top, right, bottom], radius} = ink) do
     case :gb_sets.next(iterator) do
       :none ->
         nil
 
-      {{_, [x, y, u, v]}, rest} ->
+      {{_, {[x, y, u, v], other}}, rest} ->
         PdfValidator.charge_reader_budget(:max_work, 4)
 
-        if x < right and left < u and y < bottom and top < v,
-          do: [max(left, x), max(top, y), min(right, u), min(bottom, v)],
-          else: overlap(rest, rect)
+        # Two capsule bounds may touch at their corners without the round
+        # ends meeting. Measure the gap between the unexpanded centerlines.
+        sum = radius + other
+        dx = max(0, max(x - right, left - u) + sum)
+        dy = max(0, max(y - bottom, top - v) + sum)
+
+        if x < right and left < u and y < bottom and top < v and
+             (sum == 0 or dx * dx + dy * dy < sum * sum),
+           do: [max(left, x), max(top, y), min(right, u), min(bottom, v)],
+           else: overlap(rest, ink)
     end
   end
 

@@ -161,6 +161,107 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     assert images |> List.flatten() |> Enum.uniq_by(& &1.key) |> length() == 6
   end
 
+  test "explicit and implicit closing segments contribute both miter joins" do
+    near = "0 0 1 rg 48 76 4 2 re f "
+    far = "0 0 1 rg 111 40 4 2 re f "
+
+    for operator <- ["s", "b", "b*", "h S", "50 70 l s", "50 70 l h S"] do
+      path = "q 1 0 0 RG 1 0 0 rg 10 w 0 j 50 70 m 80 20 l 20 20 l #{operator} Q "
+
+      for mode <- [:strict, :visual] do
+        assert {:ok, %{changes: [%{subject: :paint_order}]}} =
+                 Compare.compare(document(path <> near), document(near <> path), mode: mode)
+
+        assert {:ok, %{changed?: false, complete?: true}} =
+                 Compare.compare(document(path <> far), document(far <> path), mode: mode)
+      end
+
+      form = %{"Subtype" => {:name, "Form"}, "BBox" => [0, 0, 140, 75]}
+
+      assert {:ok, [%{warnings: [:form_clip]}]} =
+               extract(
+                 document("/Fm Do", %{"XObject" => %{"Fm" => ref(5)}}, [
+                   {5, 0, {:stream, form, path}}
+                 ])
+               )
+    end
+  end
+
+  test "miter tips affect clipping and stacking until the join is beveled" do
+    stroke = "q 1 0 0 RG 10 w 0 j 20 20 m 50 70 l 80 20 l S Q "
+    fill = "q 0 0 1 rg 48 76 4 2 re f Q "
+
+    form = fn edge ->
+      attr = %{"Subtype" => {:name, "Form"}, "BBox" => [0, 0, 100, edge]}
+      document("/Fm Do", %{"XObject" => %{"Fm" => ref(5)}}, [{5, 0, {:stream, attr, stroke}}])
+    end
+
+    for mode <- [:strict, :visual] do
+      assert {:ok, %{changes: [%{subject: :paint_order}]}} =
+               Compare.compare(document(stroke <> fill), document(fill <> stroke), mode: mode)
+
+      assert {:ok, %{complete?: false, warnings: [%{source: :revised, reason: :form_clip}]}} =
+               Compare.compare(form.(100), form.(75), mode: mode)
+
+      assert {:ok, %{changed?: false, complete?: true}} =
+               Compare.compare(
+                 document("1.5 M " <> stroke <> fill),
+                 document("1.5 M " <> fill <> stroke),
+                 mode: mode
+               )
+    end
+
+    red = "q 1 0 0 RG 10 w 1 J 20 50 m 40 50 l S Q "
+    blue = "q 0 0 1 RG 10 w 1 J 48 58 m 80 58 l S Q "
+
+    assert {:ok, %{changed?: false, complete?: true}} =
+             Compare.compare(document(red <> blue), document(blue <> red))
+  end
+
+  test "paint order uses stroke coverage without changing placement or comparing invisible marks" do
+    swap = fn setup, first, second ->
+      red = "q 1 0 0 RG #{first} Q "
+      blue = "q 0 0 1 RG #{second} Q "
+      resources = %{"ExtGState" => %{"Clear" => %{"CA" => 0}}}
+      {document(setup <> red <> blue, resources), document(setup <> blue <> red, resources)}
+    end
+
+    for {setup, first, second} <- [
+          {"10 w ", "10 50 m 110 50 l S", "10 50 m 110 50 l S"},
+          {"10 w ", "50 10 m 50 90 l S", "58 20 m 58 90 l S"},
+          {"0 w ", "10 50 m 90 50 l S", "10 50 m 90 50 l S"},
+          {"10 w 1 J ", "10 50 m 40 50 l S", "45 50 m 80 50 l S"},
+          {"10 w 2 J ", "10 10 m 40 40 l S", "45 45 m 80 80 l S"},
+          {"1 0 0 2 0 0 cm 5 w ", "10 25 m 90 25 l S", "20 29 m 90 29 l S"},
+          {"10 w ", "10 50 m 90 50 l S", "20 51 40 10 re f"}
+        ] do
+      {a, b} = swap.(setup, first, second)
+
+      for mode <- [:strict, :visual] do
+        assert {:ok,
+                %{
+                  complete?: true,
+                  changes: [
+                    %{subject: :paint_order, original: %{page: 1, rect: [l, t, r, bottom]}}
+                  ]
+                }} = Compare.compare(a, b, mode: mode)
+
+        assert l < r and t < bottom
+      end
+
+      assert {:ok, %{changed?: false}} = Compare.compare(a, b, mode: :content)
+    end
+
+    for {setup, second} <- [
+          {"10 w ", "10 60 m 40 60 l S"},
+          {"10 w ", "41 50 m 80 50 l S"},
+          {"10 w ", "/Clear gs 10 50 m 40 50 l S"}
+        ] do
+      {a, b} = swap.(setup, "10 50 m 40 50 l S", second)
+      assert {:ok, %{changed?: false, complete?: true}} = Compare.compare(a, b)
+    end
+  end
+
   test "vectors retain their shape and color independently of placement" do
     content = """
     S 10 20 m 10 50 l S
