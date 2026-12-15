@@ -260,6 +260,62 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     end
   end
 
+  test "dash lengths and phase follow the pen transform only for visible outlines" do
+    resources = %{
+      "Font" => %{"F" => %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}},
+      "ExtGState" => %{"Clear" => %{"CA" => 0}}
+    }
+
+    original = document("2 w [4 4] 2 d BT /F 28 Tf 1 Tr 10 35 Td (USD) Tj ET", resources)
+
+    draw = fn scale, dash ->
+      document(
+        "#{scale} 0 0 2 0 0 cm 1 w #{dash} d BT /F 14 Tf 1 Tr 5 17.5 Td (USD) Tj ET",
+        resources
+      )
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(original, draw.(2, "[2 2] 1"))
+
+    for dash <- ["[4 4] 1", "[2 2] 2"] do
+      assert {:ok, %{changes: [%{action: :restyled}]}} = Compare.compare(original, draw.(2, dash))
+    end
+
+    assert {:ok, [page]} = extract(draw.(1, "[2 2] 1"))
+    assert page.text_styles[0].line.dash_transform == [0.25, 1, 0]
+
+    clear = fn width ->
+      document("/Clear gs #{width} w BT /F 28 Tf 2 Tr 10 35 Td (USD) Tj ET", resources)
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(clear.(1), clear.(4), mode: :visual)
+  end
+
+  test "outlined glyphs use the transformed pen while filled glyphs ignore it" do
+    font = %{"Subtype" => {:name, "Type1"}, "BaseFont" => {:name, "Helvetica"}}
+
+    draw = fn state, mode ->
+      document("#{state} BT /F 28 Tf #{mode} Tr 10 35 Td (USD) Tj ET", %{"Font" => %{"F" => font}})
+    end
+
+    for mode <- [1, 2, 5, 6], comparison <- [:strict, :visual] do
+      thin = draw.("1 w", mode)
+      thick = draw.("4 w", mode)
+
+      assert {:ok, %{changes: [%{action: :restyled, revised: %{page: 1}}]}} =
+               Compare.compare(thin, thick, mode: comparison)
+
+      assert {:ok, %{changed?: false, complete?: true}} =
+               Compare.compare(thin, draw.("q 4 w Q", mode), mode: comparison)
+
+      assert {:ok, %{changed?: false}} = Compare.compare(thin, thick, mode: :content)
+    end
+
+    assert {:ok, %{changed?: false}} = Compare.compare(draw.("1 w", 0), draw.("4 w", 0))
+    assert {:ok, [page]} = extract(draw.("2 0 0 3 0 0 cm 4 w", 1))
+    assert page.text_styles[0].line["w"] == [8, 12, 0]
+  end
+
   test "text styles follow non-empty physical operands and graphics scopes" do
     resources = %{
       "Font" => %{
@@ -278,7 +334,14 @@ defmodule NativeElixirPdfUtilities.ComparisonArtworkTest do
     assert map_size(styles) == 4
     assert styles[0] == %{font: "Helvetica", fill: [0, 1, 0], stroke: nil}
     assert styles[0] == styles[1]
-    assert styles[2] == %{font: nil, fill: nil, stroke: [1, 0, 0]}
+
+    assert styles[2] == %{
+             font: nil,
+             fill: nil,
+             stroke: [1, 0, 0],
+             line: %{"w" => [1.0, 1.0, 0.0], "J" => 0, "j" => 0, "M" => 10, "d" => [[], 0]}
+           }
+
     assert styles[3] == styles[0]
   end
 

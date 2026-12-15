@@ -275,6 +275,19 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
         stroke: if(graphics.mode in [1, 2, 5, 6], do: graphics.stroke)
       }
 
+      style =
+        if style.stroke != nil and graphics.opacity[:stroke_opacity] != 0 do
+          line = effective_line(graphics)
+
+          Map.put(style, :line, %{
+            line
+            | "w" => Tuple.to_list(line["w"]),
+              "d" => Tuple.to_list(line["d"])
+          })
+        else
+          style
+        end
+
       style = Map.merge(style, graphics.opacity)
       style = if graphics.clip, do: Map.put(style, :clip, graphics.clip), else: style
       state = if graphics.clip, do: warn(state, :clipped_text), else: state
@@ -380,15 +393,7 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
     stroke =
       if operator in @stroke do
         graphics = state.graphics
-        [a, b, c, d, _, _] = graphics.ctm
-        width = graphics.line["w"]
-        # The transformed circular pen is an ellipse. Compare its effective
-        # dimensions independently of rotations of the input coordinate system.
-        pen =
-          {width * :math.sqrt(a * a + c * c), width * :math.sqrt(b * b + d * d),
-           width * width * (a * b + c * d)}
-
-        {graphics.stroke, Map.put(graphics.line, "w", pen), graphics.opacity[:stroke_opacity]}
+        {graphics.stroke, effective_line(graphics), graphics.opacity[:stroke_opacity]}
       end
 
     visible = (fill != nil and elem(fill, 1) != 0) or (stroke != nil and elem(stroke, 2) != 0)
@@ -402,6 +407,40 @@ defmodule NativeElixirPdfUtilities.Compare.Artwork do
     }
 
     %{state | path: [], vectors: [vector | state.vectors], paint_index: state.paint_index + 1}
+  end
+
+  defp effective_line(graphics) do
+    [a, b, c, d, _, _] = graphics.ctm
+    width = graphics.line["w"]
+    # The transformed circular pen is an ellipse. Compare its effective
+    # dimensions independently of rotations of the input coordinate system.
+    pen =
+      {width * :math.sqrt(a * a + c * c), width * :math.sqrt(b * b + d * d),
+       width * width * (a * b + c * d)}
+
+    line = Map.put(graphics.line, "w", pen)
+
+    case line["d"] do
+      {[], _phase} ->
+        line
+
+      {lengths, phase} ->
+        PdfValidator.charge_reader_budget(:max_work, length(lengths))
+        # Distances along a path scale with the CTM. Retain the relative axis
+        # scales and shear too when there is no single uniform scale.
+        x = a * a + c * c
+        y = b * b + d * d
+        cross = a * b + c * d
+        scale = :math.sqrt(max(x, y))
+        dash = {Enum.map(lengths, &(&1 * scale)), phase * scale}
+        line = Map.put(line, "d", dash)
+
+        if x == y and cross == 0 do
+          line
+        else
+          Map.put(line, :dash_transform, [x / max(x, y), y / max(x, y), cross / max(x, y)])
+        end
+    end
   end
 
   defp intersect(parent, [l, b, r, t] = box) do
