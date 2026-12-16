@@ -1399,6 +1399,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                     |> Enum.map(fn {line, index} ->
                       %{
                         type: :text,
+                        fitted_editor: widget.source_editor != nil and widget.rotation == 0,
                         text: line,
                         x: text_x(field, line, index, line_count, font, size, width, cells),
                         y: height - 2 - size - if(cells, do: 0, else: index * size * 1.2),

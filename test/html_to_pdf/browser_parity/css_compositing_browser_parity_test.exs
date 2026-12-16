@@ -8,7 +8,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssCompositingBrowserParityTest do
     # All forty effect/transform scenes share one new reference instead of
     # adding an independent browser capture for each property.
     # The 72 DPI filter and perspective crops sample different raster grids.
-    # Keep those edges local to each scene. The whole page stays below 1.25%.
+    # Keep those edges local to each scene.
     stats =
       PdfVisualCompare.assert_browser_match!(
         Paths.fixture("html_to_pdf/browser_parity/css_compositing.html"),
@@ -80,7 +80,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssCompositingBrowserParityTest do
                max_average_delta: if(limit <= 0.02, do: 0.01, else: 0.02)
              }}
           end,
-        max_changed_ratio: 0.0125,
         max_average_delta: 0.01
       )
 

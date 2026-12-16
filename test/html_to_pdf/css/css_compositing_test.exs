@@ -88,6 +88,23 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssCompositingTest do
     refute CssCompositingValidator.paint_group?(%{isolation: :isolate}, [%{boxes: [%{}]}])
   end
 
+  test "only the positioned backdrop of a blended child uses explicit fill edges" do
+    html = """
+    <style>body{margin:0}section{position:relative;width:60pt;height:45pt}</style>
+    <section style="background:red">
+      <div style="position:absolute;background:blue;mix-blend-mode:multiply;width:24pt;height:30pt"></div>
+    </section>
+    <section style="background:lime"></section>
+    """
+
+    assert {:ok, pdf} =
+             HtmlToPdf.render(html, page_size: {120, 120}, margin: 0, compress_streams: false)
+
+    assert pdf =~ "/BM /Multiply"
+    assert pdf =~ ~r/1 0 0 rg [^\n]+ m (?:[^\n]+ l ){4}f Q/
+    assert pdf =~ ~r/0 1 0 rg [^\n]+ 60 45 re f Q/
+  end
+
   test "zero opacity preserves content while using an entirely transparent group" do
     assert {:ok, pdf} =
              HtmlToPdf.render("<div style='opacity:0'>Hidden ink</div>", compress_streams: false)

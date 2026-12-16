@@ -4,6 +4,33 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidatorTest do
   alias NativeElixirPdfUtilities.Validators.WriterValidator
   alias NativeElixirPdfUtilities.HtmlToPdf.{Font, PdfWriter}
 
+  test "fitted text keeps point geometry and skips device coordinates outside the numeric budget" do
+    assert {scale, [a, 0, 0, d, x, y]} = WriterValidator.fitted_text_matrix(2, 5.5, 19.5)
+    assert_in_delta scale * a, 1, 1.0e-12
+    assert_in_delta scale * d, 1, 1.0e-12
+    assert_in_delta scale * x, 2, 1.0e-12
+    assert_in_delta scale * y, 5.5, 1.0e-12
+
+    limit = NativeElixirPdfUtilities.Limits.get(:max_numeric_magnitude)
+    assert WriterValidator.fitted_text_matrix(2, limit, limit) == nil
+
+    box = %{
+      type: :text,
+      text: "Label",
+      font: "Helvetica",
+      font_size: 12,
+      x: 2,
+      y: limit,
+      color: {0, 0, 0},
+      fitted_editor: true
+    }
+
+    assert {:ok, pdf} =
+             PdfWriter.render([%{size: {100, 100}, boxes: [box]}], compress_streams: false)
+
+    assert pdf =~ "2 #{limit} Td"
+  end
+
   test "replacement image and link artwork retain their minimum PDF versions" do
     image = %{
       type: :image,

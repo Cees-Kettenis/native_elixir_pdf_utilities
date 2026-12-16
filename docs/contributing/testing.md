@@ -139,9 +139,8 @@ color, page size, text and visible ink checks. Small regions use their own
 pixel counts and can have explicit limits for glyphs, gradients and filters.
 A region allowance never raises the page limit.
 
-Ordinary pages have a 2% ceiling. Fitted fields and CSS compositing use 1.25%
-because the PDF backends sample fractional glyph positions and filter edges
-differently. Three SVG text fixtures use 2% for [glyph rasterization](https://www.w3.org/TR/SVG2/painting.html#TextRenderingProperty).
+Fitted fields and CSS compositing use the default 1% limit. Three SVG text
+fixtures use the ordinary 2% ceiling for [glyph rasterization](https://www.w3.org/TR/SVG2/painting.html#TextRenderingProperty).
 The README benchmark uses the original 71 templates at 72 DPI. All 85 pages
 must pass the 1% limit.
 

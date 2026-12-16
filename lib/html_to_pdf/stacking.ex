@@ -79,6 +79,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Stacking do
          Map.has_key?(box, :_stacking_path) or
            Map.has_key?(box, :_stacking_root_background) or Map.has_key?(box, :boxes)
        end) do
+      # A positioned parent's fill supplies the backdrop for a composited
+      # child. Resolve ownership before discarding the source-order paths.
+      backdrops =
+        for %{_stacking_path: [{[_ | _] = order, _} | _], css_compositing_scopes: [%{id: id} | _]} <-
+              boxes,
+            id == order,
+            into: %{},
+            do: {Enum.drop(order, -1), true}
+
       boxes
       |> Enum.with_index()
       |> Enum.sort_by(fn {box, index} ->
@@ -116,6 +125,16 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Stacking do
           ]
       end)
       |> Enum.map(fn {box, _index} ->
+        box =
+          case box do
+            %{type: :rect, role: :block_fragment_paint, _stacking_background_order: order}
+            when is_map_key(backdrops, order) ->
+              Map.put(box, :compositing_backdrop, true)
+
+            _ ->
+              box
+          end
+
         # A placed page can be finalized again when furniture is composed. Consume
         # the ancestry so transform groups retain their already resolved paint order.
         box =
