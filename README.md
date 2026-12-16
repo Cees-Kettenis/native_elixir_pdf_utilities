@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE"><img src="https://img.shields.io/hexpm/l/native_elixir_pdf_utilities.svg" alt="License" /></a> <a href="https://hex.pm/packages/native_elixir_pdf_utilities"><img src="https://img.shields.io/hexpm/v/native_elixir_pdf_utilities.svg" alt="Hex.pm" /></a> <a href="https://native-elixir-pdf-utilities.hexdocs.pm/api-reference.html"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a> <img src="https://img.shields.io/badge/elixir-~%3E%201.19-4B275F.svg" alt="Elixir ~> 1.19" />
+  <a href="https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" /></a> <a href="https://hex.pm/packages/native_elixir_pdf_utilities"><img src="https://img.shields.io/hexpm/v/native_elixir_pdf_utilities.svg" alt="Hex.pm" /></a> <a href="https://native-elixir-pdf-utilities.hexdocs.pm/api-reference.html"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a> <img src="https://img.shields.io/badge/elixir-~%3E%201.19-4B275F.svg" alt="Elixir ~> 1.19" />
 </p>
 
 # Native Elixir PDF Utilities
@@ -62,23 +62,10 @@ def deps do
 end
 ```
 
-Install the OTP `xmerl` application if your distribution packages it separately.
-Mix downloads and verifies precompiled binaries for SVG rendering
-([`elixir_resvg`](https://hex.pm/packages/elixir_resvg)) and system font discovery
-([`elixir_font_discovery`](https://hex.pm/packages/elixir_font_discovery))
-during compilation. Both packages provide x86-64 builds for Linux with
-glibc 2.35 or newer, Intel macOS and Windows with MSVC. No Rust toolchain
-is needed on these targets.
-
-Allow access to both projects' GitHub release assets at build time or
-prepopulate the RustlerPrecompiled cache. On Linux, install the Fontconfig
-runtime library. ARM64 and Windows GNU deployments need a compatible
-[ElixirResvg build](https://hexdocs.pm/elixir_resvg/guides.html#installation).
-On musl Linux, provide compatible builds of both dependencies or use a glibc image.
+- **Required.** Install `xmerl` if your Erlang/OTP installation doesn't include it.
+- **Optional on Linux.** Install Fontconfig to use system fonts.
 
 ## License
 
-The library source is MIT licensed. Bundled DejaVu font files use the Bitstream
-Vera license. WHATWG character references, Adobe glyph names and Adobe CMaps
-retain their BSD 3-Clause notices. Brotli dictionary and transform data retain
-Google's MIT notice. See the complete [license texts](docs/licenses.md).
+The library code uses the [MIT license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE).
+See [third-party notices](docs/licenses.md) for bundled fonts, artwork and data.

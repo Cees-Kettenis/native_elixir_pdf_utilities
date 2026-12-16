@@ -1,13 +1,13 @@
 # Comparing PDFs
 
-Use `NativeElixirPdfUtilities.Compare` to find changes between two versions
-of a document. Check whether the comparison was complete before treating
-an empty change list as a match.
+Compare two versions of a document and get a change report, a review PDF, or both.
+
+## Compare two files
 
 ```elixir
 alias NativeElixirPdfUtilities.Compare
 
-case Compare.compare_files("original.pdf", "revised.pdf") do
+case Compare.compare_files("quote.pdf", "revised-quote.pdf") do
   {:ok, %{complete?: false} = report} -> {:review, report.warnings, report.changes}
   {:ok, %{changed?: false}} -> :unchanged
   {:ok, report} -> {:changed, report.changes}
@@ -15,55 +15,78 @@ case Compare.compare_files("original.pdf", "revised.pdf") do
 end
 ```
 
-Each warning identifies the input, page and reason. For example, a
-`:text_clip` warning means glyphs mask later drawing and Compare cannot
-determine exactly which marks remain visible. Inspect the original pages
-when a warning concerns content you rely on. See [Diagnostics](diagnostics.md)
-for failures that prevent comparison.
+**Check `complete?` first.** An incomplete comparison can return an empty
+change list. Inspect the pages listed in `report.warnings` before accepting a match.
 
-## Choose what to compare
+| In the report | What to look for |
+| --- | --- |
+| `report.summary` | Counts by category, such as `text_changes` and `pages_added` |
+| `report.changes` | What changed, with the original and revised values or locations |
+| `report.pages` | How pages match up, including additions, removals and moves |
+| `report.warnings` | Which input and page to inspect, and why. For example, `:text_clip` means text masks part of a drawing. |
 
-The default `:strict` mode checks text, images, layout, page order and form
-fields. Set `ignore_metadata: false` to include metadata. Page numbers start
-at one. Rectangles use points from the top left of the rotated crop box.
-The default position tolerance is 0.5 points.
+Page numbers start at 1. Rectangles use points from the top left of the
+rotated crop box. Text bounds are estimates.
 
-Use `mode: :content` to ignore whitespace and layout by default, or
-`mode: :visual` to skip invisible text. Visual mode compares drawing
-instructions. Equivalent pixels can come from different instructions or
-form resources. Text bounds are estimates.
+## Save a review PDF
 
-## Create a review PDF
-
-For PDF binaries, request the report and review together.
+Use `include_pdf: true` to get the review PDF in the same call as the report.
 
 ```elixir
 alias NativeElixirPdfUtilities.Compare
 
-{:ok, original} = File.read("original.pdf")
-{:ok, revised} = File.read("revised.pdf")
-
 {:ok, report} =
-  Compare.compare(original, revised,
+  Compare.compare_files("quote.pdf", "revised-quote.pdf",
     include_pdf: true,
     pages: :changed,
-    summary: false,
-    presentation: :side_by_side
+    summary: false
   )
 
-{report.complete?, report.warnings, report.pdf}
+File.write!("review.pdf", report.pdf)
 ```
 
-Use `Compare.visual(original, revised, presentation: :overlay)` for just
-`{:ok, pdf}`. The presentation is independent of the comparison mode.
-Choose `:side_by_side` for both pages, `:overlay` for red and cyan differences,
-or `:tracked_changes` for a page with margin notes.
+| `presentation` | Review layout |
+| --- | --- |
+| `:side_by_side` (default) | Original on the left, revision on the right |
+| `:overlay` | Both versions on one page, original in red and revision in cyan |
+| `:tracked_changes` | Changes listed in the page margin |
 
-By default the PDF includes a summary and all pages. `pages: :changed`
-keeps changed pages and pages with warnings. When no pages qualify, both
-APIs keep a status page even with `summary: false`.
+- By default, the review includes a summary and all pages.
+- `pages: :changed` keeps changed pages and pages with warnings.
+- `summary: false` skips the summary. If no pages qualify, you still get one status page.
 
-Both inputs require extraction permission. Supply `:original_password`
-and `:revised_password` separately for protected PDFs. Keep reports and
-review PDFs private. They can contain text and field values from both
-documents, and the review PDF does not inherit their encryption.
+## Compare PDF binaries
+
+If `original` and `revised` contain PDF bytes, choose the result you need.
+
+| Result | Call |
+| --- | --- |
+| Report | `Compare.compare(original, revised)` |
+| Report with PDF | `Compare.compare(original, revised, include_pdf: true)` |
+| PDF only | `Compare.visual(original, revised)` |
+
+## Choose what to compare
+
+`mode` controls which differences count. Even `Compare.visual/3` uses
+`mode: :strict` by default.
+
+| `mode` | What it checks |
+| --- | --- |
+| `:strict` | Text, images, layout, page order and form fields |
+| `:content` | Ignores whitespace and layout by default |
+| `:visual` | Compares drawing instructions and skips invisible text |
+
+Visual mode can flag different drawing instructions that produce identical pixels.
+
+- Set `ignore_metadata: false` to include changes such as a new document title.
+- Set `position_tolerance` to adjust the movement threshold. The default is 0.5 points.
+
+## Protected PDFs
+
+Both PDFs must allow extraction. Pass `original_password:` and
+`revised_password:` separately when needed.
+
+**Review PDFs are unencrypted.** Keep both the report and the review PDF
+private. They can contain text and form values from either input.
+
+See [Diagnostics](diagnostics.md) for errors that prevent comparison.
