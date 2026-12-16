@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.0 - 2026-12-23
+
+### Compare PDFs
+
+- Use `Compare.compare/3` for PDF binaries or `Compare.compare_files/3` for file paths. The report matches pages across revisions and lists changes to text, images, layout and form fields. Check `complete?` and `warnings` before treating two documents as unchanged. [Comparison guide](docs/pdf-comparison.md)
+- Choose `:strict` for the default comparison, `:content` to focus on wording or `:visual` to compare drawing instructions. Set `ignore_metadata: false` to include document information.
+- Generate a side-by-side, overlay or tracked-changes review with `Compare.visual/3`, or pass `include_pdf: true` to get the PDF alongside the report. `pages: :changed` keeps changed pages and pages with warnings. Review PDFs are unencrypted, even when the inputs require passwords.
+
+### HTML rendering and forms
+
+- Button labels now center vertically when there is room. When a label overflows, its first line stays visible.
+- Fixed clipping along the edges of layered CSS backgrounds and improved how blended elements meet their backgrounds.
+- Improved glyph positioning when filling and flattening HTML-generated form fields while preserving the 2 pt inset.
+- Switched SVG rendering from `resvg` to `elixir_resvg` 0.51.0. This corrects `linearRGB` gradients and masks, marker orientation on closed paths and bounds for transformed SVG elements. [SVG rendering limits](docs/image-processing.md)
+- SVG rendering and bounds queries now run on BEAM dirty CPU schedulers. Even with higher application limits, SVG rasters cannot exceed 32,768 pixels per axis and the parser cannot go deeper than 1,024 levels. [Resource limits](docs/resource-limits.md#raster-resources-and-precision)
+
+### PDF Playground
+
+- Compare two uploaded PDFs or try the sample quotes. The metadata editor now loads existing values from PDF 1.7 and 2.0 files.
+
 ## 1.3.0 - 2026-12-12
 
 ### PDF versions and metadata
