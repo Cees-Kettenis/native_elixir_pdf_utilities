@@ -931,14 +931,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
        max_average_delta: 0.01
      ]},
     {"mathml_fractions_ordinary.html", [max_changed_ratio: 0.01, max_average_delta: 0.01]},
-    # Native preserves MathML Core row italic correction and STIX ssty script forms.
-    # Chromium 154 omits that correction and uses ordinary fraction digit forms.
-    # Ordinary STIX prose GPOS kerning is a separate native limitation.
-    # Original mismatch: 1.0664%; simulating only Chromium's missing row gap: 0.9790%.
-    # User-approved 1.2% changed-pixel exception; retain the 1% mean-delta ceiling.
+    # MathML Core adds the inline-end padding and border to the italic
+    # correction before an upright operator. Chromium omits this extra gap.
+    # MathOwnerPaintTest checks the specified advance independently of pixels.
+    # Keep the STIX script forms and the standard 1% page and mean limits.
+    # https://www.w3.org/TR/mathml-core/#layout-algorithms
     # https://www.w3.org/TR/mathml-core/#layout-of-mrow
     # https://github.com/w3c/mathml-core/issues/135
-    {"mathml_token_fraction_stix_text.html", [max_changed_ratio: 0.012, max_average_delta: 0.01]},
+    {"mathml_token_fraction_stix_text.html", [max_changed_ratio: 0.01, max_average_delta: 0.01]},
     {"mathml_radicals.html",
      [
        max_changed_ratio: 0.01,
@@ -2179,7 +2179,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
           "inline_svg_filter_text_inputs.html" -> 0.03
           "inline_svg_text_paint_servers.html" -> 0.02
           "inline_svg_text_font_attributes.html" -> 0.02
-          "mathml_token_fraction_stix_text.html" -> 0.012
           _ -> 0.01
         end
 
@@ -2663,23 +2662,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
             {name, {60 + rem(index, 5) * 348, 60 + div(index, 5) * 270, 300, 195}}
           end)
 
+        # Keep the button label independent of the browser's native border.
+        regions = regions ++ [{"Dark button label", {414, 2010, 258, 60}}]
+
+        # The hard stops, shadow profiles and stroke edges use different raster
+        # grids. Limit the extra allowance to the individual affected swatches.
         region_thresholds =
           Map.new(names, fn name ->
-            # Hard-stop raster boundaries and curved glyph/box edges use different
-            # antialiasing in the PDF backends. Flat conversion regions stay strict.
-            if name in [
-                 "Relative RGB",
-                 "Lab mix",
-                 "Hue path",
-                 "Missing channel",
-                 "Dark system",
-                 "Print palette",
-                 "Modern gamut",
-                 "Relative LCH",
-                 "Light scheme"
-               ],
-               do: {name, %{max_changed_ratio: 0.02, max_average_delta: 0.005}},
-               else: {name, %{max_changed_ratio: 0.18, max_average_delta: 0.05}}
+            cond do
+              name in [
+                "Repeat radial",
+                "Border round",
+                "Inset shadow",
+                "Origin clip",
+                "Space repeat"
+              ] ->
+                {name, %{max_changed_ratio: 0.07, max_average_delta: 0.03}}
+
+              name in [
+                "Aliases",
+                "Color hint",
+                "Dark button",
+                "Dark field",
+                "Outer shadow",
+                "Repeat conic",
+                "Repeat linear",
+                "SVG geometry",
+                "Text stroke"
+              ] ->
+                {name, %{max_changed_ratio: 0.04, max_average_delta: 0.02}}
+
+              name in ["Ellipse corners", "Inline paint", "SVG markers"] ->
+                {name, %{max_changed_ratio: 0.02, max_average_delta: 0.005}}
+
+              true ->
+                {name, %{max_changed_ratio: 0.01, max_average_delta: 0.005}}
+            end
           end)
 
         # Measure the flat interior, away from captions and swatch edges.

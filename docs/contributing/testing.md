@@ -131,6 +131,33 @@ ordinary checks job populates the canonical dependency PLT cache.
   still renders and verifies its original input. Keep root and pagination
   cases separate from text or table sheets.
 
+### Pixel limits
+
+The default is **less than 1% changed pixels per page**. A pixel counts when
+any RGB channel differs by more than 12 out of 255. Keep the separate mean
+color, page size, text and visible ink checks. Small regions use their own
+pixel counts and can have explicit limits for glyphs, gradients and filters.
+A region allowance never raises the page limit.
+
+Ordinary pages have a 2% ceiling. Fitted fields and CSS compositing use 1.25%
+because the PDF backends sample fractional glyph positions and filter edges
+differently. Three SVG text fixtures use 2% for [glyph rasterization](https://www.w3.org/TR/SVG2/painting.html#TextRenderingProperty).
+The README benchmark uses the original 71 templates at 72 DPI. All 85 pages
+must pass the 1% limit.
+
+Only these SVG comparisons can exceed the 2% page ceiling.
+
+| Fixture | Limit | Independent check |
+| --- | ---: | --- |
+| `inline_svg_filter_offsets` | 10% | Chromium rescales local text in [feImage](https://www.w3.org/TR/filter-effects-1/#feImageElement) and clips filter inputs differently. Compare the group with a direct `use` copy. |
+| `inline_svg_filter_text_inputs` | 3% | The same Chromium scaling affects both sharp and blurred text. Check the original glyph dimensions. |
+| `fractional_pattern` at 2× | 4.5% | Standalone Resvg reproduces the stripe sampling difference. Check the 13 one-column edges and repeated PNG bytes. |
+| `small_canvas_stroke` at 1× | 26% | Standalone Resvg drops the single red row on a four-row page. The 2× control must pass 1%. |
+
+The separate `filter_input_region` test expects a mismatch with Chromium.
+[Filter Effects §9.4](https://www.w3.org/TR/filter-effects-1/#FilterPrimitiveSubRegion)
+clips the input before the offset. Keep this case out of passing page counts.
+
 ### Shared page and sheet fixtures
 
 Keep original fixtures, page and region bounds, assertions and provenance.

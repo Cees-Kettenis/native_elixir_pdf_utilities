@@ -22,6 +22,36 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.InitialControlPaintTest do
     end
   end
 
+  test "button content and its baseline move together when height increases" do
+    for display <- ["inline-block", "block"], label <- ["One", "One<br>Two"] do
+      positions = fn height ->
+        html = """
+        <div style="font:8pt/10pt DejaVu Sans">
+        <button style="display:#{display};width:90pt;height:#{height}pt;box-sizing:border-box;
+        padding:3pt 4pt;border:1pt solid black;font:8pt/10pt DejaVu Sans">#{label}</button>Next</div>
+        """
+
+        assert {:ok, dom} = HtmlParser.parse_document_detailed(html)
+        assert {:ok, tree} = Style.compute_detailed(dom)
+        assert {:ok, layout} = Layout.layout(tree, page_size: {220, 160}, margin: 0)
+        Map.new(for %{type: :text, text: text, y: y} <- layout.boxes, do: {text, y})
+      end
+
+      short = positions.(36)
+      tall = positions.(48)
+
+      for text <- String.split(label, "<br>") do
+        assert_in_delta short[text] - tall[text], 6, 0.01
+      end
+
+      if display == "inline-block" do
+        assert_in_delta short["Next"] - tall["Next"], 6, 0.01
+      else
+        assert_in_delta short["Next"] - tall["Next"], 12, 0.01
+      end
+    end
+  end
+
   test "textarea resize paint uses the print hairline and canonical resize:none suppresses it" do
     assert {:ok, dom} =
              HtmlParser.parse_detailed("<textarea>Original notes</textarea>")
