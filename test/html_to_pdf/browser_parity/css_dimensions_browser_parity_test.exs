@@ -27,11 +27,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssDimensionsBrowserParityTest do
             [
               "selected metrics",
               "typed attributes and percentage edges",
-              "intrinsic arithmetic",
-              "computed text metrics",
-              "allocated percentage basis"
+              "computed text metrics"
             ],
-            &{&1, %{max_changed_ratio: 0.03, max_average_delta: 0.02}}
+            &{&1, %{max_changed_ratio: 0.02, max_average_delta: 0.01}}
           )
       )
 

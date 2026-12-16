@@ -8,6 +8,7 @@ defmodule ManualWeb.Router do
   alias ManualWeb.OpenApi
   alias ManualWeb.Page
   alias ManualWeb.Validator
+  alias NativeElixirPdfUtilities.Compare
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.HtmlToPdf
   alias NativeElixirPdfUtilities.Info
@@ -319,6 +320,22 @@ defmodule ManualWeb.Router do
     end
   end
 
+  post "/compare" do
+    with {:ok, output, options} <- Validator.comparison_options(conn.params),
+         {:ok, disposition} <- Validator.disposition(conn.params["disposition"]),
+         {:ok, original} <- Validator.read_pdf(conn.params["original"], :compare),
+         {:ok, revised} <- Validator.read_pdf(conn.params["revised"], :compare),
+         compare = if(output == :report, do: &Compare.compare/3, else: &Compare.visual/3),
+         {:ok, result} <- compare.(original, revised, options) do
+      case output do
+        :report -> send_html(conn, 200, Page.comparison_result(result))
+        :pdf -> send_pdf(conn, result, "comparison.pdf", disposition)
+      end
+    else
+      {:error, _} = operation_error -> send_error(conn, operation_error)
+    end
+  end
+
   post "/text" do
     with {:ok, pdf} <- Validator.read_pdf(conn.params["pdf"], :extract_text),
          {:ok, mode} <- Validator.text_mode(conn.params["mode"]) do
@@ -330,8 +347,16 @@ defmodule ManualWeb.Router do
 
   post "/info" do
     with {:ok, pdf} <- Validator.read_pdf(conn.params["pdf"], :get_info),
-         {:ok, inspection} <- inspect_pdf(pdf) do
-      send_html(conn, 200, Page.term_result("PDF information", inspection))
+         json? = get_req_header(conn, "accept") == ["application/json"],
+         {:ok, result} <- if(json?, do: Info.get(pdf), else: inspect_pdf(pdf)) do
+      if json? do
+        conn
+        |> security_headers()
+        |> put_resp_content_type("application/json")
+        |> send_resp(200, Jason.encode_to_iodata!(result))
+      else
+        send_html(conn, 200, Page.term_result("PDF information", result))
+      end
     else
       {:error, _} = operation_error -> send_error(conn, operation_error)
     end

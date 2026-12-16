@@ -442,9 +442,32 @@ defmodule NativeElixirPdfUtilities.TestSupport.PdfVisualCompare do
     assert_svg_image_artwork!(pdf)
   end
 
+  # Only the documented SVG discrepancy fixtures may exceed the 2% page cap.
+  # Small, independent region checks never change the whole-page limit.
+  @svg_page_exceptions %{
+    Paths.fixture("html_to_pdf/browser_parity/inline_svg_filter_offsets.html") => 0.10,
+    Paths.fixture("html_to_pdf/browser_parity/inline_svg_filter_text_inputs.html") => 0.03,
+    Paths.project(
+      "tmp/browser_parity/svg_converter_discrepancies/fractional_pattern/density-2/original.html"
+    ) => 0.045,
+    Paths.project(
+      "tmp/browser_parity/svg_converter_discrepancies/small_canvas_stroke/density-1/original.html"
+    ) => 0.26
+  }
+
   @doc false
   @spec assert_browser_match!(String.t(), keyword()) :: comparison_stats()
   def assert_browser_match!(fixture_path, opts \\ []) do
+    opts = Keyword.put_new(opts, :max_changed_ratio, 0.01)
+    limit = Keyword.fetch!(opts, :max_changed_ratio)
+
+    ceiling =
+      if opts[:svg_reference] == :png,
+        do: Map.get(@svg_page_exceptions, Path.expand(fixture_path), 0.02),
+        else: 0.02
+
+    assert limit <= ceiling, "changed-pixel limit #{limit} exceeds page ceiling #{ceiling}"
+
     details = %{
       fixture: Path.expand(fixture_path),
       source_sha256: Base.encode16(:crypto.hash(:sha256, File.read!(fixture_path)), case: :lower),
@@ -561,7 +584,7 @@ defmodule NativeElixirPdfUtilities.TestSupport.PdfVisualCompare do
             end
           end)
 
-        changed_limit = Keyword.get(opts, :max_changed_ratio, 0.12)
+        changed_limit = Keyword.fetch!(opts, :max_changed_ratio)
         average_limit = Keyword.get(opts, :max_average_delta, 0.03)
 
         passed =
@@ -638,7 +661,7 @@ defmodule NativeElixirPdfUtilities.TestSupport.PdfVisualCompare do
       inspect(stats, pretty: true, limit: :infinity)
     )
 
-    max_changed_ratio = Keyword.get(opts, :max_changed_ratio, 0.12)
+    max_changed_ratio = Keyword.fetch!(opts, :max_changed_ratio)
     max_average_delta = Keyword.get(opts, :max_average_delta, 0.03)
 
     region_failures =
@@ -1787,7 +1810,7 @@ defmodule NativeElixirPdfUtilities.TestSupport.PdfVisualCompare do
           name: name,
           bounds: {x, y, width, height},
           max_changed_ratio:
-            Map.get(thresholds, :max_changed_ratio, Keyword.get(opts, :max_changed_ratio, 0.12)),
+            Map.get(thresholds, :max_changed_ratio, Keyword.fetch!(opts, :max_changed_ratio)),
           max_average_delta:
             Map.get(thresholds, :max_average_delta, Keyword.get(opts, :max_average_delta, 0.03)),
           minimum_ink_pixels: ceil(20 * scale * scale),

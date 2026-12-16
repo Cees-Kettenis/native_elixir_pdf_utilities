@@ -36,8 +36,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.FormAppearanceConverterBrowserParit
           end
         end,
         regions: [fitted_value: {0, 0, 66, 10}, bundled_glyph: {0, 30, 20, 20}],
-        max_changed_ratio: 0.12,
-        max_average_delta: 0.03
+        # Chromium quantizes the SVG x origin to 1.9921875 pt. Keep the exact
+        # 2 pt PDF inset and bound glyph edge differences in each small crop.
+        region_thresholds: %{
+          fitted_value: %{max_changed_ratio: 0.015, max_average_delta: 0.01},
+          bundled_glyph: %{max_changed_ratio: 0.01, max_average_delta: 0.01}
+        },
+        max_average_delta: 0.01
       )
 
     assert stats.page_count == 1

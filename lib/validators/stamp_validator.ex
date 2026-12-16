@@ -176,6 +176,27 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   end
 
   @doc false
+  @spec prepare_review(PdfValidator.context(), PdfValidator.context(), [map()]) ::
+          {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_review(target, source, frames) do
+    numbers = Enum.map(frames, & &1.source)
+
+    with {:ok, pages} <- selected_target_pages(target, Enum.map(frames, & &1.target)),
+         :ok <- PdfValidator.validate_artwork_import(source, numbers, :overlay, :preserve) do
+      prepare_overlay_pages(
+        target,
+        pages,
+        source,
+        numbers,
+        :contain,
+        1.0,
+        Enum.map(frames, &{:background, &1.matrix}),
+        target.declaration.version
+      )
+    end
+  end
+
+  @doc false
   @spec prepare_generated_overlay(PdfValidator.context(), PdfValidator.context(), map()) ::
           {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
   def prepare_generated_overlay(target_context, overlay_context, text_plan) do
@@ -443,7 +464,10 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
     end
   end
 
-  defp prepare_page(document, page, page_number) do
+  @doc false
+  @spec prepare_page(map(), map(), pos_integer()) ::
+          {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def prepare_page(document, page, page_number) do
     crop_value = page.crop_box || page.media_box
 
     with {:ok, [media_left, media_bottom, media_right, media_top]} <-
@@ -484,7 +508,10 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
            dictionary: page.dictionary,
            resources: resources,
            contents: contents,
+           media_box: [media_left, media_bottom, media_right, media_top],
            crop_box: crop_box,
+           rotation: rotation,
+           user_unit: user_unit,
            width: width * 1.0,
            height: height * 1.0,
            normalization: normalization,
@@ -833,6 +860,22 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
              decode_page_contents(context.document, prepared.contents, decoded_bytes),
            {:ok, group} <- resolved_group(context.document, page.dictionary) do
         prepared = Map.merge(prepared, %{content: content, group: group})
+
+        prepared =
+          case get_in(context, [:widget_artwork, page_number]) do
+            nil ->
+              prepared
+
+            {resources, paint} ->
+              resources = Map.merge(resources, Map.take(prepared.resources, ["ExtGState"]))
+
+              %{
+                prepared
+                | resources: resources,
+                  content: IO.iodata_to_binary(["q\n", content, "\nQ\n", paint])
+              }
+          end
+
         {:cont, {:ok, Map.put(pages, page_number, prepared), decoded_bytes}}
       else
         {:error, _error} = page_error ->
@@ -998,15 +1041,19 @@ defmodule NativeElixirPdfUtilities.Validators.StampValidator do
   end
 
   defp prepare_placement_matrix(source, target, mode, transform) do
-    fit = fit_matrix(source, target, mode)
-
     transformed =
       case transform do
         %{rotation: rotation, pivot: pivot} ->
-          PdfValidator.multiply_matrices(rotation_matrix(rotation, pivot), fit)
+          PdfValidator.multiply_matrices(
+            rotation_matrix(rotation, pivot),
+            fit_matrix(source, target, mode)
+          )
 
         nil ->
-          fit
+          fit_matrix(source, target, mode)
+
+        {:background, matrix} ->
+          matrix
       end
 
     matrix = PdfValidator.multiply_matrices(target.inverse_normalization, transformed)

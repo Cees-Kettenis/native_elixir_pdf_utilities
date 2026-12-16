@@ -490,16 +490,19 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
   end
 
   # Hidden and NoView suppress screen artwork. Print does not affect this policy.
+  @doc false
+  @spec normal_appearance(map()) :: term()
+  def normal_appearance(widget) do
+    if widget.states == [],
+      do: widget.ap["N"],
+      else: widget.normal[widget.appearance_state]
+  end
+
   defp flatten_placement(document, widget, placement) do
     if widget.hidden do
       {:ok, Map.put(placement, :stream, nil)}
     else
-      normal = widget.ap["N"]
-
-      normal =
-        if widget.states == [],
-          do: normal,
-          else: widget.normal[widget.appearance_state]
+      normal = normal_appearance(widget)
 
       with {:ok, layer} <- flatten_layer(document, widget.dictionary),
            {:ok, frame, painted_rect} <-
@@ -582,18 +585,13 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
   # NoRotate keeps the upper-left corner fixed in default user space (PDF 12.5.3).
   # Apply the same transform to artwork and to the bounds used for stacking.
-  defp annotation_frame(document, page, flags, [l, b, r, t] = rect) do
+  defp annotation_frame(document, page, flags, rect) do
     if (flags &&& 16) == 0 do
       {:ok, nil, rect}
     else
       case PdfValidator.resolve(document, page.rotate || 0) do
         {:ok, degrees} when is_integer(degrees) and rem(degrees, 90) == 0 ->
-          case Integer.mod(degrees, 360) do
-            0 -> {:ok, nil, rect}
-            90 -> {:ok, [0, 1, -1, 0, l + t, t - l], [l, t, l + (t - b), t + (r - l)]}
-            180 -> {:ok, [-1, 0, 0, -1, 2 * l, 2 * t], [l - (r - l), t, l, t + (t - b)]}
-            270 -> {:ok, [0, -1, 1, 0, l - t, t + l], [l - (t - b), t - (r - l), l, t]}
-          end
+          rotated_frame(Integer.mod(degrees, 360), rect)
 
         {:ok, _} ->
           error(:invalid_form, "NoRotate requires a page rotation in multiples of 90 degrees")
@@ -601,6 +599,17 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
         failure ->
           failure
       end
+    end
+  end
+
+  @doc false
+  @spec rotated_frame(integer(), [number()]) :: {:ok, [number()] | nil, [number()]}
+  def rotated_frame(rotation, [l, b, r, t] = rect) do
+    case rotation do
+      0 -> {:ok, nil, rect}
+      90 -> {:ok, [0, 1, -1, 0, l + t, t - l], [l, t, l + (t - b), t + (r - l)]}
+      180 -> {:ok, [-1, 0, 0, -1, 2 * l, 2 * t], [l - (r - l), t, l, t + (t - b)]}
+      270 -> {:ok, [0, -1, 1, 0, l - t, t + l], [l - (t - b), t - (r - l), l, t]}
     end
   end
 
@@ -663,8 +672,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                ) do
           {:cont,
            {:ok,
-            Enum.reduce(annots, acc, fn value, acc ->
-              Map.update(acc, value, [number], &[number | &1])
+            annots
+            |> Enum.with_index()
+            |> Enum.reduce(acc, fn {value, index}, acc ->
+              Map.update(acc, value, [{number, index}], &[{number, index} | &1])
             end)}}
         else
           error -> {:halt, error}
@@ -926,7 +937,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
       with true <- is_integer(flags) and flags >= 0,
            true <- match?({:ref, _}, ref),
-           [page] <- Map.get(page_widgets, ref, []),
+           [{page, index}] <- Map.get(page_widgets, ref, []),
            {:ok, rect} <- PdfValidator.number_array(document, dictionary["Rect"], 4),
            [left, bottom, right, top] <- rect,
            true <-
@@ -957,6 +968,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
           dictionary: dictionary,
           flags: flags,
           hidden: hidden_flags(flags),
+          paint_index: index,
           page: page,
           rect: rect,
           ap: ap,
@@ -1387,6 +1399,7 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
                     |> Enum.map(fn {line, index} ->
                       %{
                         type: :text,
+                        fitted_editor: widget.source_editor != nil and widget.rotation == 0,
                         text: line,
                         x: text_x(field, line, index, line_count, font, size, width, cells),
                         y: height - 2 - size - if(cells, do: 0, else: index * size * 1.2),

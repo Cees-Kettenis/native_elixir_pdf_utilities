@@ -313,20 +313,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.ImageResourceValidationTest do
     assert diagnostic.message =~ "local"
   end
 
-  test "a converter staging failure returns a recoverable public diagnostic", %{
-    directory: directory
-  } do
+  test "SVG conversion without fonts and bounds measurement need no writable temporary directory",
+       %{
+         directory: directory
+       } do
     before = System.get_env("TMPDIR")
     System.put_env("TMPDIR", "/proc/self/fd")
     assert System.tmp_dir!() == "/proc/self/fd"
 
     try do
+      alias NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer
+      source = "<svg width='2' height='1'><rect id='ink' width='2' height='1' fill='red'/></svg>"
+      assert {:ok, <<137, "PNG", _::binary>>} = SvgRasterizer.rasterize(source, [], nil)
+      assert {:ok, {0.0, 0.0, 2.0, 1.0}} == SvgRasterizer.measure_bounds(source, "ink")
+
+      font = %{data: File.read!("priv/fonts/dejavu/DejaVuSans.ttf"), family: "DejaVu Sans"}
+
       assert {:error, {:invalid_document, diagnostic}} =
-               NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer.rasterize(
-                 "<svg width='1' height='1'><rect width='1' height='1' fill='red'/></svg>",
-                 [],
-                 nil
-               )
+               SvgRasterizer.rasterize(source, [], nil, [font])
 
       assert diagnostic.message =~ "stage approved SVG font bytes"
       assert diagnostic.operation == :convert

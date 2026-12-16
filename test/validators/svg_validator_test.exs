@@ -330,6 +330,11 @@ defmodule NativeElixirPdfUtilities.SvgValidatorGlobalStateTest do
 
     assert message =~ "invalid size"
 
+    assert {:error, {:invalid_document, %{message: message, stage: :style, source: "SVG"}}} =
+             SvgValidator.conversion_result({:error, :invalid_svg})
+
+    assert message == "SVG conversion failed: invalid svg"
+
     assert {:error, {:invalid_document, %{message: message}}} =
              SvgValidator.conversion_result(:unexpected)
 
@@ -450,6 +455,13 @@ defmodule NativeElixirPdfUtilities.SvgValidatorGlobalStateTest do
              SvgValidator.validate(svg(""), [width: 2_147_483_648, height: 1], nil)
 
     assert message =~ "31-bit"
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgValidator.validate(svg(""), [width: 32_769, height: 1], nil)
+
+    assert diagnostic.message =~ "32768-pixel per-axis limit"
+    assert diagnostic.operation == :rasterize
+    assert SvgValidator.default_viewport_dimensions(32_768, 1) == [width: 32_768, height: 1]
   end
 
   test "duplicate expanded XML attributes are rejected before native conversion" do

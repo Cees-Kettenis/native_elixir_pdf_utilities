@@ -684,6 +684,18 @@ defmodule NativeElixirPdfUtilities.Validators.WriterValidator do
     end
   end
 
+  @doc "Projects fitted HTML editor text onto the print device while retaining PDF point metrics."
+  @spec fitted_text_matrix(number(), number(), number()) :: {float(), [number()]} | nil
+  def fitted_text_matrix(x, y, height) do
+    # Invert the same eight-decimal device scale the writer emits. Scaling the
+    # font or rounding the origin separately can push a full line past its inset.
+    scale = Float.round(DrawingGeometry.css_print_canvas(height).point_scale, 8)
+    limit = Limits.get(:max_numeric_magnitude) * scale
+
+    if abs(x) <= limit and abs(y) <= limit and limit >= 1,
+      do: {scale, [1 / scale, 0, 0, 1 / scale, x / scale, y / scale]}
+  end
+
   @doc "Checks a widget rectangle and its clipped rectangle through the writer's existing numeric bounds before appearance allocation."
   @spec validate_pdf_geometry(term()) :: :ok | {:error, {atom(), Diagnostics.diagnostic()}}
   def validate_pdf_geometry(values) do

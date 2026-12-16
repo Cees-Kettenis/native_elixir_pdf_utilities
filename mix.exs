@@ -9,7 +9,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
 
     [
       app: :native_elixir_pdf_utilities,
-      version: "1.3.0",
+      version: "1.4.0",
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
       description:
@@ -48,8 +48,8 @@ defmodule NativeElixirPdfUtilities.MixProject do
     [
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:elixir_font_discovery, "~> 0.2.0"},
-      {:ex_doc, "~> 0.37", only: :dev, runtime: false},
-      {:resvg, "~> 0.6.0"}
+      {:elixir_resvg, "~> 0.51.0"},
+      {:ex_doc, "~> 0.37", only: :dev, runtime: false}
     ]
   end
 
@@ -63,7 +63,6 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "Bitstream-Vera",
         "BSD-3-Clause",
         "OFL-1.1",
-        "Apache-2.0",
         "Unicode-3.0"
       ],
       links: %{"GitHub" => "https://github.com/Cees-Kettenis/native_elixir_pdf_utilities"}
@@ -91,6 +90,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "docs/pdf-information.md",
         "docs/pdf-validation.md",
         "docs/text-extraction.md",
+        "docs/pdf-comparison.md",
         "docs/pdf-merging.md",
         "docs/pdf-page-transforms.md",
         "docs/pdf-outlines.md",
@@ -119,6 +119,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           "docs/pdf-information.md",
           "docs/pdf-validation.md",
           "docs/text-extraction.md",
+          "docs/pdf-comparison.md",
           "docs/pdf-merging.md",
           "docs/pdf-page-transforms.md",
           "docs/pdf-outlines.md",
@@ -136,6 +137,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "Public APIs": [
           NativeElixirPdfUtilities.Annotations,
           NativeElixirPdfUtilities.Attachments,
+          NativeElixirPdfUtilities.Compare,
           NativeElixirPdfUtilities.Forms,
           NativeElixirPdfUtilities.HtmlToPdf,
           NativeElixirPdfUtilities.Info,
@@ -177,7 +179,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           NativeElixirPdfUtilities.Validators.WriterValidator
         ]
       ],
-      source_ref: "v1.3.0",
+      source_ref: "v1.4.0",
       source_url: "https://github.com/Cees-Kettenis/native_elixir_pdf_utilities"
     ]
   end

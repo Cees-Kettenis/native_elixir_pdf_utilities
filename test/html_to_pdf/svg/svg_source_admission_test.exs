@@ -91,9 +91,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgSourceAdmissionTest do
              NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer.rasterize(source, [], nil)
 
     assert {:ok, expected} =
-             Resvg.svg_string_to_png_binary(source,
-               skip_system_fonts: true,
-               resources_dir: System.tmp_dir!()
+             ElixirResvg.render(source,
+               skip_system_fonts: true
              )
 
     assert png == expected

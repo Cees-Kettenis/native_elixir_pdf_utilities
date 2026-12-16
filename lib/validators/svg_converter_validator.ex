@@ -177,21 +177,16 @@ defmodule NativeElixirPdfUtilities.Validators.SvgConverterValidator do
   @spec bounds_result(term(), String.t()) :: {:ok, tuple() | nil} | {:error, {atom(), map()}}
   def bounds_result(result, id) do
     case result do
-      nodes when is_list(nodes) ->
-        case Enum.find(nodes, &(Map.get(&1, :id) == id)) do
-          nil ->
-            {:ok, nil}
+      {:ok, nil} ->
+        {:ok, nil}
 
-          %{x: x, y: y, width: width, height: height} ->
-            if Enum.all?(
-                 [x, y, width, height],
-                 &match?({:ok, _}, HtmlValidator.normalize_geometry_number(&1))
-               ) and width >= 0 and height >= 0,
-               do:
-                 {:ok,
-                  if(width == 0 or height == 0, do: nil, else: {x, y, x + width, y + height})},
-               else: invalid("SVG renderer returned invalid vector bounds: #{id}")
-        end
+      {:ok, %{x: x, y: y, width: width, height: height}} ->
+        if Enum.all?(
+             [x, y, width, height],
+             &match?({:ok, _}, HtmlValidator.normalize_geometry_number(&1))
+           ) and width >= 0 and height >= 0,
+           do: {:ok, if(width == 0 or height == 0, do: nil, else: {x, y, x + width, y + height})},
+           else: invalid("SVG renderer returned invalid vector bounds: #{id}")
 
       _ ->
         invalid("SVG renderer could not measure selected vector bounds: #{id}")
@@ -254,24 +249,6 @@ defmodule NativeElixirPdfUtilities.Validators.SvgConverterValidator do
   def with_document_viewport(source, root_size, canvas_size, context) do
     with {:ok, root} <- sized_root(source, root_size, context),
          {:ok, {width, height}} <- viewport_size(canvas_size) do
-      # Resvg applies a nested SVG's transform twice. The equivalent parent
-      # group applies it once, in the same parent coordinate system as Chrome.
-      # Extraction has already resolved CSS into this root's attributes.
-      root =
-        case Map.pop(root.attributes, "transform") do
-          {nil, _attributes} ->
-            root
-
-          {transform, attributes} ->
-            %{
-              type: :element,
-              namespace: :svg,
-              tag: "g",
-              attributes: %{"transform" => transform},
-              children: [%{root | attributes: attributes}]
-            }
-        end
-
       {:ok,
        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"#{width}\" height=\"#{height}\" viewBox=\"0 0 #{width} #{height}\">#{SvgScene.authored_source(root)}</svg>"}
     end

@@ -430,27 +430,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgScene do
         viewport.layout_extent
 
       alpha ->
-        {bounds, _} =
-          for <<byte <- alpha>>, reduce: {nil, 0} do
-            {bounds, index} ->
-              x = rem(index, image.width_px)
-              y = div(index, image.width_px)
+        width = image.width_px
+        clear = :binary.copy(<<0>>, width)
 
-              bounds =
-                if byte == 0 do
-                  bounds
-                else
-                  case bounds do
-                    nil ->
-                      {x, y, x, y}
+        bounds =
+          Enum.reduce(0..(image.height_px - 1), nil, fn y, bounds ->
+            row = binary_part(alpha, y * width, width)
 
-                    {left, top, right, bottom} ->
-                      {min(left, x), min(top, y), max(right, x), max(bottom, y)}
-                  end
-                end
+            if row == clear do
+              bounds
+            else
+              left = :binary.longest_common_prefix([row, clear])
+              right = width - 1 - :binary.longest_common_suffix([row, clear])
 
-              {bounds, index + 1}
-          end
+              case bounds do
+                nil -> {left, y, right, y}
+                {x1, top, x2, _} -> {min(x1, left), top, max(x2, right), y}
+              end
+            end
+          end)
 
         case bounds do
           nil ->

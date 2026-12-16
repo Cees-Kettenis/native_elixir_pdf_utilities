@@ -5,10 +5,12 @@ Choose the task you want to perform.
 | I want to | Guide |
 | --- | --- |
 | Create a PDF from HTML | [Rendering examples](html-to-pdf-examples.md) |
+| Protect a PDF with a password and set permissions | [AES-128 and AES-256 encryption](pdf-reader.md#write-a-protected-pdf) |
 | Check which HTML and CSS I can use | [HTML and CSS support](html-to-pdf-compatibility.md) |
 | Read or change a PDF's title, author, or dates | [PDF information](pdf-information.md) |
 | Get page counts and dimensions | [Page geometry](pdf-information.md#page-count-and-geometry) |
 | Extract text or its position on a page | [Text extraction](text-extraction.md) |
+| Compare revisions and create a review PDF | [PDF comparison](pdf-comparison.md) |
 | Combine PDFs | [Merging](pdf-merging.md) |
 | Select, reorder, delete, rotate, or split pages | [Page transforms](pdf-page-transforms.md) |
 | Add or read bookmarks | [Outlines](pdf-outlines.md) |
@@ -34,7 +36,7 @@ with {:ok, pdf} <- File.read("report.pdf") do
 end
 ```
 
-HTML rendering and text extraction also provide file helpers. Each task guide
+HTML rendering, text extraction and PDF comparison also provide file helpers. Each task guide
 shows the relevant function and its return value.
 
 ## Inspecting PDF syntax

@@ -50,6 +50,21 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgSceneTest do
     assert painted.baseline == 30.0
   end
 
+  test "ink bounds span disjoint rows, including faint edges and fully transparent rows" do
+    for {art, expected} <- [
+          {"<rect width=8 height=8 fill='none' />", nil},
+          {"""
+           <rect x=5 y=1 width=2 height=1 fill-opacity='0.1' />
+           <rect x=1 y=6 width=1 height=1 />
+           """, {0.75, 0.75, 4.5, 4.5}}
+        ] do
+      assert {:ok, dom} = HtmlParser.parse_detailed("<svg width=8 height=8>#{art}</svg>")
+      assert {:ok, %{children: [svg]}} = Style.compute_detailed(dom)
+      assert {:ok, painted} = SvgScene.paint(svg.style.svg_scene, 200.0)
+      assert painted.ink_extent == expected
+    end
+  end
+
   test "zero and hidden scenes validate their contents, preserve flow and paint no artwork" do
     (
       assert {:error, {:unsupported_html, diagnostic}} =

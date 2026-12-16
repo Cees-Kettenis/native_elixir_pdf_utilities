@@ -17,15 +17,25 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractTest do
     assert binary_part(png, 0, 8) == <<137, 80, 78, 71, 13, 10, 26, 10>>
 
     assert {:ok, expected} =
-             Resvg.svg_string_to_png_binary(@source,
-               skip_system_fonts: true,
-               resources_dir: System.tmp_dir!()
+             ElixirResvg.render(@source,
+               skip_system_fonts: true
              )
 
     assert png == expected
     assert {:ok, image} = PngDecoder.decode(png, nil, false)
     assert {image.width_px, image.height_px} == {4, 2}
     assert image.data == :binary.copy(<<17, 34, 51, 17, 34, 51, 170, 187, 204, 170, 187, 204>>, 2)
+  end
+
+  test "calendar artwork stays within the admitted canvas when its scaled height is fractional" do
+    source = NativeElixirPdfUtilities.HtmlToPdf.TemporalArtwork.picker_source("date")
+
+    for {width, height} <- [{14, 13}, {28, 26}, {32, 30}] do
+      assert {:ok, png} = SvgRasterizer.rasterize(source, [width: width], nil)
+      assert {:ok, image} = PngDecoder.decode(png, nil, false)
+      assert {image.width_px, image.height_px} == {width, height}
+      assert :binary.match(image.alpha_data, <<255>>) != :nomatch
+    end
   end
 
   test "width and height options allocate the target canvas and preserve transparent ink" do
@@ -90,11 +100,10 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractTest do
     assert Enum.count(:binary.bin_to_list(image.alpha_data), &(&1 > 0)) > 100
 
     assert {:ok, reference} =
-             Resvg.svg_string_to_png_binary(source,
+             ElixirResvg.render(source,
                skip_system_fonts: true,
                font_files: [Path.expand("priv/fonts/dejavu/DejaVuSans.ttf")],
-               font_family: "DejaVu Sans",
-               resources_dir: System.tmp_dir!()
+               font_family: "DejaVu Sans"
              )
 
     assert {:ok, actual_reference} = PngDecoder.decode(reference, nil, false)
@@ -159,6 +168,31 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterContractGlobalStateTest
     limits = Limits.effective()
     on_exit(fn -> Limits.install(limits) end)
     %{limits: limits}
+  end
+
+  test "SVG rendering and bounds use the shared depth budget beyond the binding default", %{
+    limits: limits
+  } do
+    source =
+      "<svg width='4' height='2'>" <>
+        String.duplicate("<g>", 130) <>
+        "<rect id='ink' width='4' height='2' fill='red'/>" <>
+        String.duplicate("</g>", 130) <> "</svg>"
+
+    assert {:ok, <<137, "PNG", _::binary>>} = SvgRasterizer.rasterize(source, [], nil)
+    assert {:ok, {0.0, 0.0, 4.0, 2.0}} == SvgRasterizer.measure_bounds(source, "ink")
+
+    Limits.install(%{limits | max_depth: 64})
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgRasterizer.rasterize(source, [], nil)
+
+    assert diagnostic.message =~ "max_depth"
+
+    assert {:error, {:resource_limit_exceeded, diagnostic}} =
+             SvgRasterizer.measure_bounds(source, "ink")
+
+    assert diagnostic.message =~ "max_depth"
   end
 
   test "source, raster allocation and output charge their unchanged shared resource limits", %{

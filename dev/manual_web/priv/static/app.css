@@ -275,6 +275,9 @@ input:not([type=checkbox]), textarea, select {
 input[type=color] { height: 42px; padding: 4px; }
 textarea { resize: vertical; min-height: 90px; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 15px; }
+#compare:has([value=report]:checked) .review-options { display: none; }
+#compare summary { cursor: pointer; font-weight: 570; color: var(--ink); }
+#compare details .fields { margin: 14px 0 8px; }
 .metadata { display: grid; gap: 14px; }
 .metadata label { grid-template-columns: 1fr auto; align-items: center; }
 .metadata input[type=text] { grid-column: 1 / -1; }

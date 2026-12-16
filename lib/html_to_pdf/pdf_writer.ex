@@ -868,10 +868,31 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
          graphics_state_resources
        ) do
     case box.type do
+      :text when is_map_key(box, :fitted_editor) and box.fitted_editor == true ->
+        case WriterValidator.fitted_text_matrix(box.x, box.y, page_height) do
+          {scale, matrix} ->
+            scale = serialized_value(scale)
+            origin = Enum.map_join(matrix, " ", &serialized_value/1)
+
+            [
+              "q #{scale} 0 0 #{scale} 0 0 cm #{origin} cm ",
+              text_stream(
+                %{box | x: 0, y: 0},
+                page_height,
+                font_resources,
+                graphics_state_resources
+              ),
+              " Q"
+            ]
+
+          nil ->
+            text_stream(box, page_height, font_resources, graphics_state_resources)
+        end
+
       :text ->
         text_stream(
           box,
-          Map.get(box, :drawing_page_height, page_height),
+          :maps.get(:drawing_page_height, box, page_height),
           font_resources,
           graphics_state_resources
         )
@@ -1459,8 +1480,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
             rect_paint_stream(box, page_height, graphics_state_resources)
 
           clip ->
+            # The rectangular clip must break raster ties on the same side
+            # as its fill, including on intermediate background surfaces.
             clip =
-              if Map.get(box, :role) == :scrollbar and
+              if (Map.get(box, :role) == :scrollbar or
+                    (Map.get(box, :css_compositing_paint, false) and
+                       Map.get(box, :role) == :block_fragment_paint and
+                       Map.get(clip, :border_radius, 0) == 0 and
+                       not Map.has_key?(clip, :border_radii) and
+                       not Map.has_key?(clip, :path_commands))) and
                    Map.get(box, :snap_to_css_pixel_grid, false),
                  do: %{
                    clip
@@ -1700,7 +1728,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
 
                         css_canvas_operators(canvas) ++ [rect_path(paint), "f", "Q"]
                       else
-                        [rect_path(fill_box), "f", "Q"]
+                        [background_fill_path(fill_box), "f", "Q"]
                       end
                     end
 
@@ -2373,6 +2401,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PdfWriter do
             "[#{format_number(dash)} #{format_number(gap)}] 0 d",
             if(cap == :round, do: "1 J", else: "0 J")
           ]
+    end
+  end
+
+  defp background_fill_path(box) do
+    case box do
+      %{compositing_backdrop: true, snap_to_css_pixel_grid: true, border_radius: radius}
+      when radius == 0 and not is_map_key(box, :border_radii) and not is_map_key(box, :shape) ->
+        # Explicit edges keep the backdrop antialiased like the blended layer.
+        # A PDF rectangle can take a pixel-aligned fast path on the page.
+        %{x: x, y: y, width: w, height: h} = box
+
+        path_commands([
+          {0, [x, y]},
+          {1, [x + w, y]},
+          {1, [x + w, y + h]},
+          {1, [x, y + h]},
+          {1, [x, y]}
+        ])
+
+      _ ->
+        rect_path(box)
     end
   end
 

@@ -364,6 +364,53 @@ defmodule ManualWeb.Validator do
     end
   end
 
+  @doc "Converts comparison form fields to report or review PDF options."
+  @spec comparison_options(map()) :: {:ok, :report | :pdf, keyword()} | {:error, detailed_error()}
+  def comparison_options(params) do
+    modes = %{"strict" => :strict, "content" => :content, "visual" => :visual}
+
+    outputs = %{
+      "report" => :report,
+      "side_by_side" => :side_by_side,
+      "tracked_changes" => :tracked_changes,
+      "overlay" => :overlay
+    }
+
+    mode = modes[Map.get(params, "mode", "strict")]
+    output = outputs[Map.get(params, "output", "report")]
+    pages = Map.get(params, "pages", "all")
+    summary = Map.get(params, "summary", "true")
+
+    options = [
+      mode: mode,
+      original_password: params["original_password"],
+      revised_password: params["revised_password"]
+    ]
+
+    cond do
+      is_nil(mode) ->
+        error(:compare, "select a comparison mode")
+
+      is_nil(output) ->
+        error(:compare, "select a comparison output")
+
+      pages not in ["all", "changed"] ->
+        error(:compare, "select all pages or changed pages")
+
+      summary not in ["true", "false"] ->
+        error(:compare, "summary must be true or false")
+
+      output == :report ->
+        {:ok, :report, options}
+
+      true ->
+        selection = if pages == "changed", do: :changed, else: :all
+
+        {:ok, :pdf,
+         options ++ [presentation: output, pages: selection, summary: summary == "true"]}
+    end
+  end
+
   @doc "Validates the requested text extraction mode."
   @spec text_mode(term()) ::
           {:ok, {:text, keyword()} | {:spans, keyword()}} | {:error, detailed_error()}

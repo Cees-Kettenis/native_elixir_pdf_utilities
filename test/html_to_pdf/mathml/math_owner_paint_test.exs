@@ -44,6 +44,37 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.MathOwnerPaintTest do
     assert_in_delta placed.italic_correction, natural.italic_correction + 2.75, 1.0e-9
   end
 
+  test "row spacing includes the decorated italic correction before an upright operator" do
+    # MathML Core §§3.1.2 and 3.3.1. The end edge increases both the margin box
+    # and its italic correction. The start edge increases only the box width.
+    for {left, right} <- [{0, 3}, {3, 0}, {3, 6}], wrapper <- ["mi", "mrow"] do
+      content = if wrapper == "mi", do: "x", else: "<mi>x</mi>"
+
+      measure = fn css ->
+        assert {:ok, measured} =
+                 box(
+                   "<math><#{wrapper} style='#{css}'>#{content}</#{wrapper}><mo>+</mo><mn>2</mn></math>"
+                 )
+
+        measured
+      end
+
+      natural = measure.("")
+      placed = measure.("padding:0 #{right}pt 0 #{left}pt;border:1px solid red")
+      advance = left + right + 1.5 + (right + 0.75)
+      assert_in_delta placed.width - natural.width, advance, 1.0e-9
+
+      for key <- [:glyphs, :drawing_items] do
+        following = fn row -> Enum.filter(row[key], &(&1[:text] in ["+", "2"])) end
+        assert length(following.(placed)) == 2
+
+        for {before, after_edge} <- Enum.zip(following.(natural), following.(placed)) do
+          assert_in_delta after_edge.x - before.x, advance, 1.0e-9
+        end
+      end
+    end
+  end
+
   test "default Math groups clip overflow through the native CSS owner" do
     assert {:ok, measured} =
              box(
