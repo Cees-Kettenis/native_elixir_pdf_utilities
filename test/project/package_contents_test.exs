@@ -30,6 +30,7 @@ defmodule NativeElixirPdfUtilities.PackageContentsTest do
     for path <- ~w(
           mix.exs
           lib/html_to_pdf.ex
+          lib/pdf/glyph_name.ex
           LICENSE
           priv/html_to_pdf/temporal/calendar_icon.svg
           priv/html_to_pdf/temporal/time_icon.svg
@@ -58,11 +59,14 @@ defmodule NativeElixirPdfUtilities.PackageContentsTest do
           priv/fonts/stix/STIXTwoMath-Regular.ttf
           priv/fonts/stix/OFL.txt
           priv/fonts/stix/token-ink-metrics.bin
+          priv/licenses/WHATWG-BSD-3-Clause.txt
           priv/licenses/adobe-cmap-resources.md
           priv/licenses/brotli-MIT.txt
           priv/licenses/cff-character-mappings-MIT.txt
           priv/licenses/icu-78-quotation-LICENSE.txt
+          priv/licenses/skia-BSD-3-Clause.txt
           priv/licenses/unicode-character-properties-UNICODE-3.0.txt
+          priv/licenses/unicode-string-properties-MIT.txt
         ) do
       assert Map.fetch(files, path) == {:ok, File.read!(Paths.project(path))},
              "Hex archive omitted or changed #{path}"

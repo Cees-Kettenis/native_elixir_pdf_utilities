@@ -63,7 +63,6 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "Bitstream-Vera",
         "BSD-3-Clause",
         "OFL-1.1",
-        "Apache-2.0",
         "Unicode-3.0"
       ],
       links: %{"GitHub" => "https://github.com/Cees-Kettenis/native_elixir_pdf_utilities"}
