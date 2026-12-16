@@ -15,8 +15,13 @@ case Compare.compare_files("quote.pdf", "revised-quote.pdf") do
 end
 ```
 
-**Check `complete?` first.** An incomplete comparison can return an empty
-change list. Inspect the pages listed in `report.warnings` before accepting a match.
+**Check `complete?` first.** If it is `false`, inspect the pages in
+`report.warnings` even when the change list is empty. For example, a PDF
+note can trigger `:unsupported_annotations`.
+
+A complete comparison covers only the features you chose to compare.
+Changes to bookmarks or attachments alone can still return
+`changed?: false` and `complete?: true`.
 
 | In the report | What to look for |
 | --- | --- |
@@ -65,6 +70,9 @@ If `original` and `revised` contain PDF bytes, choose the result you need.
 | Report with PDF | `Compare.compare(original, revised, include_pdf: true)` |
 | PDF only | `Compare.visual(original, revised)` |
 
+To set `presentation`, `pages` or `summary`, pass `include_pdf: true` to
+`compare/3` or `compare_files/3`. Omit `include_pdf` with `visual/3`.
+
 ## Choose what to compare
 
 `mode` controls which differences count. Even `Compare.visual/3` uses
@@ -78,8 +86,20 @@ If `original` and `revised` contain PDF bytes, choose the result you need.
 
 Visual mode can flag different drawing instructions that produce identical pixels.
 
-- Set `ignore_metadata: false` to include changes such as a new document title.
-- Set `position_tolerance` to adjust the movement threshold. The default is 0.5 points.
+Override the mode defaults with these options.
+
+| Option | Default | What it controls |
+| --- | --- | --- |
+| `ignore_case` | `false` | Ignore capitalization in text, text fields and any metadata you include |
+| `ignore_whitespace` | `true` in `:content`, otherwise `false` | Ignore differences in spacing between words |
+| `ignore_metadata` | `true` | Skip document information such as the title and author |
+| `compare_images` | `true` | Check images on the page |
+| `compare_forms` | `true` | Check form fields and their values |
+| `compare_layout` | `false` in `:content`, otherwise `true` | Check placement, vector artwork and form field appearance |
+| `position_tolerance` | `0.5` | How far an item can move, in points, before it counts as a change |
+
+Use `mode: :content, ignore_case: true` to compare wording without flagging
+changes in capitalization, whitespace or layout.
 
 ## Protected PDFs
 

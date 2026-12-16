@@ -80,7 +80,7 @@ Use these modules for application work and untrusted input:
 | Render HTML | `HtmlToPdf` |
 | Inspect PDFs | `Info`, `Text` |
 | [Compare revisions](pdf-comparison.md) | `Compare` |
-| Edit PDFs | `Merge`, `Transform`, `Split`, `Stamp`, `Outlines`, `Forms`, `Attachments` |
+| Edit PDFs | `Merge`, `Transform`, `Split`, `Stamp`, `Outlines`, `Forms`, `Annotations`, `Attachments` |
 | Check resource policy | `Limits.defaults/0`, `Limits.effective/0`, `Limits.fetch/1`, `Limits.fetch/2` |
 
 Document operations validate their inputs. Ordinary file I/O failures also return

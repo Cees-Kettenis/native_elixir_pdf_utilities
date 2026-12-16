@@ -65,7 +65,8 @@ defmodule NativeElixirPdfUtilities.Compare do
 
   @doc """
   Returns a change report for two PDF binaries. Check `:complete?` and
-  `:warnings` before treating an empty change list as equivalence.
+  `:warnings` before accepting a match. A complete comparison covers the
+  selected features only. Bookmarks and attachments are outside its scope.
 
   The default `:strict` mode compares text, images, layout, page order and
   form fields. `:content` ignores whitespace and layout by default. `:visual`

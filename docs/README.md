@@ -5,6 +5,7 @@ Choose the task you want to perform.
 | I want to | Guide |
 | --- | --- |
 | Create a PDF from HTML | [Rendering examples](html-to-pdf-examples.md) |
+| Protect a PDF with a password and set permissions | [AES-128 and AES-256 encryption](pdf-reader.md#write-a-protected-pdf) |
 | Check which HTML and CSS I can use | [HTML and CSS support](html-to-pdf-compatibility.md) |
 | Read or change a PDF's title, author, or dates | [PDF information](pdf-information.md) |
 | Get page counts and dimensions | [Page geometry](pdf-information.md#page-count-and-geometry) |
