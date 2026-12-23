@@ -330,6 +330,10 @@ resolver. Resource-limit failures stop resolution. A local `:base_url` can
 also put absolute `file:` links in the output. Use HTTPS links for published
 documents. [Asset examples](html-to-pdf-examples.md#load-local-images)
 
+Use local asset directories managed by your application or another trusted
+service. If untrusted users can replace files or directories during rendering,
+pass approved bytes through `:assets` instead.
+
 ### Resolver process context
 
 Callbacks run in a worker. Read process dictionary or private ETS values

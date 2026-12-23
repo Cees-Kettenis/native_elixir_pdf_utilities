@@ -3,27 +3,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE"><img src="https://img.shields.io/hexpm/l/native_elixir_pdf_utilities.svg" alt="License" /></a> <a href="https://hex.pm/packages/native_elixir_pdf_utilities"><img src="https://img.shields.io/hexpm/v/native_elixir_pdf_utilities.svg" alt="Hex.pm" /></a> <a href="https://native-elixir-pdf-utilities.hexdocs.pm/api-reference.html"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a> <img src="https://img.shields.io/badge/elixir-~%3E%201.19-4B275F.svg" alt="Elixir ~> 1.19" />
+  <a href="https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" /></a> <a href="https://hex.pm/packages/native_elixir_pdf_utilities"><img src="https://img.shields.io/hexpm/v/native_elixir_pdf_utilities.svg" alt="Hex.pm" /></a> <a href="https://native-elixir-pdf-utilities.hexdocs.pm/api-reference.html"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a> <img src="https://img.shields.io/badge/elixir-~%3E%201.19-4B275F.svg" alt="Elixir ~> 1.19" />
 </p>
 
 # Native Elixir PDF Utilities
 
-Native Elixir PDF Utilities brings HTML-to-PDF rendering and PDF editing directly
-into your Elixir application, without a browser or external PDF command-line
-tools. It can replace Chromium-based rendering for templates using the
-[supported HTML/CSS features](docs/html-to-pdf-compatibility.md). With matched
-fonts and page settings, version 1.0.0 achieves **less than 1%
-changed pixels on every compared page** across 71 Chromium parity fixtures and
-85 pages, including invoices, forms, purchase orders, labels, and multi-page reports.
+You shouldn't have to run a browser just to send someone an invoice.
 
-Beyond rendering, it merges, transforms, splits, and stamps PDFs, fills forms,
-embeds attachments, extracts embedded text, and reads and updates metadata and
-bookmarks.
-
-Document operations have configurable limits for untrusted inputs, including a
-five-minute deadline and a 1 GiB observed BEAM worker-memory allowance by default.
-Applications control concurrency. For services that render untrusted SVGs, see
-the [scheduler, memory and cancellation limits](docs/resource-limits.md#operation-allowance).
+For v1.4.0, we rendered 71 HTML templates with this library and Chromium,
+using the same fonts and page settings. **Less than 1% of pixels differed
+on each of the 85 pages** at 72 DPI, counting a pixel as changed when any
+RGB channel differed by more than 12 out of 255.
 
 ## Package and docs
 
@@ -40,40 +30,32 @@ the [scheduler, memory and cancellation limits](docs/resource-limits.md#operatio
 5. [Outlines and bookmarks](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-outlines.md) - read or replace bookmarks, detect headings in existing PDFs, and generate bookmarks from HTML headings. Merging, transforms, and splitting preserve supported outlines.
 6. [Stamping and page numbers](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-stamping.md) - adds text stamps, translucent watermarks, page numbers, and PDF artwork overlays to existing PDFs through incremental updates.
 7. [Reader](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/pdf-reader.md) and [text extraction](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/text-extraction.md) - strictly resolve embedded Unicode text from classic and modern PDFs.
-8. [HTML to PDF](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-compatibility.md) - renders a strict subset of HTML and CSS to PDF locally in Elixir. See the [examples](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/docs/html-to-pdf-examples.md) for paged layouts and forms.
-
+8. [HTML to PDF](docs/html-to-pdf-compatibility.md) - renders paged layouts, forms and [tagged PDFs](docs/html-to-pdf-examples.md#tagged-html) with a reading order for assistive technology.
 9. [PDF forms](docs/pdf-forms.md) - generates named AcroForm fields from HTML by default, inspects and fills existing fields, and flattens selected fields.
 10. [Annotations](docs/pdf-annotations.md) - lists and edits PDF notes, replies, text markup and named stamps.
 11. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
+12. [PDF comparison](docs/pdf-comparison.md) - finds changes between revisions and creates a review PDF.
+13. [Password protection](docs/pdf-reader.md#write-a-protected-pdf) - sets passwords and permissions for PDF 1.7 and 2.0.
 
 HTML rendering includes native [MathML equations](docs/html-to-pdf-compatibility.md#mathml-in-html),
 with the bundled STIX Two Math font, matrices and equation fragment links.
 
-See the [documentation](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/tree/main/docs) for feature guides, configurable resource limits, and quick reference.
+See the [user guide](docs/README.md) for more examples.
 
 ## Installation
 
 ```elixir
 def deps do
   [
-    {:native_elixir_pdf_utilities, "~> 1.3"}
+    {:native_elixir_pdf_utilities, "~> 1.4.0"}
   ]
 end
 ```
 
-Install the OTP `xmerl` application if your distribution packages it separately.
-SVG rendering (`resvg`) and system font discovery (`elixir_font_discovery`)
-both have precompiled binaries for x86-64 and ARM64 on macOS and glibc Linux,
-and for x86-64 on Windows (GNU and MSVC). When compiling dependencies, allow
-access to both projects’ GitHub release assets or prepopulate the
-RustlerPrecompiled cache for the target platform.
-
-On GNU/Linux, install the Fontconfig runtime library. For a musl deployment,
-provide a compatible build of `elixir_font_discovery` or use a glibc runtime image.
+- **Required.** Install `xmerl` if your Erlang/OTP installation doesn't include it.
+- **Optional on Linux.** Install Fontconfig to use system fonts.
 
 ## License
 
-The library source is MIT licensed. Bundled DejaVu font files use the Bitstream
-Vera license. WHATWG character references, Adobe glyph names and Adobe CMaps
-retain their BSD 3-Clause notices. Brotli dictionary and transform data retain
-Google's MIT notice. See the complete [license texts](docs/licenses.md).
+The library code uses the [MIT license](https://github.com/Cees-Kettenis/native_elixir_pdf_utilities/blob/main/LICENSE).
+See [third-party notices](docs/licenses.md) for bundled fonts, artwork and data.

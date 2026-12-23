@@ -23,12 +23,18 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPngReferenceBrowserParityTest do
       region_thresholds: %{
         "allowed" => %{max_changed_ratio: 1.0, max_average_delta: 1.0}
       },
-      max_changed_ratio: 0.01,
       max_average_delta: 0.01,
       native_renderer: fn source, render_opts ->
         HtmlToPdf.render(String.replace(source, "#174a86", "#ff0000"), render_opts)
       end
     ]
+
+    assert_raise ExUnit.AssertionError, ~r/exceeds page ceiling/, fn ->
+      PdfVisualCompare.assert_browser_match!(
+        fixture,
+        Keyword.put(opts, :max_changed_ratio, 0.021)
+      )
+    end
 
     opts =
       Keyword.put(opts, :reference, PdfVisualCompare.prepare_browser_reference!(fixture, opts))
@@ -41,7 +47,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgPngReferenceBrowserParityTest do
 
     assert hd(hd(stats.pages).regions).changed_ratio == 1.0
 
-    assert_raise ExUnit.AssertionError, ~r/strict: changed-pixel ratio/, fn ->
+    assert_raise ExUnit.AssertionError, ~r/strict: changed-pixel ratio 1.0, allowed 0.01/, fn ->
       PdfVisualCompare.assert_browser_match!(
         fixture,
         Keyword.merge(opts,

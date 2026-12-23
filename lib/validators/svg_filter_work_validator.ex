@@ -5,7 +5,7 @@ defmodule NativeElixirPdfUtilities.Validators.SvgFilterWorkValidator do
   alias NativeElixirPdfUtilities.HtmlToPdf.{CssParser, SvgViewport}
   alias NativeElixirPdfUtilities.Validators.{HtmlValidator, SvgSceneValidator, SvgStyleValidator}
 
-  # Resvg 0.47 clips isolated layers to five canvas widths and heights.
+  # Resvg 0.51 clips isolated layers to five canvas widths and heights.
   # This is a backend invariant, not a configurable resource ceiling.
   @layer_extent 5
   @neighborhood ~w(feMorphology feConvolveMatrix)

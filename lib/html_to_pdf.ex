@@ -116,8 +116,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf do
           | {:assets, %{optional(String.t()) => asset_source()}}
           | {:asset_resolver, asset_resolver() | nil}
           | {:stylesheets, [stylesheet_source()]}
-          | {:print_viewport, {number(), number()}}
-          | {:image_selection_density, number()}
           | {:default_font, String.t() | [String.t()]}
           | {:fonts, [map() | keyword() | {String.t(), String.t()}]}
           | {:system_font_discovery, boolean()}

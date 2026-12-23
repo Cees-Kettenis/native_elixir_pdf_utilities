@@ -9,6 +9,9 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
     ForeignContentValidator
   }
 
+  # ElixirResvg caps each output axis independently of the configured image budget.
+  @max_svg_axis 32_768
+
   @typedoc "Internal bounded XML summary issued by validate_processing/2, including original document geometry metadata."
   @type document_summary :: %{
           required(:document) => NativeElixirPdfUtilities.HtmlToPdf.HtmlParser.dom_tree(),
@@ -100,8 +103,8 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
     requested_width = max(ceil(width * requested), 1)
     requested_height = max(ceil(height * requested), 1)
 
-    if requested_width <= Limits.get(:max_raster_dimension) and
-         requested_height <= Limits.get(:max_raster_dimension) and
+    if max(requested_width, requested_height) <=
+         min(Limits.get(:max_raster_dimension), @max_svg_axis) and
          requested_width * requested_height <= Limits.get(:max_raster_pixels) and
          requested_width * requested_height * 4 <= Limits.get(:max_decoded_bytes) and
          png_raster_budget(requested_width, requested_height) == :ok do
@@ -113,7 +116,8 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
   end
 
   defp bounded_sampling_scale(width, height, scale) do
-    maximum_axis_scale = div(Limits.get(:max_raster_dimension), max(width, height))
+    maximum_axis_scale =
+      div(min(Limits.get(:max_raster_dimension), @max_svg_axis), max(width, height))
 
     maximum_pixels =
       min(Limits.get(:max_raster_pixels), div(Limits.get(:max_decoded_bytes), 4))
@@ -189,7 +193,9 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           )
         end
 
-      {:error, message} when is_binary(message) ->
+      {:error, reason} when is_atom(reason) or is_binary(reason) ->
+        message = reason |> to_string() |> String.replace("_", " ")
+
         Diagnostics.error(:style, :invalid_document, "SVG conversion failed: #{message}",
           source: "SVG"
         )
@@ -1139,7 +1145,17 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
     with {:ok, view_box} <- svg_view_box(Map.get(values, "viewbox")),
          {:ok, width} <- svg_intrinsic_length(Map.get(values, "width"), view_box, 0),
          {:ok, height} <- svg_intrinsic_length(Map.get(values, "height"), view_box, 1) do
-      {:ok, {width, height}}
+      # A positive BEAM float can round to zero in the native renderer's f32 geometry.
+      if <<min(width, height)::float-32>> == <<0::32>> do
+        Diagnostics.error(
+          :style,
+          :invalid_document,
+          "SVG conversion failed: invalid size below the renderer's numeric range",
+          source: "SVG"
+        )
+      else
+        {:ok, {width, height}}
+      end
     else
       _ ->
         Diagnostics.error(
@@ -1248,9 +1264,6 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
         with {:ok, {intrinsic_width, intrinsic_height}} <-
                svg_intrinsic_dimensions(attributes) do
           cond do
-            intrinsic_width <= 0 or intrinsic_height <= 0 ->
-              {:ok, nil}
-
             abs(width * intrinsic_height - height * intrinsic_width) <= max(width, height) ->
               {:ok, nil}
 
@@ -1332,6 +1345,16 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
           :invalid_document,
           "SVG raster dimensions exceed the PNG signed 31-bit dimension range",
           source: "SVG"
+        )
+
+      width > @max_svg_axis or height > @max_svg_axis ->
+        Diagnostics.error(
+          :limits,
+          :resource_limit_exceeded,
+          "SVG raster dimensions #{width}x#{height} exceed the renderer's #{@max_svg_axis}-pixel per-axis limit",
+          source: "SVG",
+          module: __MODULE__,
+          operation: :rasterize
         )
 
       true ->

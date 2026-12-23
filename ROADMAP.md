@@ -12,17 +12,6 @@ Version 1.x will preserve the documented public API and supported workflows.
 Minor releases add compatible features, patch releases fix bugs, and intentional
 breaking changes require a new major version.
 
-## 1.4.0: Document comparison and change reports
-
-Compare two PDFs and explain what changed. Detect changes to text, images,
-layout, page order, and form values. Produce a visual comparison for people to
-review and a structured report that applications can process.
-
-Use this to review a revised purchase order, identify changes between contract
-versions, or check whether a template update changed the generated document.
-Help users distinguish meaningful changes from differences in metadata or PDF
-encoding that leave the document looking the same.
-
 ## 1.5.0: PDF rendering and previews
 
 Render existing PDF pages as images so applications can display previews,

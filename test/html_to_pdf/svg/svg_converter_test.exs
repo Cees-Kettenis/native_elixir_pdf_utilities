@@ -248,13 +248,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgConverterGlobalStateTest do
       assert diagnostic.message =~ "could not stage approved SVG font bytes"
       assert diagnostic.message =~ "enametoolong"
 
-      assert {:error, {:invalid_document, bounds_diagnostic}} =
+      assert {:ok, {0.0, 0.0, 4.0, 4.0}} ==
                SvgRasterizer.measure_bounds(
                  String.replace(source, "<rect", "<rect id='ink'"),
                  "ink"
                )
-
-      assert bounds_diagnostic.message =~ "enametoolong"
     after
       if previous, do: System.put_env("TMPDIR", previous), else: System.delete_env("TMPDIR")
       File.rm_rf!(base)

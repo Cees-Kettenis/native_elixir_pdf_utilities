@@ -2371,6 +2371,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                 end
 
               content_boxes =
+                center_button_contents(content_boxes, style, content_box_height, content_height)
+
+              content_boxes =
                 clip_control_contents(content_boxes, style, %{
                   x: content_x,
                   y: content_top - content_box_height,
@@ -13386,6 +13389,19 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     end
   end
 
+  # Buttons center the entire in-flow label in the available content box.
+  # Overflow stays start-aligned so the first line remains visible.
+  defp button_content_offset(style, height, intrinsic_height) do
+    if :maps.get(:form_kind, style, nil) in [:button, :input_button],
+      do: max(height - intrinsic_height, 0.0) / 2,
+      else: 0.0
+  end
+
+  defp center_button_contents(boxes, style, height, intrinsic_height) do
+    offset = button_content_offset(style, height, intrinsic_height)
+    if offset > 0, do: shift_layout_boxes(boxes, 0.0, -offset), else: boxes
+  end
+
   # Block and atomic inline controls share one viewport. Offscreen artwork
   # must not enlarge a control's page allocation, while fields keep their value.
   defp clip_control_contents(boxes, style, clip) do
@@ -14046,7 +14062,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
             |> background_box(box_x, box_top - box_height, box_width, box_height)
             |> Enum.map(&Map.merge(&1, metadata))
 
-          {content_boxes, _height} =
+          {content_boxes, intrinsic_height} =
             HtmlTableValidator.with_layout_context(:surface, fn ->
               case run do
                 %{style: %{embedded_document: surface}} ->
@@ -14092,6 +14108,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
                   {boxes, height}
               end
             end)
+
+          content_boxes =
+            center_button_contents(content_boxes, style, content_height, intrinsic_height)
 
           content_boxes =
             clip_control_contents(content_boxes, style, %{
@@ -17203,6 +17222,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Layout do
     margin = Map.get(style, :margin, edges(0.0))
     padding = Map.get(style, :padding, edges(0.0))
     border = Map.get(style, :border_widths, edges(0.0))
+
+    {first_baseline, baseline} =
+      if baseline != nil and :maps.get(:form_kind, style, nil) in [:button, :input_button] do
+        offset = button_content_offset(style, content_height, intrinsic_height)
+        {first_baseline + offset, baseline + offset}
+      else
+        {first_baseline, baseline}
+      end
 
     # TextField controls propagate their inner editor baseline. Their clipping
     # does not trigger ordinary inline-block bottom-edge synthesis.

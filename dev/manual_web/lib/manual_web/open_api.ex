@@ -3,6 +3,8 @@ defmodule ManualWeb.OpenApi do
   OpenAPI description for the local manual-check endpoints.
   """
 
+  @metadata_fields ~w(title author subject keywords producer creation_date modification_date)
+
   @doc "Returns the OpenAPI 3.1 document for the manual app."
   @spec document() :: map()
   def document do
@@ -10,7 +12,7 @@ defmodule ManualWeb.OpenApi do
       "openapi" => "3.1.0",
       "info" => %{
         "title" => "Native Elixir PDF Utilities manual checks",
-        "version" => "0.1.0",
+        "version" => to_string(Application.spec(:native_elixir_pdf_utilities, :vsn)),
         "description" => "Local-only endpoints for manually checking the library."
       },
       "servers" => [%{"url" => "http://127.0.0.1:4001"}],
@@ -334,6 +336,44 @@ defmodule ManualWeb.OpenApi do
               "application/pdf"
             )
         },
+        "/compare" => %{
+          "post" =>
+            upload_operation(
+              "Compare two PDFs and return a formatted JSON report or a review PDF",
+              %{
+                "original" => %{"type" => "string", "format" => "binary"},
+                "revised" => %{"type" => "string", "format" => "binary"},
+                "original_password" => %{"type" => "string", "format" => "password"},
+                "revised_password" => %{"type" => "string", "format" => "password"},
+                "mode" => %{
+                  "type" => "string",
+                  "enum" => ["strict", "content", "visual"],
+                  "default" => "strict"
+                },
+                "output" => %{
+                  "type" => "string",
+                  "enum" => ["report", "side_by_side", "tracked_changes", "overlay"],
+                  "default" => "report"
+                },
+                "pages" => %{"type" => "string", "enum" => ["all", "changed"], "default" => "all"},
+                "summary" => %{
+                  "type" => "string",
+                  "enum" => ["true", "false"],
+                  "default" => "true"
+                },
+                "disposition" => disposition_schema()
+              },
+              ["original", "revised"],
+              "text/html"
+            )
+            |> put_in(["responses", "200", "content", "application/pdf"], %{
+              "schema" => %{"type" => "string", "format" => "binary"}
+            })
+            |> put_in(["responses", "422"], %{
+              "description" => "Invalid upload, comparison options or input document",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
+        },
         "/text" => %{
           "post" =>
             upload_operation(
@@ -357,6 +397,17 @@ defmodule ManualWeb.OpenApi do
               ["pdf"],
               "text/html"
             )
+            |> Map.put("description", "Send Accept: application/json for editable metadata only.")
+            |> put_in(["responses", "200", "content", "application/json"], %{
+              "schema" => %{
+                "type" => "object",
+                "properties" => Map.new(@metadata_fields, &{&1, %{"type" => ["string", "null"]}})
+              }
+            })
+            |> put_in(["responses", "422"], %{
+              "description" => "Invalid upload or unreadable PDF information",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
         },
         "/info/update" => %{
           "post" =>
@@ -447,13 +498,13 @@ defmodule ManualWeb.OpenApi do
 
   defp info_update_properties do
     text_fields =
-      for field <- ~w(title author subject keywords producer creation_date modification_date),
+      for field <- @metadata_fields,
           into: %{} do
         {field, %{"type" => "string"}}
       end
 
     removal_fields =
-      for field <- ~w(title author subject keywords producer creation_date modification_date),
+      for field <- @metadata_fields,
           into: %{} do
         {"remove_#{field}", %{"type" => "string", "enum" => ["on"]}}
       end

@@ -19,6 +19,8 @@ defmodule NativeElixirPdfUtilities.FormFillAppearanceTest do
       assert {:ok, flat} = Forms.flatten(filled)
       assert {:ok, %{pages: [%{spans: spans}]}} = Text.extract_spans(flat)
       assert spans != []
+      assert_in_delta hd(spans).x, left + 2, 1.0e-9
+      assert Enum.all?(spans, &(Enum.take(&1.ctm, 4) == [1, 0, 0, 1]))
       assert Enum.all?(spans, &(&1.font_size > 0 and &1.font_size < 5))
       assert Enum.all?(spans, &(&1.x >= left + 2 and &1.end_x <= right - 2 + 0.001))
       assert {:ok, text} = Text.extract(flat, layout: false)

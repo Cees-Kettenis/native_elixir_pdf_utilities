@@ -7,8 +7,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssCompositingBrowserParityTest do
     # The existing painting sheet has no room for these overlapping scenes.
     # All forty effect/transform scenes share one new reference instead of
     # adding an independent browser capture for each property.
-    # Filter rasters use the shared SVG converter and its existing comparison
-    # tolerance. Vector compositing keeps the stricter 1% regions above.
+    # The 72 DPI filter and perspective crops sample different raster grids.
+    # Keep those edges local to each scene.
     stats =
       PdfVisualCompare.assert_browser_match!(
         Paths.fixture("html_to_pdf/browser_parity/css_compositing.html"),
@@ -63,12 +63,24 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssCompositingBrowserParityTest do
           colored_control_opacity: {12, 1608, 102, 72}
         ],
         region_thresholds:
-          Map.new(
-            ~w(overlap nested multiply isolated transformed inline background layers field individual content_reference static_inline_offsets)a,
-            &{&1, %{max_changed_ratio: 0.01, max_average_delta: 0.01}}
-          ),
-        max_changed_ratio: 0.12,
-        max_average_delta: 0.03
+          for {limit, names} <- [
+                {0.01,
+                 ~w(overlap nested multiply isolated transformed inline background layers field individual content_reference static_inline_offsets path_start path_middle path_end path_tangent local_path ray closed_path offset_order circle_path inset_path)a},
+                {0.02, ~w(alpha_mask luminance_mask backface colored_control_opacity)a},
+                {0.04,
+                 ~w(color_filter circle_clip polygon_clip path_hole mask_exclusion backdrop referenced_filter)a},
+                {0.07,
+                 ~w(blur drop_shadow perspective_function perspective_ancestor intersections flattened opacity_flattening)a}
+              ],
+              name <- names,
+              into: %{} do
+            {name,
+             %{
+               max_changed_ratio: limit,
+               max_average_delta: if(limit <= 0.02, do: 0.01, else: 0.02)
+             }}
+          end,
+        max_average_delta: 0.01
       )
 
     # Compositor text uses screen glyph AA rather than PDF glyph hinting. Its
