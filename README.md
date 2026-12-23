@@ -47,7 +47,7 @@ See the [user guide](docs/README.md) for more examples.
 ```elixir
 def deps do
   [
-    {:native_elixir_pdf_utilities, "~> 1.3"}
+    {:native_elixir_pdf_utilities, "~> 1.4.0"}
   ]
 end
 ```

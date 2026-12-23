@@ -12,7 +12,7 @@ defmodule ManualWeb.OpenApi do
       "openapi" => "3.1.0",
       "info" => %{
         "title" => "Native Elixir PDF Utilities manual checks",
-        "version" => "0.1.0",
+        "version" => to_string(Application.spec(:native_elixir_pdf_utilities, :vsn)),
         "description" => "Local-only endpoints for manually checking the library."
       },
       "servers" => [%{"url" => "http://127.0.0.1:4001"}],

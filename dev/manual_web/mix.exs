@@ -4,7 +4,7 @@ defmodule ManualWeb.MixProject do
   def project do
     [
       app: :manual_web,
-      version: "0.1.0",
+      version: "1.4.0",
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
       deps: deps()
@@ -23,7 +23,7 @@ defmodule ManualWeb.MixProject do
       {:bandit, "~> 1.7"},
       {:jason, "~> 1.4"},
       {:native_elixir_pdf_utilities, path: "../.."},
-      {:plug, "~> 1.18"}
+      {:plug, "~> 1.21"}
     ]
   end
 end

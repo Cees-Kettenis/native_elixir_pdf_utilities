@@ -41,9 +41,10 @@ defmodule ManualWeb.Router do
   )
 
   plug(:match)
+  plug(:check_request_length)
 
   plug(Plug.Parsers,
-    parsers: [:urlencoded, :multipart],
+    parsers: [:urlencoded, {:multipart, file_length: @request_length}],
     pass: ["*/*"],
     length: @request_length
   )
@@ -400,6 +401,16 @@ defmodule ManualWeb.Router do
 
   match _ do
     send_html(conn, 404, Page.text_result("Not found", "No manual check exists at this path."))
+  end
+
+  # Plug counts files and form fields separately. Check the whole browser upload first.
+  defp check_request_length(conn, _opts) do
+    with [length] <- get_req_header(conn, "content-length"),
+         {bytes, ""} when bytes > @request_length <- Integer.parse(length) do
+      raise Plug.Parsers.RequestTooLargeError
+    else
+      _ -> conn
+    end
   end
 
   defp convert_svg(params) do

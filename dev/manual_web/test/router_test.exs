@@ -44,6 +44,14 @@ defmodule ManualWeb.RouterTest do
     assert post("/attachments/embed", %{"pdf" => form}).status == 422
   end
 
+  test "the playground, version badge and OpenAPI document match the library release" do
+    version = Application.spec(:native_elixir_pdf_utilities, :vsn)
+    assert Application.spec(:manual_web, :vsn) == version
+    assert request(:get, "/").resp_body =~ ~s(<span class="version">v#{version}</span>)
+    document = request(:get, "/openapi.json").resp_body |> Jason.decode!()
+    assert document["info"]["version"] == to_string(version)
+  end
+
   test "serves the interface on the root route" do
     response = request(:get, "/")
 
@@ -694,6 +702,17 @@ defmodule ManualWeb.RouterTest do
     conn(:post, "/info", %{"pdf" => upload(pdf, "updated-info.pdf")})
     |> put_req_header("accept", "application/json")
     |> Router.call(@router_options)
+  end
+
+  test "rejects oversized browser uploads before parsing multipart data" do
+    limit = NativeElixirPdfUtilities.Limits.defaults().max_input_bytes
+
+    assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+      conn(:post, "/merge", "")
+      |> put_req_header("content-type", "multipart/form-data; boundary=test")
+      |> put_req_header("content-length", Integer.to_string(limit + 1))
+      |> Router.call(@router_options)
+    end
   end
 
   test "multipart merge uses the published field name and preserves upload order" do
