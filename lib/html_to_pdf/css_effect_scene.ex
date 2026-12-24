@@ -3,7 +3,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssEffectScene do
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     DrawingGeometry,
     Font,
-    PngDecoder,
     ResourceContext,
     SvgRasterizer,
     TextInk
@@ -259,15 +258,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssEffectScene do
           context -> context.image_budget
         end
 
-      with {:ok, png} <-
-             SvgRasterizer.rasterize(
+      with {:ok, image} <-
+             SvgRasterizer.decoded(
                svg,
                [scale: {:up_to, NativeElixirPdfUtilities.Limits.get(:svg_raster_scale)}],
                budget,
                [],
                %{mode: :inline, resources: Map.merge(Map.get(effect, :resources, %{}), resources)}
-             ),
-           {:ok, image} <- PngDecoder.decode(png, budget, false) do
+             ) do
         {:ok,
          Map.merge(region, %{
            type: HtmlValidator.reserve_layout_box(:image),

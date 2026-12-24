@@ -3,25 +3,13 @@ defmodule NativeElixirPdfUtilities.Validators.ComparisonArtworkValidator do
 
   alias NativeElixirPdfUtilities.Diagnostics
   alias NativeElixirPdfUtilities.Pdf.Reader
-  alias NativeElixirPdfUtilities.Validators.{PdfValidator, TextValidator}
+  alias NativeElixirPdfUtilities.Validators.{PdfImageValidator, PdfValidator, TextValidator}
 
-  @inline_keys %{
-    "W" => "Width",
-    "H" => "Height",
-    "CS" => "ColorSpace",
-    "BPC" => "BitsPerComponent",
-    "D" => "Decode",
-    "DP" => "DecodeParms",
-    "F" => "Filter",
-    "IM" => "ImageMask",
-    "I" => "Interpolate"
-  }
-  @spaces %{"G" => "DeviceGray", "RGB" => "DeviceRGB", "CMYK" => "DeviceCMYK"}
   @image_fields ~w(Width Height ColorSpace BitsPerComponent Decode ImageMask Mask SMask
                    Interpolate Intent Matte SMaskInData)
 
   @doc false
-  @spec numbers(map(), pos_integer(), pos_integer()) ::
+  @spec numbers(map(), non_neg_integer(), pos_integer()) ::
           {:ok, [float()]} | {:error, Diagnostics.detailed_error()}
   def numbers(instruction, size, page) do
     case TextValidator.numbers(instruction.operands, size) do
@@ -75,9 +63,13 @@ defmodule NativeElixirPdfUtilities.Validators.ComparisonArtworkValidator do
   def image(document, graphics, image) do
     with true <- is_integer(image.width) and image.width > 0,
          true <- is_integer(image.height) and image.height > 0,
-         {:ok, source} <- stream(document, graphics.page_ref, image),
+         {:ok, source} <- PdfImageValidator.stream(document, graphics.page_ref, image),
          {:ok, space} <-
-           color_space(document, graphics.resources, source.dictionary["ColorSpace"]),
+           PdfImageValidator.color_space(
+             document,
+             graphics.resources,
+             source.dictionary["ColorSpace"]
+           ),
          {:ok, samples, encoded?} <- samples(document, source),
          attributes = source.dictionary |> Map.take(@image_fields) |> Map.put("ColorSpace", space),
          {:ok, signature} <- PdfValidator.value_signature(document, attributes) do
@@ -93,33 +85,6 @@ defmodule NativeElixirPdfUtilities.Validators.ComparisonArtworkValidator do
       false -> invalid(graphics.page, "image dimensions must be positive integers")
       :unresolved -> invalid(graphics.page, "image appearance contains an unresolved reference")
       error -> error
-    end
-  end
-
-  defp stream(document, page_ref, image) do
-    case image do
-      %{source_ref: ref} ->
-        PdfValidator.validate_stream(document, ref)
-
-      %{dictionary: dictionary, stream: bytes} ->
-        dictionary = Map.new(dictionary, fn {k, v} -> {Map.get(@inline_keys, k, k), v} end)
-        {:ok, %{ref: page_ref, dictionary: dictionary, stream: bytes}}
-    end
-  end
-
-  defp color_space(document, resources, space) do
-    case space do
-      {:name, name} when name in ~w(G RGB CMYK DeviceGray DeviceRGB DeviceCMYK) ->
-        {:ok, {:name, Map.get(@spaces, name, name)}}
-
-      {:name, name} ->
-        with {:ok, resources} <- Reader.dictionary(document, resources),
-             {:ok, spaces} <- Reader.dictionary(document, resources["ColorSpace"]) do
-          Reader.fetch(document, spaces, name)
-        end
-
-      _ ->
-        {:ok, space}
     end
   end
 

@@ -225,6 +225,61 @@ defmodule ManualWeb.OpenApi do
               "application/zip"
             )
         },
+        "/pdf-to-png" => %{
+          "post" =>
+            upload_operation(
+              "Render a PNG preview or download all pages as a ZIP of PNGs",
+              pdf_properties(%{
+                "output" => %{
+                  "type" => "string",
+                  "enum" => ~w(page pages region thumbnail contact_sheet),
+                  "default" => "page"
+                },
+                "page" => %{"type" => "integer", "minimum" => 1, "default" => 1},
+                "dpi" => %{"type" => "integer", "minimum" => 1, "default" => 144},
+                "left" => %{"type" => "number", "minimum" => 0},
+                "top" => %{"type" => "number", "minimum" => 0},
+                "right" => %{"type" => "number", "minimum" => 0},
+                "bottom" => %{"type" => "number", "minimum" => 0},
+                "width" => %{
+                  "type" => "integer",
+                  "minimum" => 1,
+                  "description" =>
+                    "PNG width in pixels. Defaults to 200 for thumbnails and 1200 for sheets."
+                },
+                "columns" => %{"type" => "integer", "minimum" => 1, "default" => 4},
+                "pages" => %{"type" => "string", "examples" => ["1,3-5"]},
+                "annotations" => %{
+                  "type" => "string",
+                  "enum" => ["true", "false"],
+                  "default" => "true"
+                },
+                "password" => %{"type" => "string", "format" => "password"},
+                "disposition" => disposition_schema()
+              }),
+              ["pdf"],
+              "image/png"
+            )
+            |> Map.put(
+              "description",
+              "Set `output=pages` for a ZIP attachment with one numbered PNG per page in document order. Set DPI for full pages and regions. Region edges use points from the top left of the rotated page. For contact sheets, set columns and optionally select pages. Thumbnails and sheets accept a pixel width. All outputs are unencrypted."
+            )
+            |> put_in(["requestBody", "content", "multipart/form-data", "schema", "if"], %{
+              "required" => ["output"],
+              "properties" => %{"output" => %{"const" => "region"}}
+            })
+            |> put_in(["requestBody", "content", "multipart/form-data", "schema", "then"], %{
+              "required" => ~w(left top right bottom)
+            })
+            |> put_in(["responses", "200", "content", "image/png", "schema", "format"], "binary")
+            |> put_in(["responses", "200", "content", "application/zip"], %{
+              "schema" => %{"type" => "string", "format" => "binary"}
+            })
+            |> put_in(["responses", "422"], %{
+              "description" => "Invalid upload, preview settings or rendering diagnostic",
+              "content" => %{"text/html" => %{"schema" => %{"type" => "string"}}}
+            })
+        },
         "/svg-to-png" => %{
           "post" =>
             upload_operation(

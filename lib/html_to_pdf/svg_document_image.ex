@@ -3,7 +3,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage do
   alias NativeElixirPdfUtilities.Diagnostics
 
   alias NativeElixirPdfUtilities.HtmlToPdf.{
-    PngDecoder,
     RenderCache,
     ResourceContext,
     SvgRasterizer
@@ -22,7 +21,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage do
     SvgDocumentImageValidator.prepare(source, budget, origin, host, fonts, opts)
   end
 
-  @doc "Extracts the issued SVG at its used root and converts it to PNG with ElixirResvg."
+  @doc "Rasterizes the issued SVG at its used root with ElixirResvg."
   @spec compose(term(), term(), term(), term()) ::
           {:ok, map() | :skipped} | {:error, {atom(), map()}}
   def compose(descriptor, width, height, layout_context \\ nil) do
@@ -33,8 +32,8 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage do
         ResourceContext.with_document(context, fn ->
           RenderCache.fetch(
             context.scope,
-            {:svg_document_png, context.document_id, descriptor.svg_document_image, width, height,
-             layout_context},
+            {:svg_document_image, context.document_id, descriptor.svg_document_image, width,
+             height, layout_context},
             fn ->
               with {:ok, raster} <-
                      SvgDocumentViewportValidator.prepare_raster(
@@ -55,16 +54,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgDocumentImage do
                              raster.root_size,
                              {width / 0.75, height / 0.75},
                              %{mode: :image, resources: request.resources, fonts: request.fonts}
-                           ),
-                         {:ok, png} <-
-                           SvgRasterizer.rasterize(
-                             source,
-                             [width: raster.width, height: raster.height],
-                             context.image_budget,
-                             request.fonts,
-                             %{mode: :image, resources: request.resources}
                            ) do
-                      PngDecoder.decode(png, context.image_budget, false)
+                      SvgRasterizer.decoded(
+                        source,
+                        [width: raster.width, height: raster.height],
+                        context.image_budget,
+                        request.fonts,
+                        %{mode: :image, resources: request.resources}
+                      )
                     end
                 end
               end

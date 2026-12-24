@@ -2,7 +2,53 @@ defmodule NativeElixirPdfUtilities.Validators.PdfImageValidator do
   @moduledoc false
 
   alias NativeElixirPdfUtilities.Diagnostics
-  alias NativeElixirPdfUtilities.Validators.PdfVersionValidator
+  alias NativeElixirPdfUtilities.Pdf.Reader
+  alias NativeElixirPdfUtilities.Validators.{PdfValidator, PdfVersionValidator}
+
+  @inline_keys %{
+    "W" => "Width",
+    "H" => "Height",
+    "CS" => "ColorSpace",
+    "BPC" => "BitsPerComponent",
+    "D" => "Decode",
+    "DP" => "DecodeParms",
+    "F" => "Filter",
+    "IM" => "ImageMask",
+    "I" => "Interpolate"
+  }
+  @spaces %{"G" => "DeviceGray", "RGB" => "DeviceRGB", "CMYK" => "DeviceCMYK"}
+
+  @doc false
+  @spec stream(map(), tuple(), map()) :: {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def stream(document, page_ref, image) do
+    case image do
+      %{source_ref: ref} ->
+        PdfValidator.validate_stream(document, ref)
+
+      %{dictionary: dictionary, stream: bytes} ->
+        dictionary = Map.new(dictionary, fn {k, v} -> {Map.get(@inline_keys, k, k), v} end)
+        {:ok, %{ref: page_ref, dictionary: dictionary, stream: bytes}}
+    end
+  end
+
+  @doc false
+  @spec color_space(map(), PdfValidator.value(), PdfValidator.value()) ::
+          {:ok, PdfValidator.value()} | {:error, Diagnostics.detailed_error()}
+  def color_space(document, resources, space) do
+    case space do
+      {:name, name} when name in ~w(G RGB CMYK DeviceGray DeviceRGB DeviceCMYK) ->
+        {:ok, {:name, Map.get(@spaces, name, name)}}
+
+      {:name, name} ->
+        with {:ok, resources} <- Reader.dictionary(document, resources),
+             {:ok, spaces} <- Reader.dictionary(document, resources["ColorSpace"]) do
+          Reader.fetch(document, spaces, name)
+        end
+
+      _ ->
+        {:ok, space}
+    end
+  end
 
   @doc "Checks version requirements for the prepared image and its soft mask."
   @spec validate_version(pos_integer(), pos_integer() | nil, PdfVersionValidator.version()) ::

@@ -8,6 +8,7 @@ defmodule ManualWeb.RouterTest do
   alias NativeElixirPdfUtilities.HtmlToPdf
   alias NativeElixirPdfUtilities.Info
   alias NativeElixirPdfUtilities.Outlines
+  alias NativeElixirPdfUtilities.Render
   alias NativeElixirPdfUtilities.Text
 
   @router_options Router.init([])
@@ -68,6 +69,9 @@ defmodule ManualWeb.RouterTest do
     assert response.resp_body =~ "Transform pages"
     assert response.resp_body =~ "Split PDFs"
     assert response.resp_body =~ "HTML to PDF"
+    assert response.resp_body =~ ~s(href="#pdf-to-png")
+    assert response.resp_body =~ ~s(action="/pdf-to-png")
+    assert response.resp_body =~ ~s(<option value="pages">All pages</option>)
     assert response.resp_body =~ "SVG to PNG"
     assert response.resp_body =~ "action=\"/svg-to-png\""
     assert response.resp_body =~ "PDF outlines and bookmarks"
@@ -124,6 +128,7 @@ defmodule ManualWeb.RouterTest do
                "/brand-banner.svg",
                "/favicon.ico",
                "/html-to-pdf",
+               "/pdf-to-png",
                "/svg-to-png",
                "/info",
                "/info/update",
@@ -163,6 +168,18 @@ defmodule ManualWeb.RouterTest do
     assert schema["properties"]["output"]["enum"] ==
              ~w(report side_by_side tracked_changes overlay)
 
+    render = document["paths"]["/pdf-to-png"]["post"]
+    assert render["responses"]["200"]["content"]["image/png"]["schema"]["format"] == "binary"
+
+    assert render["responses"]["200"]["content"]["application/zip"]["schema"]["format"] ==
+             "binary"
+
+    assert render["responses"]["422"]["content"]["text/html"]
+    schema = render["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert schema["required"] == ["pdf"]
+    assert schema["properties"]["output"]["enum"] == ~w(page pages region thumbnail contact_sheet)
+    assert schema["then"]["required"] == ~w(left top right bottom)
+
     svg = document["paths"]["/svg-to-png"]["post"]
     assert svg["responses"]["200"]["content"]["image/png"]
     assert svg["responses"]["422"]["content"]["text/html"]
@@ -180,6 +197,96 @@ defmodule ManualWeb.RouterTest do
              %{"required" => ["html_file"]},
              %{"required" => ["html"], "properties" => %{"html" => %{"pattern" => "\\S"}}}
            ]
+  end
+
+  test "renders the sample schedule as a page, region, thumbnail or contact sheet" do
+    schedule = File.read!(Path.expand("../assets/examples/schedule.html", __DIR__))
+
+    sample =
+      post("/html-to-pdf", %{
+        "html" => schedule,
+        "page_size" => "a4",
+        "orientation" => "portrait",
+        "margin" => "0",
+        "outlines_mode" => "headings"
+      })
+
+    assert sample.status == 200
+    file = upload(sample.resp_body, "schedule.pdf")
+
+    for {params, filename, width} <- [
+          {%{"page" => "2", "dpi" => "72"}, "page", 596},
+          {%{
+             "output" => "region",
+             "left" => "0.5",
+             "top" => "0",
+             "right" => "300.5",
+             "bottom" => "200"
+           }, "region", 600},
+          {%{"output" => "thumbnail", "width" => "180"}, "thumbnail", 180},
+          {%{"output" => "contact_sheet", "pages" => "4,1-3", "columns" => "2", "width" => "500"},
+           "contact_sheet", 500}
+        ] do
+      response =
+        post("/pdf-to-png", Map.merge(params, %{"pdf" => file, "disposition" => "attachment"}))
+
+      assert response.status == 200, response.resp_body
+      assert get_resp_header(response, "content-type") == ["image/png"]
+
+      assert get_resp_header(response, "content-disposition") == [
+               ~s(attachment; filename="#{filename}.png")
+             ]
+
+      assert <<137, "PNG\r\n", 26, 10, 13::32, "IHDR", ^width::32, _::binary>> =
+               response.resp_body
+    end
+  end
+
+  test "all pages returns a ZIP of the individual PNGs in page order" do
+    pdf = multi_page_pdf()
+
+    response =
+      post("/pdf-to-png", %{
+        "pdf" => upload(pdf, "report.pdf"),
+        "output" => "pages",
+        "dpi" => "72"
+      })
+
+    assert response.status == 200
+    assert get_resp_header(response, "content-type") == ["application/zip"]
+
+    assert get_resp_header(response, "content-disposition") == [
+             ~s(attachment; filename="pages.zip")
+           ]
+
+    assert {:ok, files} = :zip.extract(response.resp_body, [:memory])
+    assert length(files) == 3
+
+    for {{name, png}, page} <- Enum.with_index(files, 1) do
+      assert name == ~c"page-#{page}.png"
+      assert {:ok, ^png} = Render.page(pdf, page, dpi: 72)
+    end
+  end
+
+  test "PDF preview rejects missing uploads, bad settings and out-of-range pages" do
+    file = upload(rendered_pdf("One"), "one.pdf")
+
+    for params <- [
+          %{},
+          %{"pdf" => file, "output" => "unknown"},
+          %{"pdf" => file, "output" => "pages", "dpi" => "0"},
+          %{"pdf" => file, "output" => "region", "left" => "0"},
+          %{"pdf" => file, "output" => "contact_sheet", "pages" => "3-A"},
+          %{"pdf" => file, "output" => "thumbnail", "width" => "-1"},
+          %{"pdf" => file, "page" => "2"},
+          %{"pdf" => file, "disposition" => "invalid"},
+          %{"pdf" => upload("broken", "bad.pdf")}
+        ] do
+      response = post("/pdf-to-png", params)
+      assert response.status == 422
+      assert response.resp_body =~ "Operation failed"
+      assert response.resp_body =~ "stage: :"
+    end
   end
 
   test "converts SVG uploads and text using explicit canvas dimensions or a single proportional axis" do

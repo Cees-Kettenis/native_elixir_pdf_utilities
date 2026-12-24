@@ -4,7 +4,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint do
     BorderShape,
     DrawingGeometry,
     PageGeometry,
-    PngDecoder,
     ResourceContext,
     SvgRasterizer
   }
@@ -162,8 +161,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.CssBoxPaint do
           context -> context.image_budget
         end
 
-      with {:ok, png} <- SvgRasterizer.rasterize(svg, [], budget),
-           {:ok, image} <- PngDecoder.decode(png, budget, false) do
+      with {:ok, image} <- SvgRasterizer.decoded(svg, [], budget) do
         inset_x = if shadow.inset, do: rect.border_widths.left, else: 0
         inset_y = if shadow.inset, do: rect.border_widths.bottom, else: 0
 

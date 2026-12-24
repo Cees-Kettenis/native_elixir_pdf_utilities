@@ -37,7 +37,27 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
       fonts,
       context,
       image_font_options,
-      &convert_prepared/2
+      &convert_prepared(&1, :png, &2)
+    )
+  end
+
+  @doc "Renders an approved SVG into the color and alpha planes used by the PDF writer."
+  @spec decoded(term(), term(), HtmlValidator.image_budget() | nil) ::
+          {:ok, map()} | {:error, {atom(), map()}}
+  def decoded(svg, options, budget), do: decoded(svg, options, budget, [], %{mode: :image})
+
+  @doc false
+  @spec decoded(term(), term(), HtmlValidator.image_budget() | nil, term(), term()) ::
+          {:ok, map()} | {:error, {atom(), map()}}
+  def decoded(svg, options, budget, fonts, context) do
+    SvgConverterValidator.with_conversion(
+      svg,
+      options,
+      budget,
+      fonts,
+      context,
+      nil,
+      &convert_prepared(&1, :decoded, &2)
     )
   end
 
@@ -53,11 +73,13 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
   @doc "Renders an image and returns its actual sampling scale for natural CSS dimensions."
   @spec rasterize_image_with_scale(term(), term(), term(), term(), term()) ::
           {:ok, binary(), map() | nil, pos_integer()} | {:error, {atom(), map()}}
-  def rasterize_image_with_scale(svg, options, budget, fonts, font_options) do
+  @spec rasterize_image_with_scale(term(), term(), term(), term(), term(), :png | :decoded) ::
+          {:ok, binary() | map(), map() | nil, pos_integer()} | {:error, {atom(), map()}}
+  def rasterize_image_with_scale(svg, options, budget, fonts, font_options, format \\ :png) do
     with {:ok, request, descriptor} <-
            SvgImageValidator.prepare_viewport_source(svg, options, budget, fonts, font_options),
-         {:ok, png} <- convert_prepared(request) do
-      {:ok, png, descriptor, request.scale}
+         {:ok, image} <- convert_prepared(request, format) do
+      {:ok, image, descriptor, request.scale}
     end
   end
 
@@ -96,15 +118,14 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
                            request.source,
                            {width / 0.75, height / 0.75}
                          ),
-                       {:ok, png} <-
-                         rasterize(
+                       {:ok, resized} <-
+                         decoded(
                            source,
                            options,
                            request.budget,
                            request.fonts,
                            %{mode: :image}
-                         ),
-                       {:ok, resized} <- PngDecoder.decode(png, request.budget, false) do
+                         ) do
                     {:ok,
                      resized
                      |> Map.merge(Map.take(image, [:interpolate]))
@@ -129,7 +150,9 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
     end
   end
 
-  defp convert_prepared(request, admit \\ fn -> :ok end) do
+  defp convert_prepared(request, format, admit \\ fn -> :ok end) do
+    # A caller requesting encoded PNG bytes cannot reuse cached color planes.
+    request = Map.put(request, :format, format)
     render = fn -> with :ok <- admit.(), do: convert(request) end
 
     case ResourceContext.current() do
@@ -166,7 +189,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
     if request.fonts == [] do
       render(request, :none)
     else
-      # Only the file-based font builder supports the approved generic family mappings.
+      # The 0.51.0 font builder needs files for the approved generic family mappings.
       # Snapshot validated bytes without reopening any caller-provided path.
       SvgStaging.with_directory(fn directory ->
         with {:ok, files} <-
@@ -197,15 +220,43 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgRasterizer do
 
   defp render(request, fonts) do
     # The legacy sizing API can round a fitted dimension past the admitted canvas.
-    request.source
-    |> ElixirResvg.render(
+    settings =
       request.options ++
         [
           fonts: fonts,
           max_pixels: request.options[:width] * request.options[:height],
           max_depth: native_depth()
         ]
-    )
-    |> SvgValidator.conversion_result()
+
+    case request.format do
+      :png -> SvgValidator.conversion_result(ElixirResvg.render(request.source, settings))
+      :decoded -> rgb(ElixirResvg, request.source, settings)
+    end
+  end
+
+  @doc false
+  @spec rgb(module(), binary(), keyword()) :: {:ok, map()} | {:error, {atom(), map()}}
+  def rgb(engine, source, settings) do
+    width = settings[:width]
+    height = settings[:height]
+
+    native =
+      Code.ensure_loaded?(engine) and function_exported?(engine, :render_rgb, 2) and
+        SvgValidator.direct_rgb?(width, height)
+
+    # New wrappers may still load the published 0.51.0 native library.
+    case native && engine.render_rgb(source, settings) do
+      unavailable when unavailable in [false, {:error, :rgb_unavailable}] ->
+        with {:ok, png} <- SvgValidator.conversion_result(engine.render(source, settings)) do
+          # Admission already charged all four channels, including opaque images.
+          PngDecoder.decode(png, HtmlValidator.new_image_budget(), false)
+        end
+
+      result ->
+        with {:ok, data, alpha} <- SvgValidator.rgb_result(result, width, height) do
+          header = %{width_px: width, height_px: height, colors: 3, output_depth: 8, stride: 4}
+          {:ok, PngDecoder.image(header, data, alpha)}
+        end
+    end
   end
 end

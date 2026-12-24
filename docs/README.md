@@ -10,6 +10,7 @@ Choose the task you want to perform.
 | Read or change a PDF's title, author, or dates | [PDF information](pdf-information.md) |
 | Get page counts and dimensions | [Page geometry](pdf-information.md#page-count-and-geometry) |
 | Extract text or its position on a page | [Text extraction](text-extraction.md) |
+| Preview PDF pages, regions or a sheet of thumbnails | [PDF previews](pdf-rendering.md) |
 | Compare revisions and create a review PDF | [PDF comparison](pdf-comparison.md) |
 | Combine PDFs | [Merging](pdf-merging.md) |
 | Select, reorder, delete, rotate, or split pages | [Page transforms](pdf-page-transforms.md) |
@@ -36,7 +37,7 @@ with {:ok, pdf} <- File.read("report.pdf") do
 end
 ```
 
-HTML rendering, text extraction and PDF comparison also provide file helpers. Each task guide
+HTML rendering, PDF previews, text extraction and PDF comparison also provide file helpers. Each task guide
 shows the relevant function and its return value.
 
 ## Inspecting PDF syntax

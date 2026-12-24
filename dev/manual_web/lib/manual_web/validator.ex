@@ -145,6 +145,64 @@ defmodule ManualWeb.Validator do
     end
   end
 
+  @doc "Parses the settings for the selected PDF preview."
+  @spec render_options(map()) ::
+          {:ok, :page | :pages | :region | :thumbnail | :contact_sheet, integer() | nil,
+           keyword()}
+          | {:error, detailed_error()}
+  def render_options(params) do
+    annotations = Map.get(params, "annotations", "true")
+    password = Map.get(params, "password", "")
+    options = [annotations: annotations == "true"]
+    options = if password == "", do: options, else: [password: password] ++ options
+
+    cond do
+      annotations not in ["true", "false"] or not is_binary(password) ->
+        error(:pdf_to_png, "check the annotations setting and password")
+
+      params["output"] == "pages" ->
+        with {:ok, dpi} <- render_integer(params, "dpi", "144") do
+          {:ok, :pages, nil, [dpi: dpi] ++ options}
+        end
+
+      params["output"] == "contact_sheet" ->
+        with {:ok, pages} <- optional_page_selection(params["pages"], :pdf_to_png),
+             {:ok, columns} <- render_integer(params, "columns", "4"),
+             {:ok, width} <- render_integer(params, "width", "1200") do
+          {:ok, :contact_sheet, nil, [pages: pages, columns: columns, width: width] ++ options}
+        end
+
+      params["output"] == "thumbnail" ->
+        with {:ok, page} <- render_integer(params, "page", "1"),
+             {:ok, width} <- render_integer(params, "width", "200") do
+          {:ok, :thumbnail, page, [width: width] ++ options}
+        end
+
+      params["output"] in [nil, "page", "region"] ->
+        with {:ok, page} <- render_integer(params, "page", "1"),
+             {:ok, dpi} <- render_integer(params, "dpi", "144") do
+          if params["output"] == "region" do
+            with {:ok, left} <- float(params["left"], :pdf_to_png, "left edge"),
+                 {:ok, top} <- float(params["top"], :pdf_to_png, "top edge"),
+                 {:ok, right} <- float(params["right"], :pdf_to_png, "right edge"),
+                 {:ok, bottom} <- float(params["bottom"], :pdf_to_png, "bottom edge") do
+              {:ok, :region, page, [dpi: dpi, region: [left, top, right, bottom]] ++ options}
+            end
+          else
+            {:ok, :page, page, [dpi: dpi] ++ options}
+          end
+        end
+
+      true ->
+        error(:pdf_to_png, "select a PDF preview type")
+    end
+  end
+
+  defp render_integer(params, key, default) do
+    value = if params[key] in [nil, ""], do: default, else: params[key]
+    integer(value, :pdf_to_png, "enter an integer for #{key}")
+  end
+
   @doc "Parses optional raster dimensions; SVG dimension rules belong to the library validator."
   @spec svg_options(map()) :: {:ok, keyword()} | {:error, detailed_error()}
   def svg_options(params) do

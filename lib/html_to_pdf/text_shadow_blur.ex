@@ -1,7 +1,6 @@
 defmodule NativeElixirPdfUtilities.HtmlToPdf.TextShadowBlur do
   @moduledoc false
   alias NativeElixirPdfUtilities.HtmlToPdf.{
-    PngDecoder,
     ResourceContext,
     SvgRasterizer,
     TextInk,
@@ -126,8 +125,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.TextShadowBlur do
             context -> context.image_budget
           end
 
-        with {:ok, png} <- SvgRasterizer.rasterize(svg, [], budget),
-             {:ok, image} <- PngDecoder.decode(png, budget, false) do
+        with {:ok, image} <- SvgRasterizer.decoded(svg, [], budget) do
           [
             %{
               type: HtmlValidator.reserve_layout_box(:image),

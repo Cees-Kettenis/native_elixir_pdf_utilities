@@ -1963,7 +1963,22 @@ defmodule NativeElixirPdfUtilities.TestSupport.PdfVisualCompare do
     end
   end
 
-  defp diff_stats(chromium_pixels, native_pixels) do
+  @doc "Checks a decoded preview against the independent raster of the same PDF page."
+  @spec assert_preview!(binary(), map()) :: map()
+  def assert_preview!(png, reference) do
+    assert {:ok, preview} = NativeElixirPdfUtilities.HtmlToPdf.PngDecoder.decode(png, nil, false)
+    assert preview.width_px == reference.width
+    assert preview.height_px == reference.height
+    refute Map.has_key?(preview, :alpha_data)
+    diff = diff_stats(reference.pixels, preview.data)
+    assert diff.changed_ratio < 0.01
+    assert diff.average_delta <= 0.01
+    preview
+  end
+
+  @doc "Compares equally sized RGB rasters with the browser suite's per-channel threshold."
+  @spec diff_stats(binary(), binary()) :: map()
+  def diff_stats(chromium_pixels, native_pixels) do
     diff_stats(chromium_pixels, native_pixels, {0, 0, 0, 0})
   end
 

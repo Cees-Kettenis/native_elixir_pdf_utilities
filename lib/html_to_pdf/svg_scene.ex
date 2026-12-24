@@ -3,7 +3,6 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgScene do
   alias NativeElixirPdfUtilities.HtmlToPdf.{
     SvgRasterizer,
     SvgViewport,
-    PngDecoder,
     ResourceContext
   }
 
@@ -154,7 +153,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgScene do
   def measure(scene, width, height \\ nil),
     do: SvgViewport.measure(scene.attributes, scene.style, %{width: width, height: height})
 
-  @doc "Embeds the existing converter's PNG output at the measured host viewport."
+  @doc "Embeds the decoded SVG image at the measured host viewport."
   @spec paint(map(), number(), number() | nil) :: {:ok, map()} | {:error, {atom(), map()}}
   def paint(scene, width, height \\ nil) do
     with :ok <- SvgSceneValidator.validate_paint_scope(scene, ResourceContext.current()),
@@ -172,12 +171,11 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.SvgScene do
                  {viewport.width / 0.75, viewport.height / 0.75},
                  %{mode: :inline, resources: scene.resources}
                ),
-             {:ok, png} <-
-               SvgRasterizer.rasterize(source, dimensions, scene.budget, scene.selected_fonts, %{
+             {:ok, image} <-
+               SvgRasterizer.decoded(source, dimensions, scene.budget, scene.selected_fonts, %{
                  mode: :inline,
                  resources: scene.resources
-               }),
-             {:ok, image} <- PngDecoder.decode(png, scene.budget, false) do
+               }) do
           {:ok,
            %{
              viewport: viewport,

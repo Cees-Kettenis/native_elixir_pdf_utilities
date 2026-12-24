@@ -25,6 +25,7 @@
   <button class="icon close-menu" aria-label="Close tools"><i data-icon="X"></i></button>
   <h2>Create</h2>
   <a href="#html"><i data-icon="CodeXml"></i>HTML to PDF</a>
+  <a href="#pdf-to-png"><i data-icon="FileImage"></i>PDF to PNG</a>
   <a href="#svg-to-png"><i data-icon="Image"></i>SVG to PNG</a>
   <h2>Organize</h2>
   <a href="#merge"><i data-icon="Combine"></i>Merge PDFs</a>
@@ -140,6 +141,58 @@
             <button type="submit">Render PDF</button>
           </form>
         </section>
+      <section id="pdf-to-png">
+        <h2>PDF to PNG</h2>
+        <form action="/pdf-to-png" method="post" enctype="multipart/form-data" target="_blank">
+          <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+          <div class="fields">
+            <label>Output
+              <select name="output">
+                <option value="page">Full page</option>
+                <option value="pages">All pages</option>
+                <option value="region">Page region</option>
+                <option value="thumbnail">Thumbnail</option>
+                <option value="contact_sheet">Contact sheet</option>
+              </select>
+            </label>
+            <label data-output="page region thumbnail">Page <input type="number" name="page" value="1" min="1" required></label>
+            <label data-output="page pages region">Resolution in DPI <input type="number" name="dpi" value="144" min="1" required></label>
+            <label data-output="thumbnail contact_sheet">Width in pixels <input type="number" name="width" min="1" placeholder="Automatic"></label>
+            <label data-output="contact_sheet">Columns <input type="number" name="columns" min="1" value="4" required></label>
+            <label>Annotations
+              <select name="annotations">
+                <option value="true">Show</option>
+                <option value="false">Hide</option>
+              </select>
+            </label>
+          </div>
+          <p data-output="pages">All pages are included in one ZIP, with a numbered PNG for each page.</p>
+          <label data-output="contact_sheet">Pages <input type="text" name="pages" placeholder="All pages or a selection, e.g. 1,3-5"></label>
+          <div data-output="region">
+            <p>Measure from the top left of the page in points.</p>
+            <div class="fields">
+              <label>Left <input type="number" name="left" step="any" min="0" value="0" required></label>
+              <label>Top <input type="number" name="top" step="any" min="0" value="0" required></label>
+              <label>Right <input type="number" name="right" step="any" min="0" value="300" required></label>
+              <label>Bottom <input type="number" name="bottom" step="any" min="0" value="200" required></label>
+            </div>
+          </div>
+          <details>
+            <summary>PDF password</summary>
+            <div class="fields">
+              <label>Password <input type="password" name="password" autocomplete="off"></label>
+            </div>
+            <p>PNG and ZIP downloads are unencrypted.</p>
+          </details>
+          <label class="disposition">Response
+            <select name="disposition">
+              <option value="inline">Open in browser</option>
+              <option value="attachment">Download PNG</option>
+            </select>
+          </label>
+          <button type="submit">Render PNG</button>
+        </form>
+      </section>
       <section id="svg-to-png">
         <h2>SVG to PNG</h2>
         <p>Choose the dimensions of your PNG.</p>

@@ -42,7 +42,7 @@ already exists. A failed installation reports the path and filesystem reason.
 | Unexpected worker exit, including a GC heap kill | `:operation_worker_failed` |
 | Short-lived or native allocations | Memory sampling can miss peaks and excludes native allocations, persistent caches and helper processes. Native calls can finish after a timeout. |
 
-ElixirResvg runs SVG conversion, bounds queries and font database setup on
+ElixirResvg runs canvas drawing, SVG conversion, bounds queries and font database setup on
 BEAM dirty CPU schedulers. Limit concurrent conversions to avoid queuing
 other CPU-intensive native work. For hard CPU, memory or cancellation limits,
 run the renderer in a separate OS process with OS-level limits.
@@ -95,16 +95,24 @@ and fixed format limits also apply, including the 65,535 PDF CID maximum,
 | --- | ---: | --- |
 | `max_raster_dimension` | 8,192 | Raster width or height |
 | `max_raster_pixels` | 134,217,728 | Pixels and estimated intermediate surfaces |
-| `max_raster_work` | 250,000,000,000 | Estimated pixel-neighborhood visits for SVG filters |
+| `max_raster_work` | 250,000,000,000 | Estimated pixel-neighborhood visits for SVG filters and canvas work for PDF previews |
 | `svg_raster_scale` | 2 | Raster samples per CSS output unit |
 | `clip_curve_precision` | 1,024 | Reciprocal of the maximum curve-to-chord deviation in PDF points |
 | `font_color_sweep_segments` | 2,048 | Segments used to approximate color glyph sweep gradients |
 
 Raster checks include estimated working buffers. A 16-bit RGBA image needs
 eight decoded bytes per pixel before additional PNG buffers. Each SVG use
-charges for parsing, geometry and drawing surfaces. A cached PNG skips
-those conversion charges. The SVG renderer accepts at most 32,768 pixels
+charges for parsing, geometry and drawing surfaces. A cached raster skips
+repeated conversion. Direct RGB output reserves four decoded bytes per
+pixel even when the image is opaque. The SVG renderer accepts at most 32,768 pixels
 per axis and a parser depth of 1,024, even if you raise the shared limits.
+
+[PDF previews](pdf-rendering.md) share raster pixels and output bytes across a
+selection. Nested clips and Form XObjects also check the estimated peak
+number of live canvas pixels and working bytes. A contact sheet uses one
+output canvas. Embedded scans still need decoding at their source dimensions.
+Resampled images and small glyph masks also count toward the raster and
+decoded byte budgets.
 
 SVG transforms, filters and embedded content count in the estimates.
 Patterns, markers, masks and filter images can produce intermediate regions

@@ -177,6 +177,35 @@ defmodule NativeElixirPdfUtilities.Validators.SvgValidator do
         )}}
   end
 
+  @doc "Uses PNG compatibility rendering when the raw planes could exceed conversion limits."
+  @spec direct_rgb?(pos_integer(), pos_integer()) :: boolean()
+  def direct_rgb?(width, height) do
+    width * height * 4 <= Limits.get(:max_output_bytes) and
+      png_raster_budget(width, height) == :ok
+  end
+
+  @doc "Checks the native color and optional alpha planes against the admitted canvas."
+  @spec rgb_result(term(), pos_integer(), pos_integer()) ::
+          {:ok, binary(), binary() | nil} | {:error, {atom(), map()}}
+  def rgb_result(result, width, height) do
+    pixels = width * height
+
+    case result do
+      {:ok, %{width: ^width, height: ^height, rgb: rgb, alpha: alpha}}
+      when is_binary(rgb) and byte_size(rgb) == pixels * 3 and
+             (is_nil(alpha) or (is_binary(alpha) and byte_size(alpha) == pixels)) ->
+        {:ok, rgb, alpha}
+
+      {:error, _} ->
+        conversion_result(result)
+
+      _ ->
+        Diagnostics.error(:style, :invalid_document, "SVG converter returned invalid RGB planes",
+          source: "SVG"
+        )
+    end
+  end
+
   @doc false
   @spec conversion_result(term()) :: {:ok, binary()} | {:error, {atom(), map()}}
   def conversion_result(result) do

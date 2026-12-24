@@ -1012,7 +1012,16 @@ defmodule NativeElixirPdfUtilities.Validators.TextValidator do
     end
   end
 
-  defp prepare_contents(document, resources, content_refs, page_number, preparation_context) do
+  @doc false
+  @spec prepare_contents(
+          PdfValidator.document(),
+          PdfValidator.value(),
+          [PdfValidator.value()],
+          pos_integer(),
+          preparation_context()
+        ) ::
+          {:ok, [[instruction()]], preparation_context()} | {:error, Diagnostics.detailed_error()}
+  def prepare_contents(document, resources, content_refs, page_number, preparation_context) do
     case content_refs do
       [] ->
         {:ok, [], preparation_context}

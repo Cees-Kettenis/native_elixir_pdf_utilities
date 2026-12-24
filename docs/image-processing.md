@@ -25,7 +25,7 @@ PDF viewers decode the embedded image.
 
 ## SVG images
 
-SVGs appear as PNG artwork in the PDF. SVG text is rasterized and links inside
+SVGs appear as raster images in the PDF. SVG text is rasterized and links inside
 an SVG are inactive. Wrap the image in an HTML anchor to make it clickable.
 The renderer uses up to `svg_raster_scale` samples per CSS pixel, reducing that
 extra density when needed to fit the per-image raster and decoding limits.
@@ -45,6 +45,10 @@ combinations whose work cannot be bounded return `:resource_limit_exceeded`
 before conversion. Reduce raster dimensions, filter radius, kernel size or reuse.
 
 SVG conversion uses [ElixirResvg](https://hexdocs.pm/elixir_resvg/).
+When the installed native engine supports direct RGB output, the PDF writer
+can use the color samples and optional alpha mask without an intermediate
+PNG. Older engines use PNG conversion automatically.
+
 Fractional pattern edges and clipped filter inputs can differ from Chromium.
 Strokes can disappear on canvases only one or two pixels high. Check small
 artwork at its final size. See [diagnostics](diagnostics.md) for conversion

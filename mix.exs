@@ -13,7 +13,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
       description:
-        "Pure Elixir utilities for PDF inspection, metadata, tokenizing, merging, page transforms, splitting, stamping, forms, attachments, outlines, text extraction, and native HTML/CSS and MathML rendering.",
+        "Elixir utilities for PDF inspection, previews, comparison, merging, page transforms, stamping, forms, attachments, outlines, text extraction, and native HTML/CSS and MathML rendering.",
       deps: deps(),
       dialyzer: [
         paths: [Path.join(application_root, "ebin")]
@@ -91,6 +91,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
         "docs/pdf-validation.md",
         "docs/text-extraction.md",
         "docs/pdf-comparison.md",
+        "docs/pdf-rendering.md",
         "docs/pdf-merging.md",
         "docs/pdf-page-transforms.md",
         "docs/pdf-outlines.md",
@@ -120,6 +121,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           "docs/pdf-validation.md",
           "docs/text-extraction.md",
           "docs/pdf-comparison.md",
+          "docs/pdf-rendering.md",
           "docs/pdf-merging.md",
           "docs/pdf-page-transforms.md",
           "docs/pdf-outlines.md",
@@ -144,6 +146,7 @@ defmodule NativeElixirPdfUtilities.MixProject do
           NativeElixirPdfUtilities.Limits,
           NativeElixirPdfUtilities.Merge,
           NativeElixirPdfUtilities.Outlines,
+          NativeElixirPdfUtilities.Render,
           NativeElixirPdfUtilities.Split,
           NativeElixirPdfUtilities.Stamp,
           NativeElixirPdfUtilities.Text,

@@ -2539,6 +2539,38 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest do
            ]
   end
 
+  # Reuse the two PDFs and their existing 72 DPI Poppler references. Each
+  # preview must match the PDF it was rendered from, on every page.
+  @doc false
+  @spec assert_document_previews!(String.t(), String.t(), pos_integer()) :: :ok
+  def assert_document_previews!(fixture_name, directory, count) do
+    for engine <- ["native", "chromium"] do
+      pdf = File.read!(Path.join(directory, engine <> ".pdf"))
+      assert {:ok, previews} = NativeElixirPdfUtilities.Render.pages(pdf, dpi: 72)
+      assert length(previews) == count
+
+      for {png, page} <- Enum.with_index(previews, 1) do
+        reference = PdfVisualCompare.read_ppm!(Path.join(directory, "#{engine}-#{page}.ppm"))
+        preview = PdfVisualCompare.assert_preview!(png, reference)
+
+        if fixture_name == "stock_sticker.html" do
+          # A one-pixel shift in the code is easy to miss on a wide label.
+          qr = fn pixels ->
+            for y <- 3..56,
+                into: <<>>,
+                do: binary_part(pixels, (y * reference.width + 3) * 3, 54 * 3)
+          end
+
+          stats = PdfVisualCompare.diff_stats(qr.(reference.pixels), qr.(preview.data))
+          assert stats.changed_ratio < 0.02
+          assert stats.average_delta <= 0.01
+        end
+      end
+    end
+
+    :ok
+  end
+
   # Generated cases share this body so ExUnit does not compile hundreds of copies.
   @doc false
   @spec assert_fixture(String.t(), keyword()) :: term()
@@ -5965,6 +5997,7 @@ for group <- 0..7 do
     for {fixture_name, thresholds} <- @real_document_fixture_thresholds do
       @fixture_name fixture_name
       @thresholds thresholds
+      @tag :document_preview
       test "matches Chromium for document #{@fixture_name}" do
         fixture_path = Path.join(@real_fixtures_dir, @fixture_name)
 
@@ -6007,6 +6040,12 @@ for group <- 0..7 do
 
         assert Enum.all?(font_sources, &String.match?(&1.sha256, ~r/\A[0-9a-f]{64}\z/))
         assert File.dir?(artifact_dir)
+
+        NativeElixirPdfUtilities.HtmlToPdf.RenderingBrowserParityTest.assert_document_previews!(
+          @fixture_name,
+          artifact_dir,
+          page_count
+        )
       end
     end
   end

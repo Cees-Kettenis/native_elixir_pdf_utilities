@@ -17,6 +17,7 @@ defmodule ManualWeb.Router do
   alias NativeElixirPdfUtilities.Operation
   alias NativeElixirPdfUtilities.Validators.{PdfValidator, ResourceBudgetValidator}
   alias NativeElixirPdfUtilities.Outlines
+  alias NativeElixirPdfUtilities.Render
   alias NativeElixirPdfUtilities.Split
   alias NativeElixirPdfUtilities.Stamp
   alias NativeElixirPdfUtilities.Text
@@ -263,14 +264,24 @@ defmodule ManualWeb.Router do
     end
   end
 
+  post "/pdf-to-png" do
+    with {:ok, output, page, options} <- Validator.render_options(conn.params),
+         {:ok, disposition} <- Validator.disposition(conn.params["disposition"]),
+         {:ok, pdf} <- Validator.read_pdf(conn.params["pdf"], :pdf_to_png),
+         {:ok, result} <- render_png(pdf, output, page, options) do
+      case output do
+        :pages -> send_archive(conn, result, "pages.zip")
+        _ -> send_png(conn, result, "#{output}.png", disposition)
+      end
+    else
+      {:error, _} = failure -> send_error(conn, failure)
+    end
+  end
+
   post "/svg-to-png" do
     with {:ok, png, disposition} <-
            Operation.run(__MODULE__, :svg_to_png, fn -> convert_svg(conn.params) end) do
-      conn
-      |> security_headers()
-      |> put_resp_header("content-type", "image/png")
-      |> put_resp_header("content-disposition", "#{disposition}; filename=\"converted.png\"")
-      |> send_resp(200, png)
+      send_png(conn, png, "converted.png", disposition)
     else
       {:error, {reason, diagnostic}} ->
         diagnostic =
@@ -413,6 +424,20 @@ defmodule ManualWeb.Router do
     end
   end
 
+  defp render_png(pdf, :pages, nil, options) do
+    with {:ok, images} <- Render.pages(pdf, options) do
+      zip_outputs(images, "page", "png")
+    end
+  end
+
+  defp render_png(pdf, output, page, options) do
+    case output do
+      :contact_sheet -> Render.contact_sheet(pdf, options)
+      :thumbnail -> Render.thumbnail(pdf, page, options)
+      _ -> Render.page(pdf, page, options)
+    end
+  end
+
   defp convert_svg(params) do
     budget = NativeElixirPdfUtilities.Validators.HtmlValidator.new_image_budget()
 
@@ -480,6 +505,14 @@ defmodule ManualWeb.Router do
     end
   end
 
+  defp send_png(conn, png, filename, disposition) do
+    conn
+    |> security_headers()
+    |> put_resp_header("content-type", "image/png")
+    |> put_resp_header("content-disposition", "#{disposition}; filename=\"#{filename}\"")
+    |> send_resp(200, png)
+  end
+
   defp send_pdf(conn, pdf, filename, disposition) do
     conn
     |> security_headers()
@@ -488,15 +521,18 @@ defmodule ManualWeb.Router do
     |> send_resp(200, pdf)
   end
 
-  defp zip_outputs(outputs, prefix) do
+  defp zip_outputs(outputs, prefix, extension \\ "pdf") do
     files =
       outputs
       |> Enum.with_index(1)
-      |> Enum.map(fn {pdf, index} ->
-        {String.to_charlist("#{prefix}-#{index}.pdf"), pdf}
+      |> Enum.map(fn {data, index} ->
+        {String.to_charlist("#{prefix}-#{index}.#{extension}"), data}
       end)
 
-    case :zip.create(~c"outputs.zip", files, [:memory]) do
+    # Store PNGs as-is so the playground can preview them directly from the ZIP.
+    options = if extension == "png", do: [:memory, {:compress, []}], else: [:memory]
+
+    case :zip.create(~c"outputs.zip", files, options) do
       {:ok, {_filename, archive}} ->
         {:ok, archive}
 
@@ -504,8 +540,8 @@ defmodule ManualWeb.Router do
         Diagnostics.error(
           :manual_web,
           :archive_error,
-          "could not create split archive: #{reason}",
-          operation: :split
+          "could not create archive: #{inspect(reason)}",
+          operation: if(extension == "png", do: :pdf_to_png, else: :split)
         )
     end
   end

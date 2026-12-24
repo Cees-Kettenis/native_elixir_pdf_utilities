@@ -8,6 +8,7 @@ and [testing](testing.md) for requirements. Paths below are relative to `scripts
 | `quality-matrix` | Supported-runtime checks, then latest-runtime performance |
 | `test-quality-matrix` | Orchestration tests using simulated containers and Mix commands |
 | `check-performance` | Benchmarks with CI's VM settings |
+| `check-pdf-previews.exs` | Compare PNG previews against Poppler page by page |
 | `performance-regression.exs` | Guarded workloads and fixed-baseline comparisons |
 | `benchmarks/` | Focused rendering/image benchmarks |
 | `fixtures/` | Browser sheets and PNG/PDF cases |
@@ -33,6 +34,39 @@ and [testing](testing.md) for requirements. Paths below are relative to `scripts
 | HTML/PDF examples and previews | `mise exec -- mix run scripts/examples/generate-html-to-pdf.exs`. Previews require Poppler's `pdftoppm`. |
 
 Raise `QUALITY_MATRIX_JOBS` for additional runtimes only when resources allow.
+
+## PDF preview fidelity
+
+Run from the project root with Poppler's `pdftoppm` on the path, or set
+`PDFTOPPM_BIN` to its location. Use trusted local PDFs. The script saves
+unencrypted page images in a new directory under `.quality/pdf-previews/`.
+
+```sh
+MIX_ENV=test mise exec -- mix run scripts/check-pdf-previews.exs invoice.pdf report.pdf
+```
+
+To check every document fixture, pass the `tmp/browser_parity` directory
+from a completed parity run. The command reads both the native and Chromium
+PDFs for each fixture and generates fresh reference images. Missing PDFs
+fail the check. This example uses the browser suite's 72 DPI. Omit `--dpi`
+to check the preview default of 144 DPI.
+
+```sh
+MIX_ENV=test mise exec -- mix run scripts/check-pdf-previews.exs --dpi 72 --documents tmp/browser_parity
+```
+
+For each page, the script compares the decoded `Render.page/3` PNG with
+Poppler's crop-box raster at the same resolution. Dimensions must match.
+A pixel counts as changed if any RGB channel differs by more than 12 out
+of 255. Fewer than 1% of pixels may change, and the mean absolute channel
+difference divided by 255 must be at most 0.01. Each page must pass.
+Rendering errors and mismatches both produce a nonzero exit code.
+
+The number beside each input identifies its output directory. Compare
+`page-1.png` with `page-1.ppm` there. When a pixel comparison fails,
+`page-1-diff.ppm` marks changed pixels in red. Whole-page scores can miss
+small details such as a printed amount. Check those regions separately
+as in `test/html_to_pdf/browser_parity/pdf_preview_browser_parity_test.exs`.
 
 ## Variable-font and WOFF2 references
 

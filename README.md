@@ -36,6 +36,7 @@ RGB channel differed by more than 12 out of 255.
 11. [Attachments](docs/pdf-attachments.md) - embeds caller-approved file bytes with MIME detection and lists embedded metadata.
 12. [PDF comparison](docs/pdf-comparison.md) - finds changes between revisions and creates a review PDF.
 13. [Password protection](docs/pdf-reader.md#write-a-protected-pdf) - sets passwords and permissions for PDF 1.7 and 2.0.
+14. [PDF previews](docs/pdf-rendering.md) - renders pages, crops, thumbnails and contact sheets to PNG or RGBA pixels.
 
 HTML rendering includes native [MathML equations](docs/html-to-pdf-compatibility.md#mathml-in-html),
 with the bundled STIX Two Math font, matrices and equation fragment links.

@@ -433,7 +433,9 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
 
   # A link with no normal appearance and zero border width has no resting paint.
   # A BS dictionary takes precedence over the legacy Border array.
-  defp borderless_link?(document, annotation) do
+  @doc false
+  @spec borderless_link?(PdfValidator.document(), map()) :: boolean()
+  def borderless_link?(document, annotation) do
     with true <- PdfValidator.named?(document, annotation["Subtype"], "Link"),
          {:ok, appearance} <- PdfValidator.optional_entry(document, annotation, "AP", %{}),
          true <- is_map(appearance),
@@ -498,7 +500,10 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       else: widget.normal[widget.appearance_state]
   end
 
-  defp flatten_placement(document, widget, placement) do
+  @doc false
+  @spec flatten_placement(PdfValidator.document(), map(), map()) ::
+          {:ok, map()} | {:error, Diagnostics.detailed_error()}
+  def flatten_placement(document, widget, placement) do
     if widget.hidden do
       {:ok, Map.put(placement, :stream, nil)}
     else
@@ -1478,6 +1483,51 @@ defmodule NativeElixirPdfUtilities.Validators.FormValidator do
       end
     else
       labels
+    end
+  end
+
+  @doc "Resolves single-line widget values and their local frame without modifying a field."
+  @spec preview_frame(PdfValidator.document(), map(), map(), integer()) ::
+          {:ok, map()} | :unsupported | {:error, Diagnostics.detailed_error()}
+  def preview_frame(document, field, widget, rotation) do
+    comb = comb?(field)
+    cells = if comb, do: field.effective["MaxLen"]
+
+    text? =
+      field.type == :text and (field.flags &&& (4096 ||| 8192 ||| 1_048_576 ||| 33_554_432)) == 0
+
+    combo? = field.type == :choice and (field.flags &&& (131_072 ||| 2_097_152)) == 131_072
+
+    with true <- text? or combo?,
+         true <- not comb or (is_integer(cells) and cells > 0),
+         true <- is_integer(widget.rotation) and rem(widget.rotation, 90) == 0,
+         {:ok, value} <- field_value(field, field.value),
+         {:ok, frame, _} <-
+           annotation_frame(document, %{rotate: rotation}, widget.flags, widget.rect) do
+      text = if combo?, do: combo_label(field, value), else: value
+      local = rotate_frame(%{size: appearance_size(widget)}, widget.rotation)
+      [left, bottom, _, _] = widget.rect
+      origin = [1, 0, 0, 1, left, bottom]
+
+      matrix =
+        PdfValidator.multiply_matrices(
+          origin,
+          Map.get(local, :appearance_matrix, [1, 0, 0, 1, 0, 0])
+        )
+
+      matrix = if frame, do: PdfValidator.multiply_matrices(frame, matrix), else: matrix
+
+      {:ok,
+       %{
+         size: local.size,
+         matrix: matrix,
+         text: text,
+         cells: cells,
+         alignment: Map.get(field.effective, "Q", 0)
+       }}
+    else
+      false -> :unsupported
+      error -> error
     end
   end
 

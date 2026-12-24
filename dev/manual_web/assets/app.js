@@ -1,6 +1,6 @@
 import {
   createIcons, createElement, Menu, X, Moon, Sun, BookOpen, ArrowUpRight, CodeXml,
-  Image, Combine, Scissors, RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark,
+  Image, FileImage, Combine, Scissors, RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark,
   FilePenLine, FileDiff, TextSearch, Info, Braces, FileJson, LayoutTemplate, ChevronDown,
   SlidersHorizontal, Download, Upload, Copy, RotateCcw, Play, Eye, Minus, Plus,
   Maximize, Minimize, ChevronLeft, ChevronRight, ExternalLink, FileText, Settings2,
@@ -9,7 +9,7 @@ import { examples, createEditor } from "./editor.js";
 import { filePicker, sampleQuotes, metadataEditor } from "./files.js";
 import { clearPreview, preview, placeholder, message, status } from "./preview.js";
 
-const icons = { Menu, X, Moon, BookOpen, ArrowUpRight, CodeXml, Image, Combine, Scissors,
+const icons = { Menu, X, Moon, BookOpen, ArrowUpRight, CodeXml, Image, FileImage, Combine, Scissors,
   RotateCw, Stamp, TextCursorInput, Paperclip, Bookmark, FilePenLine, FileDiff, TextSearch, Info,
   Braces, FileJson, LayoutTemplate, ChevronDown, SlidersHorizontal, Download, Upload,
   Copy, RotateCcw, Play, Eye, Minus, Plus, Maximize, ChevronLeft, ChevronRight, ExternalLink };
@@ -116,12 +116,22 @@ function changed() {
     status(auto ? "Updating" : "Edited");
     if (auto) timer = setTimeout(run, 500);
   } else {
+    if (tool.id === "pdf-to-png") {
+      const output = form.elements.output.value;
+      $(".run span").textContent = output === "pages" ? "Render all pages" : "Render PNG";
+      $(".download span").textContent = output === "pages" ? "Download ZIP" : "Download PNG";
+      for (const field of form.querySelectorAll("[data-output]")) {
+        field.hidden = !field.dataset.output.split(" ").includes(output);
+        for (const input of field.querySelectorAll("input")) input.disabled = field.hidden;
+      }
+      form.elements.width.placeholder = output === "thumbnail" ? "200" : "1200";
+    }
     if (tool.id === "compare") {
       $(".download").hidden = form.elements.output.value === "report";
       $("#compare .sample").hidden = Boolean(form.elements.original.files.length || form.elements.revised.files.length);
     }
     const file = form.elements.pdf?.files[0] ?? form.elements["pdfs[]"]?.files[0] ?? form.elements.original?.files[0];
-    if (file) preview(file, "original.pdf", false, true);
+    if (file) preview(file, "original.pdf", false, true, tool.id === "pdf-to-png" ? form.elements.page : null);
     else placeholder(createElement(FileText), "Run the tool to see your result here");
   }
 }
@@ -254,7 +264,7 @@ function activate(selected) {
   $(".run").hidden = Boolean(source && auto);
   const path = form.getAttribute("action");
   $(".download").hidden = ["/forms", "/attachments", "/outlines", "/outlines/detect", "/text", "/info", "/tokenize"].includes(path);
-  $(".download span").textContent = "Download " + (tool.id === "split" ? "ZIP" : tool.id === "svg-to-png" ? "PNG" : "PDF");
+  $(".download span").textContent = "Download " + (tool.id === "split" ? "ZIP" : tool.id.endsWith("-to-png") ? "PNG" : "PDF");
   if (source) loadExample();
   else changed();
 }

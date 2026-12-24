@@ -8,14 +8,7 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
   @spec decode(binary(), HtmlValidator.image_budget(), PngValidator.admission()) ::
           {:ok, map()} | {:error, {atom(), map()}}
   def decode(png, budget, admission) do
-    with {:ok, parsed, inflated} <- PngValidator.prepare_decode(png, budget, admission),
-         {:ok, passes} <- decode_passes(inflated, parsed) do
-      pixels =
-        case parsed.interlace do
-          0 -> passes |> hd() |> Map.fetch!(:rows) |> Tuple.to_list() |> IO.iodata_to_binary()
-          1 -> interlace_pixels(passes, parsed)
-        end
-
+    with {:ok, parsed, pixels} <- decode_pixels(png, budget, admission) do
       {data, alpha} =
         if parsed.alpha? do
           color_bits = parsed.colors * parsed.output_depth
@@ -37,20 +30,42 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.PngDecoder do
           {pixels, nil}
         end
 
-      image = %{
-        format: :png,
-        data: data,
-        width_px: parsed.width_px,
-        height_px: parsed.height_px,
-        width: parsed.width_px * 0.75,
-        height: parsed.height_px * 0.75,
-        color_space: if(parsed.colors == 1, do: :device_gray, else: :device_rgb),
-        bits_per_component: parsed.output_depth,
-        decoded_stride: parsed.stride
-      }
+      {:ok, image(parsed, data, alpha)}
+    end
+  end
 
-      image = Map.merge(image, Map.take(parsed, [:exif_orientation, :resolution_densities]))
-      {:ok, if(is_nil(alpha), do: image, else: Map.put(image, :alpha_data, alpha))}
+  @doc "Builds the decoded image representation shared by PNG and native SVG rasters."
+  @spec image(map(), binary(), binary() | nil) :: map()
+  def image(parsed, data, alpha) do
+    image = %{
+      format: :png,
+      data: data,
+      width_px: parsed.width_px,
+      height_px: parsed.height_px,
+      width: parsed.width_px * 0.75,
+      height: parsed.height_px * 0.75,
+      color_space: if(parsed.colors == 1, do: :device_gray, else: :device_rgb),
+      bits_per_component: parsed.output_depth,
+      decoded_stride: parsed.stride
+    }
+
+    image = Map.merge(image, Map.take(parsed, [:exif_orientation, :resolution_densities]))
+    if is_nil(alpha), do: image, else: Map.put(image, :alpha_data, alpha)
+  end
+
+  @doc false
+  @spec decode_pixels(binary(), HtmlValidator.image_budget(), PngValidator.admission()) ::
+          {:ok, map(), binary()} | {:error, {atom(), map()}}
+  def decode_pixels(png, budget, admission) do
+    with {:ok, parsed, inflated} <- PngValidator.prepare_decode(png, budget, admission),
+         {:ok, passes} <- decode_passes(inflated, parsed) do
+      pixels =
+        case parsed.interlace do
+          0 -> passes |> hd() |> Map.fetch!(:rows) |> Tuple.to_list() |> IO.iodata_to_binary()
+          1 -> interlace_pixels(passes, parsed)
+        end
+
+      {:ok, parsed, pixels}
     end
   end
 

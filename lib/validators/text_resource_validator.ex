@@ -424,6 +424,40 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     end
   end
 
+  @doc "Resolves drawing metrics and character codes without requiring a Unicode extraction map."
+  @spec drawing_font(map(), map(), binary(), pos_integer()) ::
+          {:ok, map()} | {:error, {atom(), Diagnostics.diagnostic()}}
+  def drawing_font(document, dictionary, name, page) do
+    with {:ok, font, preparation} <-
+           parse_font(
+             document,
+             Map.delete(dictionary, "ToUnicode"),
+             name,
+             page,
+             TextValidator.new_preparation_context()
+           ),
+         {:ok, built_in?} <- built_in_encoding(document, dictionary) do
+      if built_in? do
+        {:ok, Map.put(font, :simple_encoding, :built_in)}
+      else
+        with {:ok, font, _} <- prepare_decoding_font(font, preparation, page), do: {:ok, font}
+      end
+    end
+  end
+
+  # A symbolic TrueType subset without /Encoding supplies its own byte
+  # mapping. This identifies outlines only, never Unicode for extraction.
+  defp built_in_encoding(document, dictionary) do
+    if dictionary["Subtype"] == {:name, "TrueType"} and is_nil(dictionary["Encoding"]) do
+      with {:ok, descriptor} <- Reader.dictionary(document, dictionary["FontDescriptor"] || %{}),
+           {:ok, flags} <- Reader.resolve(document, descriptor["Flags"]) do
+        {:ok, not is_nil(descriptor["FontFile2"]) and is_integer(flags) and (flags &&& 4) != 0}
+      end
+    else
+      {:ok, false}
+    end
+  end
+
   defp parse_font(document, font, font_name, page, preparation_context) do
     cmap =
       read_unicode_cmap(document, font["ToUnicode"], page, font_name, preparation_context, %{})
@@ -486,6 +520,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
              mappings: %{},
              notdef: %{},
              identity: true,
+             sizes: [2],
              mode: if(identity == "Identity-V", do: 1, else: 0)
            }, preparation}
 
@@ -1189,14 +1224,27 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     end
   end
 
+  @doc "Reads one encoded composite font character and its CID, independently of ToUnicode."
+  @spec drawing_cid(map(), binary()) :: {binary(), non_neg_integer(), binary()} | nil
+  def drawing_cid(encoding, bytes) do
+    if candidate = next_code(encoding, bytes) do
+      {code, rest} = candidate
+      {code, cid(encoding, code), rest}
+    end
+  end
+
+  defp cid(encoding, source) do
+    Map.get_lazy(encoding.mappings, source, fn ->
+      if encoding.identity,
+        do: :binary.decode_unsigned(source),
+        else: Map.get(encoding.notdef, source, 0)
+    end)
+  end
+
   defp width_codes(font, decoded) do
     case font.cid_encoding do
-      %{mappings: mappings, notdef: notdef, identity: identity} ->
-        Enum.map(decoded.source_codes, fn source ->
-          Map.get_lazy(mappings, source, fn ->
-            if identity, do: :binary.decode_unsigned(source), else: Map.get(notdef, source, 0)
-          end)
-        end)
+      %{} = encoding ->
+        Enum.map(decoded.source_codes, &cid(encoding, &1))
 
       nil ->
         decoded.codes
@@ -1766,6 +1814,20 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
     decode_cmap_bytes(bytes, cmap, page, font, [], [], [], remaining)
   end
 
+  defp next_code(cmap, bytes) do
+    Enum.find_value(cmap.sizes, fn size ->
+      if byte_size(bytes) >= size do
+        <<code::binary-size(^size), rest::binary>> = bytes
+
+        if cmap.codespaces == [] or
+             Enum.any?(cmap.codespaces, fn {first, last} ->
+               byte_size(first) == size and code >= first and code <= last
+             end),
+           do: {code, rest}
+      end
+    end)
+  end
+
   defp decode_cmap_bytes(bytes, cmap, page, font, text_acc, codes, source_codes, remaining) do
     case bytes do
       <<>> ->
@@ -1777,19 +1839,7 @@ defmodule NativeElixirPdfUtilities.Validators.TextResourceValidator do
          }}
 
       bytes ->
-        candidate =
-          cmap.sizes
-          |> Enum.find_value(fn size ->
-            if byte_size(bytes) >= size do
-              <<code::binary-size(^size), rest::binary>> = bytes
-
-              if cmap.codespaces == [] or
-                   Enum.any?(cmap.codespaces, fn {first, last} ->
-                     byte_size(first) == size and code >= first and code <= last
-                   end),
-                 do: {code, rest}
-            end
-          end)
+        candidate = next_code(cmap, bytes)
 
         if candidate do
           {code, rest} = candidate

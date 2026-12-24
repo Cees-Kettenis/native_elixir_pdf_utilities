@@ -14,7 +14,11 @@ defmodule NativeElixirPdfUtilities.Validators.FontOutlineValidator do
   @spec prepare_path(map(), non_neg_integer()) :: {:ok, binary()} | {:error, {atom(), map()}}
   def prepare_path(font, id) do
     FontValidator.with_budget(fn ->
-      if is_integer(id) and id >= 0 and id < length(font.widths) do
+      # Embedded PDF subsets can omit horizontal metrics. Their glyph count
+      # comes from maxp or the CFF CharStrings INDEX instead.
+      count = Map.get_lazy(font, :glyph_count, fn -> length(font.widths) end)
+
+      if is_integer(id) and id >= 0 and id < count do
         case font do
           %{outline_format: :cff, cff: face} ->
             path =
@@ -95,18 +99,7 @@ defmodule NativeElixirPdfUtilities.Validators.FontOutlineValidator do
       # Only prepare_path's canonical absolute M/L/Q/C/Z output enters here.
       # Convert quadratics once so clipping and typography share subdivision.
       {commands, _} =
-        Regex.scan(~r/([MLQCZ])([^MLQCZ]*)/, path)
-        |> Enum.map_reduce({0, 0}, fn [_, operation, source], {px, py} ->
-          coordinates =
-            source
-            |> String.split()
-            |> Enum.map(fn token ->
-              {number, ""} =
-                NativeElixirPdfUtilities.Validators.HtmlValidator.parse_css_number(token)
-
-              number
-            end)
-
+        Enum.map_reduce(path_segments(path), {0, 0}, fn {operation, coordinates}, {px, py} ->
           case {operation, coordinates} do
             {"M", [x, y]} ->
               {{0, coordinates}, {x, y}}
@@ -135,6 +128,25 @@ defmodule NativeElixirPdfUtilities.Validators.FontOutlineValidator do
 
       {:ok, commands}
     end
+  end
+
+  @doc false
+  @spec path_segments(binary()) :: [{binary(), [number()]}]
+  def path_segments(path) do
+    Regex.scan(~r/([MLQCZ])([^MLQCZ]*)/, path)
+    |> Enum.map(fn [_, operation, source] ->
+      coordinates =
+        source
+        |> String.split()
+        |> Enum.map(fn token ->
+          {number, ""} =
+            NativeElixirPdfUtilities.Validators.HtmlValidator.parse_css_number(token)
+
+          number
+        end)
+
+      {operation, coordinates}
+    end)
   end
 
   defp contour_path(points) do

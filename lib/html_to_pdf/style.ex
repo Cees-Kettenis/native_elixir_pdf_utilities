@@ -7169,15 +7169,15 @@ defmodule NativeElixirPdfUtilities.HtmlToPdf.Style do
 
     loader = fn ->
       with {:ok, svg} <- CssLinkParameterValidator.svg(svg, parameters),
-           {:ok, png, viewport, actual_scale} <-
+           {:ok, image, viewport, actual_scale} <-
              SvgRasterizer.rasterize_image_with_scale(
                svg,
                raster_options,
                image_budget,
                fonts,
-               font_options
-             ),
-           {:ok, image} <- PngDecoder.decode(png, image_budget, false) do
+               font_options,
+               :decoded
+             ) do
         # Raster density changes pixel storage, not the replaced image's
         # natural CSS dimensions or the background tile's physical size.
         {:ok,

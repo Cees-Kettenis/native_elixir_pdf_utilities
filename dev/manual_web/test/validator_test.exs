@@ -57,6 +57,36 @@ defmodule ManualWeb.ValidatorTest do
     end
   end
 
+  test "selects only the active PDF preview fields and keeps password whitespace" do
+    assert Validator.render_options(%{}) == {:ok, :page, 1, [dpi: 144, annotations: true]}
+
+    assert Validator.render_options(%{
+             "output" => "pages",
+             "page" => "ignored",
+             "pages" => "3",
+             "password" => " sample ",
+             "annotations" => "false"
+           }) == {:ok, :pages, nil, [dpi: 144, password: " sample ", annotations: false]}
+
+    assert Validator.render_options(%{
+             "output" => "thumbnail",
+             "page" => "2",
+             "dpi" => "144",
+             "width" => "",
+             "password" => " sample ",
+             "annotations" => "false"
+           }) == {:ok, :thumbnail, 2, [width: 200, password: " sample ", annotations: false]}
+
+    assert Validator.render_options(%{"output" => "contact_sheet", "pages" => "4,1-3"}) ==
+             {:ok, :contact_sheet, nil,
+              [pages: [4, 1..3], columns: 4, width: 1200, annotations: true]}
+
+    for params <- [%{"dpi" => "none"}, %{"annotations" => "off"}, %{"password" => []}] do
+      assert {:error, {:invalid_input, %{operation: :pdf_to_png}}} =
+               Validator.render_options(params)
+    end
+  end
+
   test "normalizes HTML options and rejects unsupported choices" do
     assert {:ok,
             [
